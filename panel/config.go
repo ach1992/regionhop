@@ -124,12 +124,31 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		cfg["UpstreamProxyUrl"] = creds.UpstreamProxyURL
 	}
 
-	// Protected: never overridable by pasted JSON.
-	cfg["EgressRegion"] = t.Region
-	cfg["LocalSocksProxyPort"] = t.SocksPort
-	cfg["ListenInterface"] = "lo"
-	cfg["DisableLocalSocksProxy"] = false
-	cfg["DataRootDirectory"] = dir
+	// Go's config decoder accepts case-insensitive JSON keys. Remove aliases
+	// before assigning protected fields so pasted JSON cannot override them
+	// merely by changing the capitalization of a key.
+	protected := map[string]any{
+		"EgressRegion":           t.Region,
+		"LocalSocksProxyPort":    t.SocksPort,
+		"ListenInterface":        "lo",
+		"DisableLocalSocksProxy": false,
+		"DataRootDirectory":      dir,
+		// Native authentication will be configured only by Location settings.
+		"RegionHopSocksUsername": "",
+		"RegionHopSocksPassword": "",
+		"UseUnixDomainSockets":   false,
+	}
+	for key := range cfg {
+		for protectedKey := range protected {
+			if strings.EqualFold(key, protectedKey) {
+				delete(cfg, key)
+				break
+			}
+		}
+	}
+	for key, value := range protected {
+		cfg[key] = value
+	}
 
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

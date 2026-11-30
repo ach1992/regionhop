@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,40 @@ func TestEnsureNoEstablishTimeout(t *testing.T) {
 		json.Unmarshal(b, &cfg)
 		if got := fmt.Sprint(cfg["EstablishTunnelTimeoutSeconds"]); got != want {
 			t.Errorf("%s: got %s want %s", f, got, want)
+		}
+	}
+}
+
+func TestProtectedConfigAliases(t *testing.T) {
+	dir := t.TempDir()
+	location := Tunnel{Name: "test", Region: "DE", SocksPort: 19023}
+	creds := psiphonCreds{ConfigJSON: `{"egressregion":"US","localSocksProxyPort":1234,"listeninterface":"any","disableLocalSocksProxy":true,"dataRootDirectory":"/elsewhere","regionhopsocksusername":"ignored","regionhopsockspassword":"ignored","useunixdomainsockets":true,"OtherSetting":"preserved"}`}
+	if err := writeTunnelConfig(dir, dir, location, creds); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, location.Name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"EgressRegion": "DE", "LocalSocksProxyPort": float64(19023),
+		"ListenInterface": "lo", "DisableLocalSocksProxy": false,
+		"DataRootDirectory":      filepath.Join(dir, location.Name),
+		"RegionHopSocksUsername": "", "RegionHopSocksPassword": "",
+		"UseUnixDomainSockets": false, "OtherSetting": "preserved",
+	}
+	for key, value := range want {
+		if cfg[key] != value {
+			t.Errorf("incorrect protected config %s", key)
+		}
+		for actual := range cfg {
+			if actual != key && strings.EqualFold(actual, key) {
+				t.Errorf("unexpected alias %s for %s", actual, key)
+			}
 		}
 	}
 }

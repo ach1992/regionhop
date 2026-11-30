@@ -47,6 +47,12 @@ jobs:
           ref: ${{ steps.deps.outputs.psiphon }}
           path: psiphon-tunnel-core
 
+      - name: Apply maintained Core patches and test native SOCKS
+        run: |
+          bash release/apply-core-patches.sh psiphon-tunnel-core
+          cd psiphon-tunnel-core
+          GOTOOLCHAIN=local go test -mod=vendor -count=1 -run '^(TestRegionHopSocks|TestSocksProxyOverUnixSocket)' ./psiphon
+
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -200,7 +206,8 @@ jobs:
             rm -rf "$workdir"
           done
 
-          git -C psiphon-tunnel-core archive --format=tar.gz --prefix=psiphon-tunnel-core/ -o "$GITHUB_WORKSPACE/dist/psiphon-source-$PSIPHON_COMMIT.tar.gz" HEAD
+          CORE_SOURCE_TREE=$(git -C psiphon-tunnel-core write-tree)
+          git -C psiphon-tunnel-core archive --format=tar.gz --prefix=psiphon-tunnel-core/ -o "$GITHUB_WORKSPACE/dist/psiphon-source-$PSIPHON_COMMIT.tar.gz" "$CORE_SOURCE_TREE"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Retain dry-run build evidence

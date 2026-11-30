@@ -521,6 +521,7 @@ build_release_from_source() (
   ensure_go "$stage" || return 1
   fetch_exact_source https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "$PSIPHON_COMMIT" "$stage/psiphon" &&
     fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" || return 1
+  bash "$SRC_DIR/release/apply-core-patches.sh" "$stage/psiphon" || return 1
   (cd "$stage/psiphon/ConsoleClient" && go build -mod=vendor -trimpath -o "$stage/ConsoleClient" .) &&
     (cd "$stage/xray-source" && go build -mod=readonly -trimpath -o "$stage/xray" ./main) &&
     (cd "$SRC_DIR/panel" && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$stage/psi-panel" .) || return 1
