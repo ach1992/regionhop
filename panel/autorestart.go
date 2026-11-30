@@ -106,11 +106,7 @@ func saveAutoRestart(s autoRestartSettings) error {
 	if err != nil {
 		return err
 	}
-	tmp := autoRestartPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, autoRestartPath)
+	return writePrivateFile(autoRestartPath, b)
 }
 
 // autoRestartStep is the whole scheduling decision, kept free of I/O so it

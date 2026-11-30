@@ -60,6 +60,9 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 		Access: r.PostForm.Get("network_access"), AuthRequired: r.PostForm.Get("require_auth") == "on",
 		SocksUsername: r.PostForm.Get("username"), SocksPassword: r.PostForm.Get("password"),
 		Protocols: append([]string{}, r.PostForm["protocol"]...)}
+	if strings.TrimSpace(t.Name) == "" {
+		return t, fmt.Errorf("enter a location name")
+	}
 	if id != "" {
 		t.DisplayName = t.Name
 		t.Name = id
@@ -128,14 +131,18 @@ func (a *app) renderLocationForm(w http.ResponseWriter, r *http.Request, t Tunne
 }
 
 func (a *app) handleEdit(w http.ResponseWriter, r *http.Request, id string) {
-	old, ok := locationInfoAt(a.locations().registry, id)
+	a.mu.Lock()
+	manager := a.locations()
+	old, ok := locationInfoAt(manager.registry, id)
+	display := manager.editableLocation(old)
+	a.mu.Unlock()
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
-		a.renderLocationForm(w, r, old, true, 200, "")
+		a.renderLocationForm(w, r, display, true, 200, "")
 	case http.MethodPost:
 		input, err := parseLocationForm(w, r, id)
 		code := 400

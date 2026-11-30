@@ -48,6 +48,9 @@ if download_release_bundle "v$(repo_version)" amd64 "$work/staged"; then
   echo 'unexpected archive member accepted' >&2; exit 1
 fi
 pack
+# The real function is sourced from install.sh above; the later test
+# stub is intentionally not active until after these bundle assertions.
+# shellcheck disable=SC2218
 download_release_bundle "v$(repo_version)" amd64 "$work/staged"
 
 # Supported architecture download errors cannot trigger an implicit source

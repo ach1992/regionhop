@@ -2,8 +2,8 @@
 # Psiphon multi-region tunnel manager — installer / menu.
 # Run as root on a systemd Linux server with apt-get, dnf, or pacman
 # (Debian/Ubuntu, Fedora, or Arch and their derivatives). Everything it
-# manages (the SOCKS proxies) is bound to 127.0.0.1 only; only the web
-# panel and SSH management are meant to be reached remotely.
+# manages (the proxies) is local-only by default; remote access is
+# explicitly configured per location.
 set -euo pipefail
 
 # detect_pkg_mgr echoes "apt", "dnf", or "pacman" for the package manager

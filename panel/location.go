@@ -260,6 +260,9 @@ func (t Tunnel) bindingLabel() string {
 }
 
 func (t Tunnel) bindingAddress(port int) string {
+	if port == 0 {
+		return "auto"
+	}
 	if t.accessMode() != accessLocal && (t.ListenInterface == "" || t.ListenInterface == "any") {
 		return fmt.Sprintf("*:%d", port)
 	}

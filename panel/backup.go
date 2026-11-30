@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -36,7 +39,7 @@ type backupFile struct {
 // buildBackup returns the backup JSON and its suggested file name.
 func (a *app) buildBackup() ([]byte, string, error) {
 	a.mu.Lock()
-	list, err := loadRegistry(registryPath)
+	list, err := loadRegistry(a.locations().registry)
 	creds := a.creds
 	upstream := loadUpstream()
 	autoRestart := loadAutoRestart()
@@ -69,6 +72,7 @@ func (a *app) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Write(body)
@@ -98,69 +102,22 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 	}
 	limitBody(w, r, 16<<20)
 
-	file, _, err := r.FormFile("backup_file")
-	if err != nil {
-		a.renderSettingsError(w, r, "backup: "+err.Error())
-		return
-	}
-	defer file.Close()
-
-	var b backupFile
-	if err := json.NewDecoder(file).Decode(&b); err != nil {
-		a.renderSettingsError(w, r, "backup: invalid file: "+err.Error())
-		return
-	}
-	if b.FormatVersion != 1 && b.FormatVersion != backupFormatVersion {
-		a.renderSettingsError(w, r, fmt.Sprintf("backup: unsupported format version %d", b.FormatVersion))
-		return
-	}
-
+	b, confirmPublic, err := readBackup(r)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	if err := validateExtraConfigJSON(b.ExtraConfig); err != nil {
-		a.renderSettingsError(w, r, "backup: config in file: "+err.Error())
+	if err != nil {
+		a.renderSettingsError(w, r, 400, "backup: "+err.Error())
 		return
 	}
-	if err := saveExtraConfigJSON(b.ExtraConfig); err != nil {
-		a.renderSettingsError(w, r, "backup: failed saving config: "+err.Error())
+
+	if err := a.applyBackupSettings(b); err != nil {
+		a.renderSettingsError(w, r, 500, "backup: "+err.Error())
 		return
-	}
-	a.creds.ConfigJSON = b.ExtraConfig
-
-	// Before recreating locations, so their configs are written with it.
-	if b.Upstream != nil {
-		s, err := normalizeUpstream(*b.Upstream)
-		if err == nil {
-			err = a.applyUpstream(s)
-		}
-		if err != nil {
-			a.renderSettingsError(w, r, "backup: upstream: "+err.Error())
-			return
-		}
-	}
-
-	if b.AutoRestart != nil {
-		s := *b.AutoRestart
-		if err := validateAutoRestart(s); err != nil {
-			a.renderSettingsError(w, r, "backup: auto restart: "+err.Error())
-			return
-		}
-		// A restored schedule counts down from now, not from a time on the
-		// old server.
-		s.LastRun = 0
-		if s.Enabled {
-			s.LastRun = time.Now().Unix()
-		}
-		if err := saveAutoRestart(s); err != nil {
-			a.renderSettingsError(w, r, "backup: auto restart: "+err.Error())
-			return
-		}
 	}
 
 	result := backupImportResult{Skipped: map[string]string{}}
 	for _, t := range b.Tunnels {
-		if t.accessMode() == accessPublic && !t.AuthRequired && r.FormValue("confirm_public") != "on" {
+		if t.accessMode() == accessPublic && !t.AuthRequired && !confirmPublic {
 			result.Skipped[t.Name] = "public proxy without authentication requires explicit confirmation"
 			continue
 		}
@@ -175,13 +132,140 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	invalidateRows()
-	xuiSyncAsync()
+	if a.onLocationChanged != nil {
+		a.onLocationChanged()
+	}
 
-	data := credsTemplateData(a.creds, true, "")
+	data := credsTemplateData(a.creds, false, "")
 	data["ImportResult"] = result
 	tmpl.ExecuteTemplate(w, "settings.html", withLang(r, data))
 }
 
-func (a *app) renderSettingsError(w http.ResponseWriter, r *http.Request, msg string) {
-	tmpl.ExecuteTemplate(w, "settings.html", withLang(r, credsTemplateData(a.creds, false, msg)))
+func readBackup(r *http.Request) (backupFile, bool, error) {
+	defer func() {
+		if r.MultipartForm != nil {
+			r.MultipartForm.RemoveAll()
+		}
+	}()
+	var b backupFile
+	file, _, err := r.FormFile("backup_file")
+	if err != nil {
+		return b, false, err
+	}
+	defer file.Close()
+	dec := json.NewDecoder(file)
+	if err := dec.Decode(&b); err != nil {
+		return b, false, fmt.Errorf("invalid JSON file")
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return b, false, fmt.Errorf("expected a single JSON object")
+	}
+	if err := normalizeBackup(&b); err != nil {
+		return b, false, err
+	}
+	return b, r.FormValue("confirm_public") == "on", nil
+}
+
+// Validate all global settings before persisting any. Individual location
+// conflicts remain best-effort and are reported explicitly by the import.
+func normalizeBackup(b *backupFile) error {
+	if b.FormatVersion != 1 && b.FormatVersion != backupFormatVersion {
+		return fmt.Errorf("unsupported format version %d", b.FormatVersion)
+	}
+	if err := validateExtraConfigJSON(b.ExtraConfig); err != nil {
+		return fmt.Errorf("config in file: %w", err)
+	}
+	if b.Upstream != nil {
+		s, err := normalizeUpstream(*b.Upstream)
+		if err != nil {
+			return fmt.Errorf("upstream: %w", err)
+		}
+		b.Upstream = &s
+	}
+	if b.AutoRestart != nil {
+		s := *b.AutoRestart
+		if err := validateAutoRestart(s); err != nil {
+			return fmt.Errorf("auto restart: %w", err)
+		}
+		s.LastRun = 0
+		if s.Enabled {
+			s.LastRun = time.Now().Unix()
+		}
+		b.AutoRestart = &s
+	}
+	return nil
+}
+
+type backupSettingFile struct {
+	path    string
+	body    []byte
+	existed bool
+}
+
+func captureBackupSetting(path string) (backupSettingFile, error) {
+	b, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return backupSettingFile{}, err
+	}
+	return backupSettingFile{path: path, body: b, existed: err == nil}, nil
+}
+func (s backupSettingFile) restore() error {
+	if s.existed {
+		return writePrivateFile(s.path, s.body)
+	}
+	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// Caller holds a.mu. Global settings are applied before adding locations.
+// If they fail, restore the previous settings, leaving the location
+// import unstarted. applyUpstream owns recovery of its own runtime changes.
+func (a *app) applyBackupSettings(b backupFile) error {
+	oldCreds := a.creds
+	var snapshots []backupSettingFile
+	for _, path := range []string{extraConfigPath, autoRestartPath} {
+		if path == autoRestartPath && b.AutoRestart == nil {
+			continue
+		}
+		s, err := captureBackupSetting(path)
+		if err != nil {
+			return err
+		}
+		snapshots = append(snapshots, s)
+	}
+	restore := func(cause error) error {
+		a.creds = oldCreds
+		var recovery error
+		for _, s := range snapshots {
+			recovery = errors.Join(recovery, s.restore())
+		}
+		if recovery != nil {
+			return errors.Join(cause, fmt.Errorf("settings rollback incomplete: %w", recovery))
+		}
+		return cause
+	}
+	if err := saveExtraConfigJSON(b.ExtraConfig); err != nil {
+		return restore(fmt.Errorf("saving deployment config: %w", err))
+	}
+	a.creds.ConfigJSON = b.ExtraConfig
+	if b.AutoRestart != nil {
+		if err := saveAutoRestart(*b.AutoRestart); err != nil {
+			return restore(fmt.Errorf("saving restart schedule: %w", err))
+		}
+	}
+	if b.Upstream != nil && *b.Upstream != loadUpstream() {
+		if err := a.applyUpstream(*b.Upstream); err != nil {
+			return restore(fmt.Errorf("upstream: %w", err))
+		}
+	}
+	return nil
+}
+
+func (a *app) renderSettingsError(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	data := credsTemplateData(a.creds, false, "")
+	data["BackupError"] = msg
+	w.WriteHeader(code)
+	tmpl.ExecuteTemplate(w, "settings.html", withLang(r, data))
 }

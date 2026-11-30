@@ -391,8 +391,9 @@ func (a *app) computeRows() ([]row, error) {
 			case "inactive", "failed":
 				class = "inactive"
 			}
+			display := locationManager{configs: configsDir}.editableLocation(t)
 			rows[i] = row{
-				Name: t.Name, DisplayName: t.label(), Binding: t.bindingLabel(), Region: regionLabel(t.Region), SocksPort: t.SocksPort,
+				Name: t.Name, DisplayName: t.label(), Binding: display.bindingLabel(), Region: regionLabel(t.Region), SocksPort: t.SocksPort,
 				Status: info.State, StatusClass: class,
 				ExitRegion: exitRegionLabel(info.Region), ExitFlagURL: flagImageURL(info.Region),
 			}

@@ -58,9 +58,9 @@
         {{$lang := .Lang}}
         {{range .Tunnels}}
         <tr data-tunnel="{{.Name}}">
-          <td>{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
-          <td class="mono">{{.Region}}</td>
-          <td class="mono">{{.Binding}}</td>
+          <td data-role="name">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
+          <td class="mono" data-role="region">{{.Region}}</td>
+          <td class="mono" data-role="binding" dir="ltr">{{.Binding}}</td>
           <td><span class="badge {{.StatusClass}}" data-role="status" data-status="{{.Status}}">{{t $lang (printf "status.%s" .Status)}}</span></td>
           <td title="{{.ExitRegion}}" data-role="exit">
             {{if .ExitFlagURL}}<img src="{{.ExitFlagURL}}" alt="{{.ExitRegion}}" width="20" height="15" style="vertical-align:middle;border-radius:2px">{{else if eq .Status "active"}}<span class="note">…</span>{{else}}<span class="note">—</span>{{end}}
@@ -77,7 +77,7 @@
               <form class="inline js-tunnel-action" data-action="restart" method="post" action="{{url "/tunnels/"}}{{.Name}}/restart"><button class="btn-muted btn-sm" type="submit">{{t $lang "action.restart"}}</button></form>
               <form class="inline js-tunnel-action" data-action="start" {{if ne .StatusClass "inactive"}}hidden{{end}} method="post" action="{{url "/tunnels/"}}{{.Name}}/start"><button class="btn-sm" type="submit">{{t $lang "action.start"}}</button></form>
               <form class="inline js-tunnel-action" {{if eq .StatusClass "inactive"}}hidden{{end}} data-action="stop" method="post" action="{{url "/tunnels/"}}{{.Name}}/stop"><button class="btn-danger btn-sm" type="submit">{{t $lang "action.stop"}}</button></form>
-              <form class="inline js-tunnel-action" data-action="remove" data-confirm="{{tf $lang "action.remove.confirm" .Name}}" method="post" action="{{url "/tunnels/"}}{{.Name}}/remove"><button class="btn-danger btn-sm" type="submit">{{t $lang "action.remove"}}</button></form>
+              <form class="inline js-tunnel-action" data-action="remove" data-confirm="{{tf $lang "action.remove.confirm" .DisplayName}}" method="post" action="{{url "/tunnels/"}}{{.Name}}/remove"><button class="btn-danger btn-sm" type="submit">{{t $lang "action.remove"}}</button></form>
               <a class="btn btn-ghost btn-sm" href="{{url "/tunnels/"}}{{.Name}}/logs">{{t $lang "action.logs"}}</a>
             </div>
           </td>
@@ -111,6 +111,12 @@
     var tr = document.querySelector('tr[data-tunnel="' + CSS.escape(row.Name) + '"]');
     if (!tr) return;
 
+    [["name",row.DisplayName || row.Name],["region",row.Region],["binding",row.Binding]].forEach(function(pair){
+      var cell=tr.querySelector('[data-role="'+pair[0]+'"]');
+      if(cell && typeof pair[1]==="string") cell.textContent=pair[1];
+    });
+    var remove = tr.querySelector('[data-action="remove"]');
+    if(remove) remove.dataset.confirm = {{tf .Lang "action.remove.confirm" "__LOCATION__"}}.replace("__LOCATION__",row.DisplayName || row.Name);
     var statusEl = tr.querySelector('[data-role="status"]');
     if (statusEl) {
       statusEl.className = "badge " + row.StatusClass;

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 )
 
 // One serialized lifecycle for the panel, Telegram, CLI and restore. Keep
@@ -63,7 +65,12 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			input.Protocols = previous.Protocols
 		}
 	}
-	input, err = normalizeLocation(input, previous)
+	normalizePrevious := previous
+	if previous != nil && input.Protocols != nil {
+		old := m.editableLocation(*previous)
+		normalizePrevious = &old
+	}
+	input, err = normalizeLocation(input, normalizePrevious)
 	if err != nil {
 		return 400, err
 	}
@@ -81,7 +88,7 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		if t.Name == editID {
 			continue
 		}
-		for _, port := range t.ports() {
+		for _, port := range m.reservedPorts(t) {
 			used[port] = true
 		}
 	}
@@ -95,7 +102,7 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 	}
 	retained := map[int]bool{}
 	if previous != nil && running {
-		for _, p := range previous.ports() {
+		for _, p := range m.reservedPorts(*previous) {
 			retained[p] = true
 		}
 	}
@@ -143,18 +150,66 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			return 409, err
 		}
 	}
-	if previous != nil && reflect.DeepEqual(*previous, input) {
-		return 0, nil
-	}
-
 	path := filepath.Join(m.configs, input.Name+".json")
 	original, readErr := os.ReadFile(path)
 	if previous != nil && readErr != nil {
 		return 500, fmt.Errorf("read previous config: %w", readErr)
 	}
+	if previous != nil && input.Protocols == nil {
+		var oldConfig, globalConfig map[string]any
+		if err := json.Unmarshal(original, &oldConfig); err != nil {
+			return 500, fmt.Errorf("invalid previous config: %w", err)
+		}
+		globalConfig = map[string]any{}
+		if strings.TrimSpace(m.creds.ConfigJSON) != "" {
+			if err := json.Unmarshal([]byte(m.creds.ConfigJSON), &globalConfig); err != nil || globalConfig == nil {
+				return 400, fmt.Errorf("invalid deployment config")
+			}
+		}
+		for _, key := range []string{"DisableLocalHTTPProxy", "LocalHttpProxyPort"} {
+			var value any
+			for k, v := range oldConfig {
+				if strings.EqualFold(k, key) {
+					value = v
+					break
+				}
+			}
+			// Core defaults to HTTP enabled when the disable flag is absent.
+			if key == "DisableLocalHTTPProxy" && value == nil {
+				value = false
+			}
+			setConfigValue(globalConfig, key, value)
+		}
+		body, err := json.Marshal(globalConfig)
+		if err != nil {
+			return 500, err
+		}
+		m.creds.ConfigJSON = string(body)
+	}
 	if previous == nil && !os.IsNotExist(readErr) {
 		return 409, fmt.Errorf("existing location config requires recovery before create")
 	}
+	candidate, err := renderTunnelConfig(m.data, input, m.creds)
+	if err != nil {
+		return 400, fmt.Errorf("prepare location config: %w", err)
+	}
+	var beforeObj, afterObj any
+	if previous != nil && reflect.DeepEqual(*previous, input) &&
+		json.Unmarshal(original, &beforeObj) == nil && json.Unmarshal(candidate, &afterObj) == nil && reflect.DeepEqual(beforeObj, afterObj) {
+		return 0, nil
+	}
+	// A legacy unmanaged HTTP port is not part of the managed registry
+	// schema, but a configured positive port still needs collision checks.
+	ports := input.ports()
+	if input.Protocols == nil {
+		if enabled, port := legacyHTTPSettings(candidate); enabled && port > 0 {
+			if used[port] || (!retained[port] && !portAvailable(port)) {
+				return 409, fmt.Errorf("legacy HTTP port %d unavailable", port)
+			}
+			ports = append(ports, port)
+		}
+	}
+
 	updated := append([]Tunnel(nil), list...)
 	if previous == nil {
 		updated = append(updated, input)
@@ -223,12 +278,12 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		}
 		return 500, cause
 	}
-	for _, p := range input.ports() {
+	for _, p := range ports {
 		if !portAvailable(p) {
 			return restoreBeforeStart(fmt.Errorf("port %d became unavailable", p))
 		}
 	}
-	if err = writeTunnelConfig(m.configs, m.data, input, m.creds); err != nil {
+	if err = installTunnelConfig(m.configs, m.data, input, candidate); err != nil {
 		return restoreBeforeStart(fmt.Errorf("write config: %w", err))
 	}
 	if err = saveRegistry(m.registry, updated); err != nil {

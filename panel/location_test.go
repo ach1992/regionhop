@@ -61,7 +61,7 @@ func TestLocationConfigPrivateAndManaged(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("{}"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTunnelConfig(dir, dir, location, psiphonCreds{ConfigJSON: `{"regionhopsocksaccess":"public","RegionHopSocksAllowedCIDRs":["0.0.0.0/0"],"listeninterface":"any","OtherSetting":42}`}); err != nil {
+	if err := writeTestTunnelConfig(dir, dir, location, psiphonCreds{ConfigJSON: `{"regionhopsocksaccess":"public","RegionHopSocksAllowedCIDRs":["0.0.0.0/0"],"listeninterface":"any","OtherSetting":42}`}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(cfgPath)

@@ -14,7 +14,7 @@ import (
 // the unprivileged panel process wrote — see install.sh's
 // fix_prefix_ownership for the full reasoning. data/ is where the panel
 // legitimately writes at runtime.
-const extraConfigPath = "/opt/psi-panel/data/extra-config.json"
+var extraConfigPath = "/opt/psi-panel/data/extra-config.json"
 
 // psiphonCreds holds the user-supplied Psiphon config, applied to every new
 // location. It's a raw JSON object pasted in from the user's own legitimate
@@ -68,14 +68,12 @@ func loadExtraConfigJSON() string {
 
 func saveExtraConfigJSON(s string) error {
 	if strings.TrimSpace(s) == "" {
-		os.Remove(extraConfigPath)
+		if err := os.Remove(extraConfigPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		return nil
 	}
-	tmp := extraConfigPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(s), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, extraConfigPath)
+	return writePrivateFile(extraConfigPath, []byte(s))
 }
 
 // validateExtraConfigJSON requires either an empty string or a JSON object
@@ -100,27 +98,34 @@ func validateExtraConfigJSON(s string) error {
 // pasted JSON can never change a managed SOCKS access policy or override the
 // port allocator's assignment — that guarantee doesn't depend on the
 // content of ConfigJSON at all.
-func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds) error {
+func installTunnelConfig(configsDir, dataDir string, t Tunnel, body []byte) error {
+	if !validName(t.Name) {
+		return fmt.Errorf("invalid location identity")
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, t.Name), 0700); err != nil {
+		return err
+	}
+	return writePrivateFile(filepath.Join(configsDir, t.Name+".json"), body)
+}
+
+func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, error) {
 	var err error
 	t, err = normalizeLocation(t, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if (t.socksEnabled() && t.SocksPort == 0) || (t.httpEnabled() && t.HTTPPort == 0) {
-		return fmt.Errorf("enabled proxy requires an assigned port")
+		return nil, fmt.Errorf("enabled proxy requires an assigned port")
 	}
 	dir := filepath.Join(dataDir, t.Name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 
 	cfg := map[string]any{}
 	if strings.TrimSpace(creds.ConfigJSON) != "" {
 		if err := json.Unmarshal([]byte(creds.ConfigJSON), &cfg); err != nil {
-			return fmt.Errorf("invalid config JSON: %w", err)
+			return nil, fmt.Errorf("invalid config JSON: %w", err)
 		}
 		if cfg == nil {
-			return fmt.Errorf("invalid config JSON: expected an object, not null")
+			return nil, fmt.Errorf("invalid config JSON: expected an object, not null")
 		}
 	}
 
@@ -135,7 +140,7 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 	// The panel's own upstream setting wins over one in the pasted JSON;
 	// when unset, whatever the pasted JSON says (if anything) stands.
 	if creds.UpstreamProxyURL != "" {
-		cfg["UpstreamProxyUrl"] = creds.UpstreamProxyURL
+		setConfigValue(cfg, "UpstreamProxyUrl", creds.UpstreamProxyURL)
 	}
 
 	// Go's config decoder accepts case-insensitive JSON keys. Remove aliases
@@ -170,30 +175,77 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		protected["EnableLightProxy"] = false
 		protected["DisableTunnels"] = false
 	}
-	for key := range cfg {
-		for protectedKey := range protected {
-			if strings.EqualFold(key, protectedKey) {
-				delete(cfg, key)
-				break
-			}
-		}
-	}
 	for key, value := range protected {
-		cfg[key] = value
+		setConfigValue(cfg, key, value)
 	}
 
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	path := filepath.Join(configsDir, t.Name+".json")
-	return writePrivateFile(path, body)
+	return body, nil
+}
+
+func setConfigValue(m map[string]any, key string, value any) {
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			delete(m, k)
+		}
+	}
+	if value != nil {
+		m[key] = value
+	}
 }
 
 func setDefault(m map[string]any, key string, val any) {
-	if _, ok := m[key]; !ok {
-		m[key] = val
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			return
+		}
 	}
+	m[key] = val
+}
+
+// Use the same case-insensitive JSON key semantics as the Core. Legacy
+// HTTP is only inspected for pre-fork locations, never inferred from the
+// current global deployment configuration for an already-installed unit.
+func legacyHTTPConfig(configs string, t Tunnel) (bool, int) {
+	if t.Protocols != nil || !validName(t.Name) {
+		return false, 0
+	}
+	body, err := os.ReadFile(filepath.Join(configs, t.Name+".json"))
+	if err != nil {
+		return false, 0
+	}
+	return legacyHTTPSettings(body)
+}
+
+func legacyHTTPSettings(body []byte) (bool, int) {
+	var config struct {
+		DisableLocalHTTPProxy bool
+		LocalHttpProxyPort    int
+		UseUnixDomainSockets  bool
+	}
+	if json.Unmarshal(body, &config) != nil || config.DisableLocalHTTPProxy || config.UseUnixDomainSockets || config.LocalHttpProxyPort < 0 || config.LocalHttpProxyPort > 65535 {
+		return false, 0
+	}
+	return true, config.LocalHttpProxyPort
+}
+
+func (m locationManager) editableLocation(t Tunnel) Tunnel {
+	if enabled, port := legacyHTTPConfig(m.configs, t); enabled {
+		t.Protocols = []string{"socks5", "http"}
+		t.HTTPPort = port
+	}
+	return t
+}
+
+func (m locationManager) reservedPorts(t Tunnel) []int {
+	ports := t.ports()
+	if enabled, port := legacyHTTPConfig(m.configs, t); enabled && port > 0 && port != t.SocksPort {
+		ports = append(ports, port)
+	}
+	return ports
 }
 
 func removeTunnelConfig(configsDir string, name string) error {
@@ -220,7 +272,7 @@ func ensureNoEstablishTimeout(dir string) {
 		}
 		cfg["EstablishTunnelTimeoutSeconds"] = 0
 		if out, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-			os.WriteFile(f, out, 0o600)
+			writePrivateFile(f, out)
 		}
 	}
 }

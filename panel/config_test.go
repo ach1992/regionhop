@@ -9,6 +9,14 @@ import (
 	"testing"
 )
 
+func writeTestTunnelConfig(configs, data string, t Tunnel, c psiphonCreds) error {
+	body, err := renderTunnelConfig(data, t, c)
+	if err != nil {
+		return err
+	}
+	return installTunnelConfig(configs, data, t, body)
+}
+
 func TestEnsureNoEstablishTimeout(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "a.json"), []byte(`{"EgressRegion":"NL"}`), 0o600)
@@ -28,7 +36,7 @@ func TestProtectedConfigAliases(t *testing.T) {
 	dir := t.TempDir()
 	location := Tunnel{Name: "test", Region: "DE", SocksPort: 19023}
 	creds := psiphonCreds{ConfigJSON: `{"egressregion":"US","localSocksProxyPort":1234,"listeninterface":"any","disableLocalSocksProxy":true,"dataRootDirectory":"/elsewhere","regionhopsocksusername":"ignored","regionhopsockspassword":"ignored","useunixdomainsockets":true,"OtherSetting":"preserved"}`}
-	if err := writeTunnelConfig(dir, dir, location, creds); err != nil {
+	if err := writeTestTunnelConfig(dir, dir, location, creds); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, location.Name+".json"))

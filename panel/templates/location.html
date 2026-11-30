@@ -17,7 +17,7 @@
 <form class="location-form" method="post" action="{{if $f.Editing}}{{url "/tunnels/"}}{{$f.ID}}/edit{{else}}{{url "/tunnels/add"}}{{end}}">
   <div class="location-grid">
     <div class="field"><label for="location-name">{{t $lang "add.name"}}</label>
-      <input id="location-name" name="name" value="{{$f.Name}}" placeholder="{{t $lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9-]{0,61}" dir="ltr">
+      <input type="text" id="location-name" name="name" value="{{$f.Name}}" placeholder="{{t $lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9\-]{0,61}" dir="ltr">
       {{if $f.Editing}}<small class="note">ID: {{$f.ID}}</small>{{end}}
     </div>
     <div class="field"><label for="location-region">{{t $lang "location.region"}}</label>
@@ -27,7 +27,7 @@
       </select>
     </div>
     <div class="field" data-when="custom"><label for="location-custom-region">{{t $lang "location.custom"}}</label>
-      <input id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
+      <input type="text" id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
     </div>
   </div>
   <fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
@@ -66,7 +66,7 @@
           <option value="custom" {{if eq $f.InterfaceMode "custom"}}selected{{end}}>{{t $lang "location.custom_interface"}}</option>
         </select>
       </div>
-      <div class="field" data-when="interface"><label for="location-interface">{{t $lang "location.interface"}}</label><input id="location-interface" name="interface_name" list="location-interfaces" value="{{$f.InterfaceName}}" dir="ltr">
+      <div class="field" data-when="interface"><label for="location-interface">{{t $lang "location.interface"}}</label><input type="text" id="location-interface" name="interface_name" list="location-interfaces" value="{{$f.InterfaceName}}" dir="ltr">
         <datalist id="location-interfaces">{{range $f.Interfaces}}<option value="{{.}}">{{end}}</datalist>
       </div>
     </div>
@@ -76,10 +76,10 @@
   <fieldset class="location-fieldset"><legend>{{t $lang "location.authentication"}}</legend>
     <label class="location-check"><input type="checkbox" name="require_auth" {{if $f.Auth}}checked{{end}}> {{t $lang "location.require_auth"}}</label>
     <div class="location-grid" data-when="auth">
-      <div class="field"><label for="location-user">{{t $lang "location.username"}}</label><input id="location-user" name="username" value="{{$f.Username}}" autocomplete="off" dir="ltr"></div>
+      <div class="field"><label for="location-user">{{t $lang "location.username"}}</label><input type="text" id="location-user" name="username" value="{{$f.Username}}" autocomplete="off" dir="ltr"></div>
       <div class="field"><label for="location-password">{{t $lang "location.password"}}</label><input id="location-password" name="password" type="password" autocomplete="new-password" dir="ltr">
         {{if $f.HasPassword}}<small class="note">{{t $lang "location.password_keep"}}</small>{{end}}</div>
-      <div class="card-sub">{{t $lang "location.cleartext"}}</div>
+      <div class="card-sub location-full">{{t $lang "location.cleartext"}}</div>
     </div>
     <div class="location-public-warning" data-when="unsafe-public">
       <label class="location-check"><input type="checkbox" name="confirm_public"> {{t $lang "location.public_warning"}}</label>
