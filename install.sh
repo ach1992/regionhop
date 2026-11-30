@@ -527,6 +527,9 @@ build_release_from_source() (
   # Keep build state inside the private release stage, not the host's cache.
   export GOTOOLCHAIN=local CGO_ENABLED=0
   export GOPATH="$stage/gopath" GOCACHE="$stage/gocache"
+  # Keep compiler work and temporary files off a potentially small /tmp tmpfs.
+  mkdir -p "$stage/tmp" || return 1
+  export TMPDIR="$stage/tmp" GOTMPDIR="$stage/tmp"
   ensure_go "$stage" || return 1
   fetch_exact_source https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "$PSIPHON_COMMIT" "$stage/psiphon" &&
     fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" || return 1
@@ -638,7 +641,8 @@ activate_release() {
 
 install_release() {
   local stage rc=0
-  stage=$(mktemp -d) || return 1
+  ensure_admin_dir || return 1
+  stage=$(mktemp -d "$ADMIN_DIR/install.XXXXXX") || return 1
   if ! stage_release "$stage"; then
     rm -rf -- "$stage"
     return 1
@@ -1111,7 +1115,7 @@ check_update() {
   echo "Up to date."
 }
 
-lock_update() {
+ensure_admin_dir() {
   if [[ ! -d "$ADMIN_DIR" ]]; then
     install -d -m 0700 -o root -g root "$ADMIN_DIR" || return 1
   fi
@@ -1119,6 +1123,10 @@ lock_update() {
     echo "Unsafe RegionHop admin directory; reconcile its ownership and permissions." >&2
     return 1
   fi
+}
+
+lock_update() {
+  ensure_admin_dir || return 1
   if [[ ! /proc/$$/fd/9 -ef "$ADMIN_DIR/update.lock" ]]; then
     exec 9>>"$ADMIN_DIR/update.lock"
   fi

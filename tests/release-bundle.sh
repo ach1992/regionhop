@@ -53,6 +53,33 @@ pack
 # shellcheck disable=SC2218
 download_release_bundle "v$(repo_version)" amd64 "$work/staged"
 
+# A source build keeps compiler work and its cache on the staging filesystem,
+# including when the inherited /tmp is a small tmpfs. Stop at ensure_go:
+# this test exercises the real pre-build environment without network access.
+(
+  ensure_go() {
+    [[ "$GOTMPDIR" == "$1/tmp" && "$TMPDIR" == "$1/tmp" && -d "$GOTMPDIR" && "$GOPATH" == "$1/gopath" && "$GOCACHE" == "$1/gocache" ]] || return 1
+    touch "$work/build-environment-verified"
+    return 1
+  }
+  if build_release_from_source "$work/staged"; then exit 1; fi
+  [[ -f "$work/build-environment-verified" ]]
+)
+
+# Initial installations also stage under the root-owned admin directory.
+(
+  ADMIN_DIR="$work/admin"
+  ensure_admin_dir() { mkdir -p "$ADMIN_DIR"; }
+  stage_release() {
+    [[ "$1" == "$ADMIN_DIR"/install.* && -d "$1" ]] || return 1
+    touch "$work/install-stage-verified"
+    return 1
+  }
+  if install_release; then exit 1; fi
+  [[ -f "$work/install-stage-verified" ]]
+  [[ -z "$(find "$ADMIN_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+)
+
 # Supported architecture download errors cannot trigger an implicit source
 # build. On an unbundled architecture the pinned source path is selected.
 detect_arch() { echo amd64; }
