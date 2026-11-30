@@ -106,11 +106,7 @@ func saveAutoRestart(s autoRestartSettings) error {
 	if err != nil {
 		return err
 	}
-	tmp := autoRestartPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, autoRestartPath)
+	return writePrivateFile(autoRestartPath, b)
 }
 
 // autoRestartStep is the whole scheduling decision, kept free of I/O so it
@@ -169,7 +165,9 @@ func (a *app) autoRestartTick(now time.Time) {
 // because the registry is re-read under the lock each time, a location
 // removed mid-wave is skipped instead of being started again.
 func (a *app) restartAllRunning(s autoRestartSettings) {
-	list, err := loadRegistry(registryPath)
+	a.mu.Lock()
+	list, err := loadRegistry(a.locations().registry)
+	a.mu.Unlock()
 	if err != nil {
 		log.Printf("auto-restart: cannot read the location list: %v", err)
 		return
@@ -181,7 +179,12 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 			continue
 		}
 		covered++
-		n, verdict := restartUntilGood(s, a.realGateDeps(t.Name, fmt.Sprintf("127.0.0.1:%d", t.SocksPort), s))
+		endpoint, err := a.diagnosticEndpoint(t.Name)
+		if err != nil {
+			log.Printf("auto-restart: %s: %v", t.Name, err)
+			continue
+		}
+		n, verdict := restartUntilGood(s, a.realGateDeps(t.Name, endpoint, s))
 		logGateOutcome(t.Name, n, verdict)
 		if n > 0 {
 			restarted++
@@ -191,31 +194,18 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 	log.Printf("auto-restart: restarted %d of %d covered locations", restarted, covered)
 }
 
-func (a *app) restartIfRunning(name string) bool {
+func (a *app) restartIfRunning(name string, expected proxyEndpoint) (proxyEndpoint, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	current, err := loadRegistry(registryPath)
-	if err != nil {
-		return false
+	if expected.guard == nil || !expected.guard.currentLocked() {
+		return proxyEndpoint{}, false
 	}
-	still := false
-	for _, t := range current {
-		if t.Name == name {
-			still = true
-			break
-		}
-	}
-	if !still {
-		return false
-	}
-	if st := tunnelStatus(name); st != "active" && st != "activating" {
-		return false
-	}
-	if err := restartTunnel(name); err != nil {
+	if err := a.locations().action(name, "restart"); err != nil {
 		log.Printf("auto-restart: %s: %v", name, err)
-		return false
+		return proxyEndpoint{}, false
 	}
-	return true
+	current, err := a.diagnosticEndpointLocked(name)
+	return current, err == nil && current.guard.expected.spec == expected.guard.expected.spec
 }
 
 func formatScheduleTime(unix int64) string {

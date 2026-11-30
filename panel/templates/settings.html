@@ -288,8 +288,9 @@
             <p>{{t .Lang "backup.desc"}}</p>
           </header>
           <div class="set-body">
+            {{if .BackupError}}<div class="alert alert-error" role="alert">{{.BackupError}}</div>{{end}}
             {{if .ImportResult}}
-            <div class="alert alert-success">
+            <div class="alert {{if .ImportResult.Skipped}}alert-update{{else}}alert-success{{end}}" role="status">
               {{tf .Lang "backup.import.added" (len .ImportResult.Added)}}
               {{if .ImportResult.Skipped}}<br>{{tf .Lang "backup.import.skipped" (len .ImportResult.Skipped)}}
               <ul>{{range $name, $reason := .ImportResult.Skipped}}<li>{{$name}}: {{$reason}}</li>{{end}}</ul>
@@ -298,8 +299,9 @@
             {{end}}
             <div class="row">
               <a class="btn btn-ghost" href="{{url "/backup/export"}}">{{t .Lang "backup.export"}}</a>
-              <form class="inline" method="post" action="{{url "/backup/import"}}" enctype="multipart/form-data" id="backup-import-form">
+              <form class="inline" method="post" action="{{url "/backup/import"}}#backup" enctype="multipart/form-data" id="backup-import-form">
                 <input type="file" name="backup_file" id="backup-file" accept=".json,application/json" required hidden>
+                <label class="location-check"><input type="checkbox" name="confirm_public"> {{t .Lang "location.restore_public"}}</label>
                 <button type="button" class="btn-ghost" id="backup-import-btn">{{t .Lang "backup.import"}}</button>
               </form>
             </div>

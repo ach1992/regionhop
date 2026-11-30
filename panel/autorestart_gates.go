@@ -49,6 +49,7 @@ type gateDeps struct {
 	latency   func() probeResult // real-delay probe, best of two
 	exitIP    func() string
 	gemini    func() geminiResult
+	valid     func() bool
 }
 
 // restartUntilGood restarts one location and, when gates are configured,
@@ -61,7 +62,7 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 	}
 	for try := 1; try <= s.Tries(); try++ {
 		if !d.restart() {
-			return restarts, "stopped or removed meanwhile"
+			return restarts, "stopped, removed or changed meanwhile"
 		}
 		restarts++
 		if !s.hasGates() {
@@ -72,6 +73,9 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 			continue
 		}
 		ok, why := checkGates(s, before, d)
+		if d.valid != nil && !d.valid() {
+			return restarts, "location changed during diagnostics"
+		}
 		if ok {
 			return restarts, ""
 		}
@@ -112,21 +116,31 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 	return true, ""
 }
 
-func (a *app) realGateDeps(name, socksAddr string, s autoRestartSettings) gateDeps {
+func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
-		restart:   func() bool { return a.restartIfRunning(name) },
-		connected: func() bool { return waitSocksUp(socksAddr, reconnectTimeout) },
-		latency:   func() probeResult { return bestRealDelay(socksAddr, s.MaxLatencyMs) },
-		exitIP:    func() string { return fetchExitIP(socksAddr) },
-		gemini:    func() geminiResult { return checkGemini(socksAddr) },
+		restart: func() bool {
+			next, ok := a.restartIfRunning(name, endpoint)
+			if ok {
+				endpoint = next
+			}
+			return ok
+		},
+		valid:     func() bool { return endpoint.guard != nil && endpoint.guard.valid() },
+		connected: func() bool { return waitSocksUp(endpoint, reconnectTimeout) },
+		latency:   func() probeResult { return bestRealDelay(endpoint, s.MaxLatencyMs) },
+		exitIP:    func() string { return fetchExitIP(endpoint) },
+		gemini:    func() geminiResult { return checkGemini(endpoint) },
 	}
 }
 
 // waitSocksUp polls until a connection through the location's proxy works.
-func waitSocksUp(socksAddr string, max time.Duration) bool {
+func waitSocksUp(endpoint proxyEndpoint, max time.Duration) bool {
 	deadline := time.Now().Add(max)
 	for time.Now().Before(deadline) {
-		if probeTCP(socksAddr).OK {
+		if endpoint.guard != nil && !endpoint.guard.valid() {
+			return false
+		}
+		if probeTCP(endpoint).OK {
 			return true
 		}
 		time.Sleep(3 * time.Second)
@@ -137,12 +151,12 @@ func waitSocksUp(socksAddr string, max time.Duration) bool {
 // bestRealDelay measures the real delay (with the exit IP), and measures once
 // more if the first sample failed or was over the limit, keeping the better
 // one: a single slow sample right after a reconnect shouldn't cost a restart.
-func bestRealDelay(socksAddr string, maxMs int) probeResult {
-	r := runProbe("real", socksAddr)
+func bestRealDelay(endpoint proxyEndpoint, maxMs int) probeResult {
+	r := runProbe("real", endpoint)
 	if r.OK && r.LatencyMs <= maxMs {
 		return r
 	}
-	if r2 := runProbe("real", socksAddr); r2.OK && (!r.OK || r2.LatencyMs < r.LatencyMs) {
+	if r2 := runProbe("real", endpoint); r2.OK && (!r.OK || r2.LatencyMs < r.LatencyMs) {
 		return r2
 	}
 	return r

@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,7 +15,7 @@ import (
 // by install.sh; it falls back to "dev" for local/manual builds.
 var CurrentVersion = "dev"
 
-const releasesAPI = "https://api.github.com/repos/freeb5d/regionhop/releases/latest"
+const releasesAPI = "https://api.github.com/repos/ach1992/regionhop/releases/latest"
 
 type updateStatus struct {
 	mu        sync.Mutex
@@ -31,20 +33,38 @@ func (u *updateStatus) snapshot() (latest string, available bool, checkedAt time
 	return u.latest, avail, u.checkedAt, u.checkErr
 }
 
-// versionLess reports whether a < b for dotted numeric version strings
-// (e.g. "1.2.0" < "1.10.0"). Non-numeric or malformed parts sort as 0.
+// Fork tags are ordered by upstream version and then ACh revision. An
+// upstream version is revision zero, not a prerelease of its fork.
+var releaseVersionPattern = regexp.MustCompile(`^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-ach\.([1-9][0-9]*))?$`)
+
+func releaseVersion(s string) ([4]uint64, bool) {
+	var version [4]uint64
+	parts := releaseVersionPattern.FindStringSubmatch(s)
+	if parts == nil {
+		return version, false
+	}
+	for i, part := range parts[1:] {
+		if part == "" {
+			continue
+		}
+		value, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return version, false
+		}
+		version[i] = value
+	}
+	return version, true
+}
+
 func versionLess(a, b string) bool {
-	as, bs := strings.Split(a, "."), strings.Split(b, ".")
-	for i := 0; i < len(as) || i < len(bs); i++ {
-		var an, bn int
-		if i < len(as) {
-			an, _ = strconv.Atoi(as[i])
-		}
-		if i < len(bs) {
-			bn, _ = strconv.Atoi(bs[i])
-		}
-		if an != bn {
-			return an < bn
+	av, okA := releaseVersion(a)
+	bv, okB := releaseVersion(b)
+	if !okA || !okB {
+		return false
+	}
+	for i := range av {
+		if av[i] != bv[i] {
+			return av[i] < bv[i]
 		}
 	}
 	return false
@@ -97,10 +117,16 @@ func fetchLatestVersion() (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("release lookup: HTTP %d", resp.StatusCode)
+	}
 
 	var rel ghRelease
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
 		return "", err
+	}
+	if _, ok := releaseVersion(rel.TagName); !ok {
+		return "", fmt.Errorf("release lookup: invalid version tag")
 	}
 	return strings.TrimPrefix(rel.TagName, "v"), nil
 }

@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply a published RegionHop release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/regionhop-admin/update-bootstrap.sh update
+# The updater must not run in psi-panel's cgroup: restarting the panel
+# would otherwise kill the update process before it can finish or recover.
+TimeoutStartSec=infinity

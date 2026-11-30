@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +64,7 @@ func TestXUIApply(t *testing.T) {
 	f := newFakeXUI(t, `{"log":{"loglevel":"warning"},"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"regionhop-old","protocol":"socks","settings":{"address":"127.0.0.1","port":1}},{"tag":"mine","protocol":"vless"}]}`)
 	s := xuiSettings{Enabled: true, URL: f.srv.URL + "/base", Token: "tok"}
 
-	changed, err := xuiApply(&s, map[string]int{"de": 19000, "us": 19001})
+	changed, err := xuiApply(&s, map[string]proxyEndpoint{"de": {Address: "127.0.0.1:19000"}, "us": {Address: "127.0.0.1:19001"}})
 	if err != nil || !changed {
 		t.Fatalf("first apply: %v %v", changed, err)
 	}
@@ -75,11 +77,11 @@ func TestXUIApply(t *testing.T) {
 	}
 
 	// Same state again: nothing may be written (a save restarts 3x-ui's Xray).
-	if changed, err = xuiApply(&s, map[string]int{"de": 19000, "us": 19001}); err != nil || changed || f.updates != 1 {
+	if changed, err = xuiApply(&s, map[string]proxyEndpoint{"de": {Address: "127.0.0.1:19000"}, "us": {Address: "127.0.0.1:19001"}}); err != nil || changed || f.updates != 1 {
 		t.Fatalf("second apply: changed=%v err=%v updates=%d", changed, err, f.updates)
 	}
 	// A moved port is corrected, a removed location is dropped.
-	if changed, err = xuiApply(&s, map[string]int{"de": 19005}); err != nil || !changed {
+	if changed, err = xuiApply(&s, map[string]proxyEndpoint{"de": {Address: "127.0.0.1:19005"}}); err != nil || !changed {
 		t.Fatalf("third apply: %v %v", changed, err)
 	}
 	if got := strings.Join(tags(t, f.cfg), ","); strings.Contains(got, "us") || !strings.Contains(f.cfg, "19005") {
@@ -183,5 +185,61 @@ func TestXUIRedirectAndUnauthorizedMessages(t *testing.T) {
 	_, _, err = xuiGetConfig(&xuiSettings{URL: srv.URL, Token: "x"})
 	if err == nil || !strings.Contains(err.Error(), "token was not accepted") {
 		t.Fatalf("401: %v", err)
+	}
+}
+
+func TestXUIManagedAuthentication(t *testing.T) {
+	f := newFakeXUI(t, `{"outbounds":[{"tag":"direct","protocol":"freedom"}]}`)
+	s := xuiSettings{URL: f.srv.URL + "/base", Token: "tok"}
+	e := proxyEndpoint{Address: "[::1]:19004", Username: "fixture-user", Password: "fixture-password"}
+	want := map[string]proxyEndpoint{"de": e}
+	if changed, err := xuiApply(&s, want); err != nil || !changed {
+		t.Fatal("initial authenticated sync", err)
+	}
+	var cfg struct{ Outbounds []json.RawMessage }
+	if err := json.Unmarshal([]byte(f.cfg), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Outbounds) != 2 || !outboundMatches(cfg.Outbounds[1], e) {
+		t.Fatal("authenticated outbound not preserved")
+	}
+	if changed, err := xuiApply(&s, want); err != nil || changed {
+		t.Fatal("unnecessary update", err)
+	}
+	e.Password = "fixture-replacement"
+	want["de"] = e
+	if changed, err := xuiApply(&s, want); err != nil || !changed {
+		t.Fatal("credential rotation failed", err)
+	}
+	e.Username, e.Password = "", ""
+	want["de"] = e
+	if changed, err := xuiApply(&s, want); err != nil || !changed {
+		t.Fatal("credential removal failed", err)
+	}
+	if strings.Contains(f.cfg, "fixture-") {
+		t.Fatal("stale credentials remained")
+	}
+}
+
+func TestManagedProxyOutboundAcceptedByXray(t *testing.T) {
+	bin := os.Getenv("XRAY_BIN")
+	if bin == "" {
+		t.Skip("XRAY_BIN not set")
+	}
+	for _, protocol := range []string{"socks5", "http"} {
+		t.Run(protocol, func(t *testing.T) {
+			e := proxyEndpoint{Protocol: protocol, Address: "127.0.0.1:17001", Username: "fixture-user", Password: "fixture-password"}
+			cfg, err := json.Marshal(map[string]any{"outbounds": []json.RawMessage{xuiOutbound("fixture", e)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "xray.json")
+			if err := os.WriteFile(path, cfg, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := xrayTestWith(bin, path); err != nil {
+				t.Fatal("pinned Xray rejected authenticated managed outbound", err)
+			}
+		})
 	}
 }

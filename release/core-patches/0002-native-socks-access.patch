@@ -1,0 +1,296 @@
+diff --git a/psiphon/config.go b/psiphon/config.go
+index 78f1bdb..496b8c1 100644
+--- a/psiphon/config.go
++++ b/psiphon/config.go
+@@ -199,6 +199,11 @@ type Config struct {
+ 	// They are local proxy credentials, not Psiphon server credentials.
+ 	RegionHopSocksUsername string `json:",omitempty"`
+ 	RegionHopSocksPassword string `json:",omitempty"`
++	// Managed SOCKS network policy is independent of the HTTP listener.
++	// Empty access retains the upstream behavior for other Core consumers.
++	RegionHopSocksAccess          string   `json:",omitempty"`
++	RegionHopSocksListenInterface string   `json:",omitempty"`
++	RegionHopSocksAllowedCIDRs    []string `json:",omitempty"`
+ 
+ 	// LocalHttpProxyPort specifies a port number for the local HTTP proxy
+ 	// running at 127.0.0.1. For the default value, 0, the system selects a
+diff --git a/psiphon/regionhop_socks_policy.go b/psiphon/regionhop_socks_policy.go
+new file mode 100644
+index 0000000..03bd8ac
+--- /dev/null
++++ b/psiphon/regionhop_socks_policy.go
+@@ -0,0 +1,98 @@
++/*
++ * Copyright (c) 2026, RegionHop contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package psiphon
++
++import (
++	"fmt"
++	"net"
++	"net/netip"
++
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
++)
++
++// regionHopSocksPolicy deliberately changes only the native SOCKS listener.
++// Named interfaces use the first usable IPv4 address, or IPv6 if no IPv4
++// exists, consistently with the panel's local-consumer address selection.
++func regionHopSocksPolicy(c *Config, upstreamIP string) (string, func(net.Conn) bool, error) {
++	if c.RegionHopSocksAccess == "" {
++		return upstreamIP, nil, nil
++	}
++	if c.UseUnixDomainSockets {
++		return "", nil, fmt.Errorf("managed SOCKS access requires a TCP listener")
++	}
++	var prefixes []netip.Prefix
++	switch c.RegionHopSocksAccess {
++	case "local":
++		return "127.0.0.1", func(conn net.Conn) bool {
++			peer, ok := conn.RemoteAddr().(*net.TCPAddr)
++			return ok && peer.IP.IsLoopback()
++		}, nil
++	case "allowlist":
++		if len(c.RegionHopSocksAllowedCIDRs) == 0 {
++			return "", nil, fmt.Errorf("SOCKS allowlist requires at least one address")
++		}
++		for _, raw := range c.RegionHopSocksAllowedCIDRs {
++			p, err := netip.ParsePrefix(raw)
++			if err != nil || p.Addr().Is4In6() {
++				return "", nil, fmt.Errorf("invalid SOCKS allowlist prefix")
++			}
++			prefixes = append(prefixes, p.Masked())
++		}
++	case "public":
++	default:
++		return "", nil, fmt.Errorf("invalid SOCKS access policy")
++	}
++	var addr string
++	switch c.RegionHopSocksListenInterface {
++	case "", "any":
++		// An unspecified IP passed to net.Listen("tcp", ...) uses the
++		// platform's supported wildcard families, not just IPv4.
++		addr = ""
++	default:
++		iface, err := net.InterfaceByName(c.RegionHopSocksListenInterface)
++		if err != nil || iface.Flags&net.FlagUp == 0 {
++			return "", nil, fmt.Errorf("SOCKS listen interface unavailable")
++		}
++		v4, v6, err := common.GetInterfaceIPAddresses(iface.Name)
++		if err != nil {
++			return "", nil, fmt.Errorf("SOCKS listen interface has no usable address")
++		}
++		if v4 != nil {
++			addr = v4.String()
++		} else {
++			addr = v6.String()
++		}
++	}
++	if c.RegionHopSocksAccess == "public" {
++		return addr, nil, nil
++	}
++	return addr, func(conn net.Conn) bool {
++		peer, ok := conn.RemoteAddr().(*net.TCPAddr)
++		if !ok {
++			return false
++		}
++		local, _ := conn.LocalAddr().(*net.TCPAddr)
++		return regionHopAllowedPeer(peer.IP, local, prefixes)
++	}, nil
++}
++
++func regionHopAllowedPeer(ip net.IP, local *net.TCPAddr, prefixes []netip.Prefix) bool {
++	// The server's own local consumers must retain access even when
++	// binding to an assigned interface address instead of loopback.
++	if ip.IsLoopback() || (local != nil && ip.Equal(local.IP)) {
++		return true
++	}
++	peer, ok := netip.AddrFromSlice(ip)
++	if !ok {
++		return false
++	}
++	for _, p := range prefixes {
++		if p.Contains(peer.Unmap()) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/psiphon/regionhop_socks_policy_test.go b/psiphon/regionhop_socks_policy_test.go
+new file mode 100644
+index 0000000..ac49d21
+--- /dev/null
++++ b/psiphon/regionhop_socks_policy_test.go
+@@ -0,0 +1,118 @@
++//go:build linux || darwin || android
++
++package psiphon
++
++import (
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strconv"
++	"testing"
++	"time"
++)
++
++func TestRegionHopSocksPolicy(t *testing.T) {
++	for _, tc := range []struct {
++		name, mode, iface, want string
++		cidrs                   []string
++		fail                    bool
++	}{
++		{"legacy", "", "", "127.0.0.1", nil, false},
++		{"local", "local", "any", "127.0.0.1", nil, false},
++		{"public", "public", "any", "", nil, false},
++		{"allowlist", "allowlist", "", "", []string{"192.0.2.0/24", "2001:db8::/32"}, false},
++		{"empty-allowlist", "allowlist", "", "", nil, true},
++		{"bad-prefix", "allowlist", "", "", []string{"not-an-ip"}, true},
++		{"bad-mode", "unknown", "", "", nil, true},
++		{"missing-interface", "public", "regionhop-nonexistent", "", nil, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, _, err := regionHopSocksPolicy(&Config{RegionHopSocksAccess: tc.mode, RegionHopSocksListenInterface: tc.iface, RegionHopSocksAllowedCIDRs: tc.cidrs}, "127.0.0.1")
++			if (err != nil) != tc.fail || (!tc.fail && got != tc.want) {
++				t.Fatalf("address %q error %v", got, err)
++			}
++		})
++	}
++}
++func TestRegionHopSocksPeerPolicy(t *testing.T) {
++	prefixes := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")}
++	local := &net.TCPAddr{IP: net.ParseIP("198.51.100.1")}
++	for _, tc := range []struct {
++		ip      string
++		allowed bool
++	}{
++		{"127.0.0.1", true}, {"::1", true}, {"198.51.100.1", true},
++		{"192.0.2.17", true}, {"::ffff:192.0.2.17", true}, {"2001:db8::1", true},
++		{"198.51.100.2", false}, {"2001:db9::1", false},
++	} {
++		if got := regionHopAllowedPeer(net.ParseIP(tc.ip), local, prefixes); got != tc.allowed {
++			t.Errorf("%s: %v", tc.ip, got)
++		}
++	}
++}
++func TestRegionHopSocksActualBinding(t *testing.T) {
++	modes := []string{"local"}
++	// Wildcard listeners may only be tested in an isolated network namespace.
++	if os.Getenv("REGIONHOP_ISOLATED_NETNS") == "1" {
++		modes = append(modes, "allowlist", "public")
++	}
++	for _, mode := range modes {
++		cfg := &Config{RegionHopSocksAccess: mode, RegionHopSocksAllowedCIDRs: []string{"192.0.2.0/24"}}
++		p, err := NewSocksProxy(cfg, &directTunneler{}, "127.0.0.1")
++		if err != nil {
++			t.Fatal(err)
++		}
++		ip := p.listener.Addr().(*net.TCPAddr).IP
++		p.Close()
++		if mode == "local" && !ip.IsLoopback() {
++			t.Fatalf("local bound to %v", ip)
++		}
++		if mode != "local" && !ip.IsUnspecified() {
++			t.Fatalf("%s bound to %v", mode, ip)
++		}
++	}
++}
++
++// These are fixture-only addresses configured in the isolated test namespace.
++// The source address differs from the destination to exercise the actual
++// accepted socket path, including mapped IPv4 and IPv6.
++func TestRegionHopSocksAccessWire(t *testing.T) {
++	if os.Getenv("REGIONHOP_ISOLATED_NETNS") != "1" {
++		t.Skip("requires isolated network namespace with fixture addresses")
++	}
++	for _, family := range []struct{ dest, allow, deny, cidr string }{
++		{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.2/32"},
++		{"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::2/128"},
++	} {
++		t.Run(family.dest, func(t *testing.T) {
++			cfg := &Config{RegionHopSocksAccess: "allowlist", RegionHopSocksAllowedCIDRs: []string{family.cidr},
++				RegionHopSocksUsername: "u", RegionHopSocksPassword: "p"}
++			server, err := NewSocksProxy(cfg, &directTunneler{}, "127.0.0.1")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer server.Close()
++			addr := net.JoinHostPort(family.dest, strconv.Itoa(server.listener.Addr().(*net.TCPAddr).Port))
++			for _, tc := range []struct {
++				source    string
++				permitted bool
++			}{{family.allow, true}, {family.deny, false}} {
++				d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(tc.source)}}
++				conn, err := d.Dial("tcp", addr)
++				if err != nil {
++					t.Fatal(err)
++				}
++				conn.SetDeadline(time.Now().Add(3 * time.Second))
++				_, writeErr := conn.Write([]byte{5, 2, 0, 2})
++				var reply [2]byte
++				_, readErr := io.ReadFull(conn, reply[:])
++				conn.Close()
++				accepted := writeErr == nil && readErr == nil && reply == [2]byte{5, 2}
++				if accepted != tc.permitted {
++					t.Errorf("source policy mismatch: permitted=%v", tc.permitted)
++				}
++			}
++		})
++	}
++}
+diff --git a/psiphon/socksProxy.go b/psiphon/socksProxy.go
+index 4aa8a30..ae734bf 100644
+--- a/psiphon/socksProxy.go
++++ b/psiphon/socksProxy.go
+@@ -61,6 +61,13 @@ func NewSocksProxy(
+ 		return nil, errors.TraceNew("invalid SOCKS5 authentication configuration")
+ 	}
+ 
++	// Only the SOCKS listener changes; the HTTP listener retains its
++	// own upstream address and is never opened by this policy.
++	listenIP, allowed, err := regionHopSocksPolicy(config, listenIP)
++	if err != nil {
++		return nil, errors.Trace(err)
++	}
++
+ 	var listener net.Listener
+ 	if config.UseUnixDomainSockets {
+ 		listener, err = makeLocalProxyUnixListener(config.LocalSocksProxyUnixPath)
+@@ -86,6 +93,9 @@ func NewSocksProxy(
+ 		openConns:              common.NewConns[net.Conn](),
+ 		stopListeningBroadcast: make(chan struct{}),
+ 	}
++	if allowed != nil {
++		proxy.listener.AllowConnection = allowed
++	}
+ 	if u != "" {
+ 		wantUser, wantPass := sha256.Sum256([]byte(u)), sha256.Sum256([]byte(p))
+ 		proxy.listener.VerifyCredentials = func(username, password []byte) bool {
+diff --git a/vendor/github.com/Psiphon-Labs/goptlib/socks.go b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+index 1d9e69a..3d65233 100644
+--- a/vendor/github.com/Psiphon-Labs/goptlib/socks.go
++++ b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+@@ -143,6 +143,8 @@ type SocksListener struct {
+ 	// VerifyCredentials, when set, requires RFC1929 and rejects SOCKS4.
+ 	// Configure before accepting connections; nil preserves upstream behavior.
+ 	VerifyCredentials func(username, password []byte) bool
++	// AllowConnection, when set, checks the peer before SOCKS negotiation.
++	AllowConnection func(net.Conn) bool
+ }
+ 
+ // Open a net.Listener according to network and laddr, and return it as a
+@@ -193,6 +195,10 @@ func (ln *SocksListener) AcceptSocks() (*SocksConn, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if ln.AllowConnection != nil && !ln.AllowConnection(c) {
++		c.Close()
++		return nil, newTemporaryNetError("SOCKS connection denied by access policy")
++	}
+ 	conn := new(SocksConn)
+ 	conn.Conn = c
+ 

@@ -1,0 +1,305 @@
+diff --git a/psiphon/config.go b/psiphon/config.go
+index 8835889..78f1bdb 100644
+--- a/psiphon/config.go
++++ b/psiphon/config.go
+@@ -195,6 +195,11 @@ type Config struct {
+ 	// free port (a notice reporting the selected port is emitted).
+ 	LocalSocksProxyPort int `json:",omitempty"`
+ 
++	// Optional RegionHop RFC1929 credentials. Both must be set or both absent.
++	// They are local proxy credentials, not Psiphon server credentials.
++	RegionHopSocksUsername string `json:",omitempty"`
++	RegionHopSocksPassword string `json:",omitempty"`
++
+ 	// LocalHttpProxyPort specifies a port number for the local HTTP proxy
+ 	// running at 127.0.0.1. For the default value, 0, the system selects a
+ 	// free port (a notice reporting the selected port is emitted).
+diff --git a/psiphon/regionhop_socks_auth_test.go b/psiphon/regionhop_socks_auth_test.go
+new file mode 100644
+index 0000000..1be217a
+--- /dev/null
++++ b/psiphon/regionhop_socks_auth_test.go
+@@ -0,0 +1,109 @@
++//go:build linux || darwin || android
++
++package psiphon
++
++import (
++	"bytes"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	xproxy "golang.org/x/net/proxy"
++)
++
++// Exercise the actual native TCP SOCKS listener, with a loopback echo origin
++// in place of a provider. No external network or production credentials.
++func TestRegionHopSocksAuthentication(t *testing.T) {
++	origin := startEchoOrigin(t)
++	for _, tc := range []struct {
++		name, user, pass string
++		auth             *xproxy.Auth
++		ok               bool
++	}{
++		{"legacy", "", "", nil, true},
++		{"correct", "fixture-user", "fixture-pass", &xproxy.Auth{User: "fixture-user", Password: "fixture-pass"}, true},
++		{"missing", "fixture-user", "fixture-pass", nil, false},
++		{"wrong-user", "fixture-user", "fixture-pass", &xproxy.Auth{User: "wrong", Password: "fixture-pass"}, false},
++		{"wrong-pass", "fixture-user", "fixture-pass", &xproxy.Auth{User: "fixture-user", Password: "wrong"}, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			config := &Config{RegionHopSocksUsername: tc.user, RegionHopSocksPassword: tc.pass}
++			server, err := NewSocksProxy(config, &directTunneler{}, "127.0.0.1")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer server.Close()
++			dialer, err := xproxy.SOCKS5("tcp", server.listener.Addr().String(), tc.auth, &net.Dialer{Timeout: 3 * time.Second})
++			if err != nil {
++				t.Fatal(err)
++			}
++			conn, err := dialer.Dial("tcp", origin)
++			if !tc.ok {
++				if err == nil {
++					conn.Close()
++					t.Fatal("unauthorized CONNECT succeeded")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			conn.SetDeadline(time.Now().Add(3 * time.Second))
++			if _, err := conn.Write([]byte("echo")); err != nil {
++				t.Fatal(err)
++			}
++			buf := make([]byte, 4)
++			if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "echo" {
++				t.Fatalf("echo failed: %v", err)
++			}
++		})
++	}
++}
++
++func TestRegionHopSocksWirePolicy(t *testing.T) {
++	server, err := NewSocksProxy(&Config{RegionHopSocksUsername: "u", RegionHopSocksPassword: "p"}, &directTunneler{}, "127.0.0.1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	for _, tc := range []struct {
++		name           string
++		request, reply []byte
++	}{
++		{"no-auth-only", []byte{5, 1, 0}, []byte{5, 255}},
++		{"both-methods", []byte{5, 2, 0, 2}, []byte{5, 2}},
++		{"socks4-bypass", []byte{4, 1, 0, 80, 127, 0, 0, 1, 0}, []byte{0, 91}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c, err := net.DialTimeout("tcp", server.listener.Addr().String(), 3*time.Second)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer c.Close()
++			c.SetDeadline(time.Now().Add(3 * time.Second))
++			if _, err = c.Write(tc.request); err != nil {
++				t.Fatal(err)
++			}
++			got := make([]byte, len(tc.reply))
++			if _, err = io.ReadFull(c, got); err != nil || !bytes.Equal(got, tc.reply) {
++				t.Fatalf("reply %x, error %v; want %x", got, err, tc.reply)
++			}
++		})
++	}
++}
++
++func TestRegionHopSocksInvalidCredentials(t *testing.T) {
++	for _, c := range []*Config{
++		{RegionHopSocksUsername: "u"},
++		{RegionHopSocksPassword: "p"},
++		{RegionHopSocksUsername: string(bytes.Repeat([]byte("x"), 256)), RegionHopSocksPassword: "p"},
++	} {
++		server, err := NewSocksProxy(c, &directTunneler{}, "127.0.0.1")
++		if err == nil {
++			server.Close()
++			t.Fatal("invalid configuration accepted")
++		}
++	}
++}
+diff --git a/psiphon/socksProxy.go b/psiphon/socksProxy.go
+index 7fe8f63..4aa8a30 100644
+--- a/psiphon/socksProxy.go
++++ b/psiphon/socksProxy.go
+@@ -20,6 +20,8 @@
+ package psiphon
+ 
+ import (
++	"crypto/sha256"
++	"crypto/subtle"
+ 	"net"
+ 	"strings"
+ 	"sync"
+@@ -52,6 +54,13 @@ func NewSocksProxy(
+ 	tunneler Tunneler,
+ 	listenIP string) (proxy *SocksProxy, err error) {
+ 
++	// Validate before binding. RFC1929 represents each field with a single
++	// length byte, and an empty pair preserves existing SOCKS4a/5 behavior.
++	u, p := config.RegionHopSocksUsername, config.RegionHopSocksPassword
++	if (u == "") != (p == "") || len(u) > 255 || len(p) > 255 {
++		return nil, errors.TraceNew("invalid SOCKS5 authentication configuration")
++	}
++
+ 	var listener net.Listener
+ 	if config.UseUnixDomainSockets {
+ 		listener, err = makeLocalProxyUnixListener(config.LocalSocksProxyUnixPath)
+@@ -77,6 +86,14 @@ func NewSocksProxy(
+ 		openConns:              common.NewConns[net.Conn](),
+ 		stopListeningBroadcast: make(chan struct{}),
+ 	}
++	if u != "" {
++		wantUser, wantPass := sha256.Sum256([]byte(u)), sha256.Sum256([]byte(p))
++		proxy.listener.VerifyCredentials = func(username, password []byte) bool {
++			gotUser, gotPass := sha256.Sum256(username), sha256.Sum256(password)
++			return subtle.ConstantTimeCompare(gotUser[:], wantUser[:])&
++				subtle.ConstantTimeCompare(gotPass[:], wantPass[:]) == 1
++		}
++	}
+ 	proxy.serveWaitGroup.Add(1)
+ 	go proxy.serve()
+ 	if config.UseUnixDomainSockets {
+diff --git a/vendor/github.com/Psiphon-Labs/goptlib/socks.go b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+index a3d75d0..1d9e69a 100644
+--- a/vendor/github.com/Psiphon-Labs/goptlib/socks.go
++++ b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+@@ -140,6 +140,9 @@ func (conn *SocksConn) RejectReason(reason byte) error {
+ // 	}
+ type SocksListener struct {
+ 	net.Listener
++	// VerifyCredentials, when set, requires RFC1929 and rejects SOCKS4.
++	// Configure before accepting connections; nil preserves upstream behavior.
++	VerifyCredentials func(username, password []byte) bool
+ }
+ 
+ // Open a net.Listener according to network and laddr, and return it as a
+@@ -154,7 +157,7 @@ func ListenSocks(network, laddr string) (*SocksListener, error) {
+ 
+ // Create a new SocksListener wrapping the given net.Listener.
+ func NewSocksListener(ln net.Listener) *SocksListener {
+-	return &SocksListener{ln}
++	return &SocksListener{Listener: ln}
+ }
+ 
+ // Accept is the same as AcceptSocks, except that it returns a generic net.Conn.
+@@ -209,6 +212,11 @@ func (ln *SocksListener) AcceptSocks() (*SocksConn, error) {
+ 		return nil, err
+ 	} else if version == socks4Version {
+ 		conn.socksVersion = socks4Version
++		if ln.VerifyCredentials != nil {
++			_ = conn.Reject()
++			conn.Close()
++			return nil, newTemporaryNetError("SOCKS5 authentication required")
++		}
+ 		conn.Req, err = readSocks4aConnect(rw.Reader)
+ 		if err != nil {
+ 			conn.Close()
+@@ -216,7 +224,7 @@ func (ln *SocksListener) AcceptSocks() (*SocksConn, error) {
+ 		}
+ 	} else if version == socks5Version {
+ 		conn.socksVersion = socks5Version
+-		conn.Req, err = socks5Handshake(rw)
++		conn.Req, err = socks5Handshake(rw, ln.VerifyCredentials)
+ 		if err != nil {
+ 			conn.Close()
+ 			return nil, err
+@@ -245,15 +253,15 @@ func (ln *SocksListener) Version() string {
+ // socks5handshake conducts the SOCKS5 handshake up to the point where the
+ // client command is read and the proxy must open the outgoing connection.
+ // Returns a SocksRequest.
+-func socks5Handshake(rw *bufio.ReadWriter) (req SocksRequest, err error) {
++func socks5Handshake(rw *bufio.ReadWriter, verify func([]byte, []byte) bool) (req SocksRequest, err error) {
+ 	// Negotiate the authentication method.
+ 	var method byte
+-	if method, err = socks5NegotiateAuth(rw); err != nil {
++	if method, err = socks5NegotiateAuth(rw, verify != nil); err != nil {
+ 		return
+ 	}
+ 
+ 	// Authenticate the client.
+-	if err = socks5Authenticate(rw, method, &req); err != nil {
++	if err = socks5Authenticate(rw, method, &req, verify); err != nil {
+ 		return
+ 	}
+ 
+@@ -264,7 +272,7 @@ func socks5Handshake(rw *bufio.ReadWriter) (req SocksRequest, err error) {
+ 
+ // socks5NegotiateAuth negotiates the authentication method and returns the
+ // selected method as a byte.  On negotiation failures an error is returned.
+-func socks5NegotiateAuth(rw *bufio.ReadWriter) (method byte, err error) {
++func socks5NegotiateAuth(rw *bufio.ReadWriter, requireAuth bool) (method byte, err error) {
+ 	// Validate the version.
+ 	if err = socksReadByteVerify(rw.Reader, "version", socks5Version); err != nil {
+ 		err = newTemporaryNetError("socks5NegotiateAuth: %s", err.Error())
+@@ -288,6 +296,12 @@ func socks5NegotiateAuth(rw *bufio.ReadWriter) (method byte, err error) {
+ 	// Pick the most "suitable" method.
+ 	method = socksAuthNoAcceptableMethods
+ 	for _, m := range methods {
++		if requireAuth {
++			if m == socksAuthUsernamePassword {
++				method = m
++			}
++			continue
++		}
+ 		// [Psiphon]
+ 		// Some SOCKS5 clients send both None and Username/Password when in fact they are only
+ 		// able to auth with None. Since we don't need pluggable transport parameters and prefer
+@@ -335,13 +349,13 @@ func socks5NegotiateAuth(rw *bufio.ReadWriter) (method byte, err error) {
+ 
+ // socks5Authenticate authenticates the client via the chosen authentication
+ // mechanism.
+-func socks5Authenticate(rw *bufio.ReadWriter, method byte, req *SocksRequest) (err error) {
++func socks5Authenticate(rw *bufio.ReadWriter, method byte, req *SocksRequest, verify func([]byte, []byte) bool) (err error) {
+ 	switch method {
+ 	case socksAuthNoneRequired:
+ 		// Straight into reading the connect.
+ 
+ 	case socksAuthUsernamePassword:
+-		if err = socks5AuthRFC1929(rw, req); err != nil {
++		if err = socks5AuthRFC1929(rw, req, verify); err != nil {
+ 			return
+ 		}
+ 
+@@ -362,10 +376,10 @@ func socks5Authenticate(rw *bufio.ReadWriter, method byte, req *SocksRequest) (e
+ }
+ 
+ // socks5AuthRFC1929 authenticates the client via RFC 1929 username/password
+-// auth.  As a design decision any valid username/password is accepted as this
++// auth. Without a verifier any valid username/password is accepted as this
+ // field is primarily used as an out-of-band argument passing mechanism for
+ // pluggable transports.
+-func socks5AuthRFC1929(rw *bufio.ReadWriter, req *SocksRequest) (err error) {
++func socks5AuthRFC1929(rw *bufio.ReadWriter, req *SocksRequest, verify func([]byte, []byte) bool) (err error) {
+ 	sendErrResp := func() {
+ 		// Swallow the write/flush error here, we are going to close the
+ 		// connection and the original failure is more useful.
+@@ -434,6 +448,17 @@ func socks5AuthRFC1929(rw *bufio.ReadWriter, req *SocksRequest) (err error) {
+ 	*/
+ 	// [Psiphon]
+ 
++	// Verify the original wire bytes (including a possible NUL password).
++	// Never send a successful response or return a request before verification.
++	if verify != nil {
++		if !verify(uname, passwd) {
++			sendErrResp()
++			return newTemporaryNetError("SOCKS5 authentication failed")
++		}
++		// Credentials are not used by the tunnel or its diagnostic notices.
++		req.Username, req.Password = "", ""
++	}
++
+ 	// Write success response
+ 	resp := []byte{socksAuthRFC1929Ver, socksAuthRFC1929Success}
+ 	if _, err = rw.Write(resp[:]); err != nil {

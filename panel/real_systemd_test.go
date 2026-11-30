@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -50,81 +56,135 @@ sleep 120`
 	}
 }
 
-// Auto restart against real units (REGIONHOP_REAL_SYSTEMD=1, CI as root):
-// two running locations must be restarted (new invocation ID), a location in
-// the registry that is stopped must stay stopped, and a running unit that is
-// NOT in the registry (removed mid-wave) must be left alone. Goes through
-// the real `sudo -n systemctl restart` path the panel uses.
+// The transient service owns a real loopback listener and reports the
+// same readiness notice as ConsoleClient. It never makes an external
+// connection. Only a systemd test invocation sets the fixture environment.
+func TestSystemdProxyFixtureProcess(t *testing.T) {
+	portText := os.Getenv("REGIONHOP_SYSTEMD_FIXTURE_PORT")
+	if portText == "" {
+		t.Skip("not a transient listener fixture")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	fmt.Printf("{\"noticeType\":\"ListeningSocksProxyPort\",\"data\":{\"port\":%d}}\n", port)
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { defer c.Close(); io.Copy(io.Discard, c) }()
+	}
+}
+
+// Real systemd test: use a temporary registry and actual listening services,
+// not sleep processes or the installed panel's /opt registry. Verify the
+// auto-restart scope and the current unit/accepted socket ownership path.
 func TestRealSystemdAutoRestart(t *testing.T) {
 	if os.Getenv("REGIONHOP_REAL_SYSTEMD") != "1" {
 		t.Skip("REGIONHOP_REAL_SYSTEMD not set")
 	}
-	if err := os.MkdirAll("/opt/psi-panel/data", 0o755); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	reg := `[{"name":"arrun1","region":"","socks_port":19101},{"name":"arrun2","region":"","socks_port":19102},{"name":"arstopped","region":"","socks_port":19103}]`
-	if err := os.WriteFile(registryPath, []byte(reg), 0o644); err != nil {
+	dir := t.TempDir()
+	m := (&app{}).locations()
+	m.registry = filepath.Join(dir, "registry.json")
+	m.configs = filepath.Join(dir, "configs")
+	m.data = filepath.Join(dir, "data")
+	m.refresh = func() error { return nil }
+	if err := os.MkdirAll(m.configs, 0700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(registryPath)
-
-	running := []string{"arrun1", "arrun2", "arremoved"}
-	for _, n := range running {
-		unit := unitName(n)
-		if out, err := exec.Command("systemd-run", "--unit="+unit, "sleep", "300").CombinedOutput(); err != nil {
-			t.Fatalf("systemd-run %s: %v\n%s", unit, err, out)
+	if err := os.MkdirAll(m.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{locationStore: &m}
+	suffix := strconv.Itoa(os.Getpid())
+	names := []string{"arrun1-" + suffix, "arrun2-" + suffix, "arstopped-" + suffix, "arremoved-" + suffix}
+	var list []Tunnel
+	for i, name := range names {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
 		}
-		defer exec.Command("systemctl", "stop", unit).Run()
-	}
-	time.Sleep(2 * time.Second)
-
-	before := loadUnitStates(append(running, "arstopped"))
-	for _, n := range running {
-		if before[n].Active != "active" || before[n].InvocationID == "" {
-			t.Fatalf("%s should be running before the wave: %+v", n, before[n])
+		port := l.Addr().(*net.TCPAddr).Port
+		l.Close()
+		item := Tunnel{Name: name, Protocols: []string{"socks5"}, SocksPort: port, Access: accessLocal}
+		if i != 3 {
+			list = append(list, item)
+		}
+		body, err := renderTunnelConfig(m.data, item, psiphonCreds{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := installTunnelConfig(m.configs, m.data, item, body); err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 {
+			continue
+		}
+		unit := unitName(name)
+		if out, err := exec.Command("systemd-run", "--unit="+unit, "--setenv=REGIONHOP_SYSTEMD_FIXTURE_PORT="+strconv.Itoa(port), exe, "-test.run", "^TestSystemdProxyFixtureProcess$", "-test.timeout=0").CombinedOutput(); err != nil {
+			t.Fatalf("start fixture unit: %v %s", err, out)
+		}
+		t.Cleanup(func() { exec.Command("systemctl", "stop", unit).Run() })
+		if err := waitLocationListener(item); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if before["arstopped"].Active == "active" {
-		t.Fatalf("arstopped must not be running: %+v", before["arstopped"])
+	if err := saveRegistry(m.registry, list); err != nil {
+		t.Fatal(err)
 	}
-
 	read := func() map[string]unitState {
-		time.Sleep(2 * time.Second)
-		unitStatesAt = time.Time{} // drop the 3s cache so the new state is read
-		return loadUnitStates(append(running, "arstopped"))
+		unitStatesMu.Lock()
+		unitStatesAt = time.Time{}
+		unitStatesMu.Unlock()
+		return loadUnitStates(names)
 	}
-
-	// Wave 1: a schedule limited to arrun1 (plus the stopped arstopped, which
-	// must stay stopped). arrun2 is running but NOT selected.
-	(&app{}).restartAllRunning(autoRestartSettings{Only: []string{"arrun1", "arstopped"}})
+	before := read()
+	e, err := a.diagnosticEndpoint(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	c, err := dialProxyEndpoint(ctx, e)
+	cancel()
+	if err != nil {
+		t.Fatal("real service socket ownership failed", err)
+	}
+	c.Close()
+	a.restartAllRunning(autoRestartSettings{Only: []string{names[0], names[2]}})
 	after1 := read()
-	if after1["arrun1"].Active != "active" || after1["arrun1"].InvocationID == before["arrun1"].InvocationID {
-		t.Errorf("selected arrun1 was not restarted: before %+v after %+v", before["arrun1"], after1["arrun1"])
+	if after1[names[0]].Active != "active" || after1[names[0]].InvocationID == before[names[0]].InvocationID {
+		t.Fatal("selected service was not restarted")
 	}
-	if after1["arrun2"].InvocationID != before["arrun2"].InvocationID {
-		t.Errorf("arrun2 was restarted although it was not selected")
+	if after1[names[1]].InvocationID != before[names[1]].InvocationID {
+		t.Fatal("unselected service restarted")
 	}
-
-	// Wave 2: no selection = every location in the registry.
-	(&app{}).restartAllRunning(autoRestartSettings{})
+	if e.guard.valid() {
+		t.Fatal("old diagnostic incarnation remained valid after restart")
+	}
+	a.restartAllRunning(autoRestartSettings{})
 	after2 := read()
-	for _, n := range []string{"arrun1", "arrun2"} {
-		if after2[n].Active != "active" {
-			t.Errorf("%s should be running after the restart: %+v", n, after2[n])
+	for _, name := range names[:2] {
+		if after2[name].Active != "active" || after2[name].InvocationID == after1[name].InvocationID {
+			t.Fatal("all-locations restart failed", name)
 		}
-	}
-	if after2["arrun2"].InvocationID == before["arrun2"].InvocationID {
-		t.Errorf("arrun2 was not restarted by the all-locations wave")
-	}
-	if after2["arrun1"].InvocationID == after1["arrun1"].InvocationID {
-		t.Errorf("arrun1 was not restarted by the all-locations wave")
 	}
 	for _, after := range []map[string]unitState{after1, after2} {
-		if after["arremoved"].InvocationID != before["arremoved"].InvocationID {
-			t.Errorf("arremoved (not in the registry) was restarted")
+		if after[names[3]].InvocationID != before[names[3]].InvocationID {
+			t.Fatal("unregistered service restarted")
 		}
-		if after["arstopped"].Active == "active" {
-			t.Errorf("arstopped was started by the auto-restart: %+v", after["arstopped"])
+		if after[names[2]].Active == "active" {
+			t.Fatal("stopped service started")
 		}
 	}
 }

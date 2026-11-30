@@ -1,3 +1,5 @@
+> **Fork 说明：** 本文中旧版仅 SOCKS 和强制 loopback 的描述来自 upstream。本 Fork 支持可选 SOCKS5、HTTP、网络访问策略及认证，默认仅本机访问。当前配置和 CLI 请参阅[主文档](README.md)。
+
 <div align="center">
 
 **[English](README.md) · [Русский](README.ru.md) · [فارسی](README.fa.md) · 中文**
@@ -10,7 +12,7 @@ Web 面板 + SSH 命令行。SOCKS 代理始终只在本机可访问。
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%20(systemd)-informational)](install.sh)
-[![Release](https://img.shields.io/github/v/release/freeb5d/regionhop)](https://github.com/freeb5d/regionhop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 </div>
 
@@ -63,11 +65,11 @@ SOCKS5 代理——仅绑定在 `127.0.0.1`，因此**永远无法从服务器�
 ## 安装
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)
 ```
 
 这会打开一个交互式菜单。首次运行请选择 **1) Full setup** ——它会检测
-服务器架构，从[最新版本](https://github.com/freeb5d/regionhop/releases/latest)
+服务器架构，从[最新版本](https://github.com/ach1992/regionhop/releases/latest)
 下载一个整合包，其中已包含面板和 `psiphon-tunnel-core` 的 `ConsoleClient`
 （`amd64`/`arm64`/`armv7` 无需安装 Go；其他架构会安装 Go 并从源码构建），
 安装 systemd 服务，添加防火墙规则阻止外部访问每条线路的 SOCKS 端口，并引导你
@@ -252,7 +254,7 @@ psictl update
 或者在未安装 `psictl` 的情况下：
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
 以上三种方式都会拉取最新版本、更新面板（尽量使用预编译二进制文件）、重新

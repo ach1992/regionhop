@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,10 +22,11 @@ import (
 // "proxy" mode points that straight at a SOCKS/HTTP proxy; "v2ray" mode
 // runs a bundled Xray (regionhop-upstream.service) with the user's outbound
 // and a loopback-only SOCKS inbound, and points UpstreamProxyUrl at that.
+var upstreamSettingsPath = "/opt/psi-panel/data/upstream.json"
+
 const (
-	upstreamSettingsPath = "/opt/psi-panel/data/upstream.json"
-	upstreamXrayConfig   = "/opt/psi-panel/data/upstream-xray.json"
-	upstreamUnit         = "regionhop-upstream.service"
+	upstreamXrayConfig = "/opt/psi-panel/data/upstream-xray.json"
+	upstreamUnit       = "regionhop-upstream.service"
 	// Outside the tunnels' 19000-19999 range; loopback-only either way.
 	upstreamXrayPort = 18999
 )
@@ -69,11 +73,7 @@ func saveUpstream(s upstreamSettings) error {
 	if err != nil {
 		return err
 	}
-	tmp := upstreamSettingsPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, upstreamSettingsPath)
+	return writePrivateFile(upstreamSettingsPath, b)
 }
 
 func normalizeUpstream(s upstreamSettings) (upstreamSettings, error) {
@@ -105,73 +105,294 @@ func normalizeUpstream(s upstreamSettings) (upstreamSettings, error) {
 // applyUpstreamService brings regionhop-upstream.service in line with s:
 // writes and syntax-checks the Xray config and (re)starts it in v2ray mode,
 // stops and disables it otherwise.
-func applyUpstreamService(s upstreamSettings) error {
+// Return whether service/config mutation was attempted; a validation
+// failure before any mutation must not restart the previous upstream.
+func applyUpstreamService(s upstreamSettings) (bool, error) {
 	if s.Mode != upstreamV2Ray {
-		// The config file only exists if v2ray mode was ever applied here.
-		if _, err := os.Stat(upstreamXrayConfig); err != nil {
-			return nil
+		state, err := readServiceRuntime(upstreamUnit)
+		if err != nil {
+			return false, err
 		}
-		if out, err := runSystemctlPrivileged("disable", "--now", upstreamUnit); err != nil {
-			return wrapErr(out, err)
+		_, err = os.Stat(upstreamXrayConfig)
+		missing := os.IsNotExist(err)
+		if err != nil && !missing {
+			return false, err
 		}
-		return os.Remove(upstreamXrayConfig)
+		if missing && !state.running() && state.Enablement == "disabled" {
+			return false, nil
+		}
+		if err = mutateService(upstreamUnit, "disable", "--now"); err != nil {
+			return true, err
+		}
+		if missing {
+			return true, nil
+		}
+		return true, os.Remove(upstreamXrayConfig)
 	}
 	if _, err := os.Stat(xrayBinary); err != nil {
-		return fmt.Errorf("Xray is not installed on this server (no prebuilt bundle for this architecture) — use SOCKS/HTTP mode instead")
+		return false, fmt.Errorf("Xray is not installed on this server")
 	}
 	outbound, err := parseV2RayOutbound(s.V2Ray)
 	if err != nil {
-		return err
+		return false, err
 	}
 	body, err := json.MarshalIndent(buildXrayConfig(outbound, upstreamXrayPort), "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
-	// Must end in .json: Xray picks the config format from the extension.
-	tmp := strings.TrimSuffix(upstreamXrayConfig, ".json") + ".new.json"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
-		return err
+	tmp, err := os.CreateTemp(filepath.Dir(upstreamXrayConfig), "upstream-*.json")
+	if err != nil {
+		return false, err
 	}
-	if out, err := xrayTest(tmp); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("Xray rejected the config: %s", strings.TrimSpace(lastLines(out, 3)))
+	path := tmp.Name()
+	defer os.Remove(path)
+	_, err = tmp.Write(body)
+	err = errors.Join(err, tmp.Close())
+	if err != nil {
+		return false, err
 	}
-	if err := os.Rename(tmp, upstreamXrayConfig); err != nil {
-		return err
+	if out, err := xrayTest(path); err != nil {
+		// Xray config errors can contain the input link/credentials. Retain
+		// the stage and exit status without printing the raw configuration.
+		return false, fmt.Errorf("Xray rejected the upstream configuration (%v): %s", err, redactUpstreamError(outbound, s.V2Ray, lastLines(out, 3)))
 	}
+	if err := os.Rename(path, upstreamXrayConfig); err != nil {
+		return false, err
+	}
+	wasRunning := activeLocation(upstreamServiceState())
 	if out, err := runSystemctlPrivileged("enable", "--now", upstreamUnit); err != nil {
-		return wrapErr(out, err)
+		return true, wrapErr(out, err)
 	}
-	out, err := runSystemctlPrivileged("restart", upstreamUnit)
-	return wrapErr(out, err)
+	if wasRunning {
+		if out, err := runSystemctlPrivileged("restart", upstreamUnit); err != nil {
+			return true, wrapErr(out, err)
+		}
+	}
+	return true, waitUpstreamListener()
 }
 
-// applyUpstream makes s the live upstream: service first (so a rejected
-// Xray config leaves everything as it was), then settings, then every
-// location's config rewritten and running tunnels restarted to pick it up.
-// Caller must hold a.mu and pass an already-normalized s.
-func (a *app) applyUpstream(s upstreamSettings) error {
-	if err := applyUpstreamService(s); err != nil {
-		return err
+func waitUpstreamListener() error {
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		state, err := readServiceRuntime(upstreamUnit)
+		if err == nil && state.live() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			c, err := dialOwnedService(ctx, upstreamUnit, state, fmt.Sprintf("127.0.0.1:%d", upstreamXrayPort), readServiceRuntime)
+			cancel()
+			if err == nil {
+				c.Close()
+				return nil
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
-	if err := saveUpstream(s); err != nil {
+	return fmt.Errorf("upstream service did not open its owned local listener")
+}
+
+func redactUpstreamError(outbound map[string]any, input, message string) string {
+	if input != "" {
+		message = strings.ReplaceAll(message, input, "[redacted input]")
+	}
+	var visit func(any, bool)
+	visit = func(v any, secret bool) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				key := strings.ToLower(k)
+				switch key {
+				case "id", "uuid", "password", "pass", "user", "username", "email", "privatekey", "publickey", "shortid", "token", "secret", "key", "presharedkey":
+					visit(val, true)
+				default:
+					visit(val, secret)
+				}
+			}
+		case []any:
+			for _, val := range x {
+				visit(val, secret)
+			}
+		case string:
+			if secret && x != "" {
+				message = strings.ReplaceAll(message, x, "[redacted]")
+			}
+		}
+	}
+	visit(outbound, false)
+	return message
+}
+
+// Apply only the upstream setting to each installed config, rather than
+// regenerating it from the current global deployment JSON. Preflight every
+// config and port before changing the service; restore exact previous
+// bytes and restart the previous running units if an application fails.
+func (a *app) applyUpstream(s upstreamSettings) error {
+	m := a.locations()
+	var before serviceRuntime
+	var config backupSettingFile
+	apply := func(next upstreamSettings) (bool, error) {
+		var err error
+		before, err = readServiceRuntime(upstreamUnit)
+		if err != nil {
+			return false, err
+		}
+		config, err = captureBackupSetting(upstreamXrayConfig)
+		if err != nil {
+			return false, err
+		}
+		return applyUpstreamService(next)
+	}
+	recoverUpstream := func() error {
+		return restoreUpstreamRuntime(before, config, func() (serviceRuntime, error) { return readServiceRuntime(upstreamUnit) }, func(args ...string) error { return mutateService(upstreamUnit, args...) }, waitUpstreamListener)
+	}
+	if err := m.applyUpstreamChange(s, loadUpstream(), apply, recoverUpstream, saveUpstream); err != nil {
 		return err
 	}
 	a.creds.UpstreamProxyURL = s.effectiveProxyURL()
+	invalidateRows()
+	return nil
+}
 
-	list, err := loadRegistry(registryPath)
+// Restore the exact file before starting the prior service, and restore
+// its runtime and boot state independently of the persisted proxy mode.
+func restoreUpstreamRuntime(before serviceRuntime, config backupSettingFile, read func() (serviceRuntime, error), mutate func(...string) error, ready func() error) error {
+	if err := mutate("stop"); err != nil {
+		return err
+	}
+	if err := config.restore(); err != nil {
+		return err
+	}
+	if err := reconcileServiceRuntime(before, false, read, mutate); err != nil {
+		return err
+	}
+	if before.running() {
+		return ready()
+	}
+	return nil
+}
+
+func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, apply func(upstreamSettings) (bool, error), restoreUpstream func() error, persist func(upstreamSettings) error) error {
+	list, err := loadRegistry(m.registry)
 	if err != nil {
 		return err
 	}
-	for _, t := range list {
-		if err := writeTunnelConfig(configsDir, dataDir, t, a.creds); err != nil {
-			return fmt.Errorf("%s: %w", t.Name, err)
+	var base struct{ UpstreamProxyUrl string }
+	if strings.TrimSpace(m.creds.ConfigJSON) != "" {
+		if err := json.Unmarshal([]byte(m.creds.ConfigJSON), &base); err != nil {
+			return fmt.Errorf("invalid deployment upstream setting")
 		}
-		if st := tunnelStatus(t.Name); st == "active" || st == "activating" {
-			if err := restartTunnel(t.Name); err != nil {
-				return fmt.Errorf("restart %s: %w", t.Name, err)
+	}
+	proxyURL := next.effectiveProxyURL()
+	if proxyURL == "" {
+		proxyURL = base.UpstreamProxyUrl
+	}
+	type change struct {
+		location      Tunnel
+		path          string
+		before, after []byte
+		runtime       serviceRuntime
+		written       bool
+	}
+	var changes []change
+	for _, t := range list {
+		if !validName(t.Name) {
+			return fmt.Errorf("invalid location identity")
+		}
+		if next.Mode == upstreamV2Ray {
+			for _, port := range m.reservedPorts(t) {
+				if port == upstreamXrayPort {
+					return fmt.Errorf("upstream port %d conflicts with location %s; change that location's port first", port, t.label())
+				}
 			}
 		}
+		path := filepath.Join(m.configs, t.Name+".json")
+		before, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read %s config: %w", t.Name, err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(before, &cfg); err != nil || cfg == nil {
+			return fmt.Errorf("invalid config for %s", t.Name)
+		}
+		canonical, _ := json.Marshal(cfg)
+		var value any
+		if proxyURL != "" {
+			value = proxyURL
+		}
+		setConfigValue(cfg, "UpstreamProxyUrl", value)
+		after, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return err
+		}
+		updated, _ := json.Marshal(cfg)
+		if bytes.Equal(canonical, updated) {
+			after = before
+		}
+		state, err := m.runtime(t.Name)
+		if err != nil {
+			return fmt.Errorf("read %s service: %w", t.Name, err)
+		}
+		t, err = m.effectiveLocation(t)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, change{location: t, path: path, before: before, after: after, runtime: state})
+	}
+	if next.Mode == upstreamV2Ray && previous.Mode != upstreamV2Ray && !portAvailable(upstreamXrayPort) {
+		return fmt.Errorf("upstream listener port %d is unavailable", upstreamXrayPort)
+	}
+	mutated, err := apply(next)
+	if err != nil && !mutated {
+		return err
+	}
+	recoverChange := func(cause error) error {
+		var recovery error
+		failedConfigs := map[string]bool{}
+		for _, c := range changes {
+			if c.written {
+				if err := writePrivateFile(c.path, c.before); err != nil {
+					failedConfigs[c.location.Name] = true
+					recovery = errors.Join(recovery, fmt.Errorf("restore %s config: %w", c.location.Name, err))
+				}
+			}
+		}
+		if mutated {
+			recovery = errors.Join(recovery, restoreUpstream())
+		}
+		for _, c := range changes {
+			if (mutated || c.written) && !failedConfigs[c.location.Name] {
+				if e := m.restoreState(c.location, c.runtime, true); e != nil {
+					recovery = errors.Join(recovery, fmt.Errorf("restore previous %s: %w", c.location.Name, e))
+				}
+			}
+		}
+		if recovery != nil {
+			return errors.Join(cause, fmt.Errorf("upstream rollback incomplete: %w", recovery))
+		}
+		return fmt.Errorf("%w; previous upstream and location configuration restored", cause)
+	}
+	if err != nil {
+		return recoverChange(err)
+	}
+	for i := range changes {
+		c := &changes[i]
+		if !bytes.Equal(c.before, c.after) {
+			if err := writePrivateFile(c.path, c.after); err != nil {
+				return recoverChange(fmt.Errorf("write %s: %w", c.location.Name, err))
+			}
+			c.written = true
+		}
+	}
+	for _, c := range changes {
+		if c.runtime.running() && (mutated || c.written) {
+			if err := m.restart(c.location.Name); err != nil {
+				return recoverChange(fmt.Errorf("restart %s: %w", c.location.Name, err))
+			}
+			if err := m.ready(c.location); err != nil {
+				return recoverChange(fmt.Errorf("listener readiness %s: %w", c.location.Name, err))
+			}
+		}
+	}
+	if err := persist(next); err != nil {
+		return recoverChange(fmt.Errorf("save upstream: %w", err))
 	}
 	return nil
 }

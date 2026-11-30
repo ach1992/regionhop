@@ -5,24 +5,43 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 )
 
 // Tunnel is one location/region entry managed by the panel.
-type Tunnel struct {
-	Name      string `json:"name"`
-	Region    string `json:"region"`
-	SocksPort int    `json:"socks_port"`
+// LegacyHTTP records the effective unmanaged, local-only HTTP setting
+// independently of the global deployment JSON. Nil means an older record
+// whose effective setting must be read from its installed config.
+type LegacyHTTP struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port"`
 }
 
-var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,30}$`)
+type Tunnel struct {
+	Name            string      `json:"name"`
+	Region          string      `json:"region"`
+	SocksPort       int         `json:"socks_port"`
+	HTTPPort        int         `json:"http_port,omitempty"`
+	LegacyHTTP      *LegacyHTTP `json:"legacy_http,omitempty"`
+	Protocols       []string    `json:"protocols,omitempty"`
+	DisplayName     string      `json:"display_name,omitempty"`
+	Access          string      `json:"network_access,omitempty"`
+	ListenInterface string      `json:"listen_interface,omitempty"`
+	AllowedCIDRs    []string    `json:"allowed_cidrs,omitempty"`
+	AuthRequired    bool        `json:"auth_required,omitempty"`
+	SocksUsername   string      `json:"socks_username,omitempty"`
+	SocksPassword   string      `json:"socks_password,omitempty"`
+}
+
+// Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.
+var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,61}$`)
 
 func validName(name string) bool {
 	return namePattern.MatchString(name)
 }
 
-// regionCodes are the ISO-3166-1 alpha-2 codes Psiphon accepts as EgressRegion.
-// Keep this allowlist so arbitrary strings can't be injected into the config.
+// regionCodes are common choices, not a provider capability allowlist.
 var regionCodes = map[string]string{
 	"":   "Any (no preference)",
 	"AT": "Austria",
@@ -86,21 +105,43 @@ func loadRegistry(path string) ([]Tunnel, error) {
 }
 
 func saveRegistry(path string, list []Tunnel) error {
+	if list == nil {
+		list = []Tunnel{}
+	}
 	b, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	return writePrivateFile(path, b)
+}
+
+// Write atomically with a private mode even when replacing an older file.
+func writePrivateFile(path string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".regionhop-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err = f.Write(body); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func findFreePort(existing []Tunnel, base, max int) (int, error) {
 	used := map[int]bool{}
 	for _, t := range existing {
-		used[t.SocksPort] = true
+		for _, p := range t.ports() {
+			used[p] = true
+		}
 	}
 	for p := base; p <= max; p++ {
 		if !used[p] && portAvailable(p) {
@@ -108,4 +149,11 @@ func findFreePort(existing []Tunnel, base, max int) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("no free port in range %d-%d", base, max)
+}
+
+// explicitPortAvailable checks the actual port, independent of the range used
+// to allocate new locations. Binding privileges and competing listeners are
+// discovered by portAvailable rather than guessed from the port number.
+func explicitPortAvailable(used map[int]bool, port int) bool {
+	return port > 0 && port <= 65535 && !used[port] && portAvailable(port)
 }

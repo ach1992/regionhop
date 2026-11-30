@@ -2,8 +2,8 @@
 # Psiphon multi-region tunnel manager — installer / menu.
 # Run as root on a systemd Linux server with apt-get, dnf, or pacman
 # (Debian/Ubuntu, Fedora, or Arch and their derivatives). Everything it
-# manages (the SOCKS proxies) is bound to 127.0.0.1 only; only the web
-# panel and SSH management are meant to be reached remotely.
+# manages (the proxies) is local-only by default; remote access is
+# explicitly configured per location.
 set -euo pipefail
 
 # detect_pkg_mgr echoes "apt", "dnf", or "pacman" for the package manager
@@ -27,42 +27,205 @@ detect_pkg_mgr() {
 
 PREFIX=/opt/psi-panel
 ADMIN_DIR=/opt/regionhop-admin
-REPO="freeb5d/regionhop"
+REPO="ach1992/regionhop"
 REPO_URL="https://github.com/${REPO}.git"
 CHECKOUT_DIR=/opt/regionhop-src
 SERVICE_USER=psipanel
-GO_VERSION=1.22.9
 PANEL_ENV="$PREFIX/panel/panel.env"
 REGISTRY="$PREFIX/data/tunnels.json"
 VERSION_FILE="$PREFIX/VERSION"
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Run this as root, e.g.:" >&2
-  echo "  sudo bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)" >&2
-  exit 1
-fi
+require_host() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "Run this as root, e.g.:" >&2
+    echo "  sudo bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)" >&2
+    exit 1
+  fi
 
-if ! command -v systemctl &>/dev/null; then
-  echo "This server has no systemd — regionhop's tunnel units, log reading, and" >&2
-  echo "privilege model all depend on it, so it isn't supported here." >&2
-  exit 1
-fi
+  if ! command -v systemctl &>/dev/null; then
+    echo "This server has no systemd — regionhop's tunnel units, log reading, and" >&2
+    echo "privilege model all depend on it, so it isn't supported here." >&2
+    exit 1
+  fi
 
-if ! PKG_MGR=$(detect_pkg_mgr); then
-  echo "No supported package manager found (looked for apt-get, dnf, pacman)." >&2
-  echo "regionhop supports Debian/Ubuntu, Fedora, and Arch (and their derivatives)." >&2
-  exit 1
-fi
+  if ! PKG_MGR=$(detect_pkg_mgr); then
+    echo "No supported package manager found (looked for apt-get, dnf, pacman)." >&2
+    echo "regionhop supports Debian/Ubuntu, Fedora, and Arch (and their derivatives)." >&2
+    exit 1
+  fi
+}
 
-# Resolve SRC_DIR: if this script is run from a real checkout (has sibling
-# systemd/ and panel/ dirs), use that. If it's run standalone — e.g. via
-#   bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
-# — ${BASH_SOURCE[0]} points at a process-substitution fd with no siblings,
-# so clone the repo first and use that checkout instead.
-_candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [[ -n "$_candidate" && -d "$_candidate/systemd" && -d "$_candidate/panel" ]]; then
-  SRC_DIR="$_candidate"
-else
+# A release source must contain only its committed inputs. Ignored files
+# can still affect a compiler, and index flags can conceal local edits.
+# Refuse rather than clean or overwrite an operator's working tree.
+verify_clean_release_tree() {
+  local checkout="$1" status flags
+  status=$(git -C "$checkout" status --porcelain --untracked-files=all --ignored=matching) || return 1
+  flags=$(git -C "$checkout" ls-files -v) || return 1
+  if [[ -n "$status" ]] || grep -qE '^[a-zS] ' <<<"$flags"; then
+    echo "RegionHop source checkout has local/extra files or hidden index entries; preserve or reconcile them before installing a release." >&2
+    return 1
+  fi
+}
+
+# Read-only identity of the existing checkout. Preserve its actual branch,
+# refs and remote configuration; never replace a dirty or unrelated checkout.
+checkout_identity() {
+  local origin_url head ref config_digest refs_digest root_path
+  if [[ ! -e "$CHECKOUT_DIR" && ! -L "$CHECKOUT_DIR" ]]; then
+    printf 'absent\n'
+    return
+  fi
+  if [[ -L "$CHECKOUT_DIR" || ! -d "$CHECKOUT_DIR/.git" || -L "$CHECKOUT_DIR/.git" ]]; then
+    echo "RegionHop source path is not a standalone Git checkout." >&2
+    return 1
+  fi
+  root_path=$(git -C "$CHECKOUT_DIR" rev-parse --show-toplevel) || return 1
+  [[ "$root_path" -ef "$CHECKOUT_DIR" ]] || { echo "Source checkout uses a different work tree." >&2; return 1; }
+  origin_url=$(git -C "$CHECKOUT_DIR" remote get-url origin) || return 1
+  case "$origin_url" in
+    "$REPO_URL"|"https://github.com/${REPO}"|https://github.com/freeb5d/regionhop.git|https://github.com/freeb5d/regionhop) ;;
+    *) echo "Unexpected RegionHop checkout origin; reconcile the configured remote." >&2; return 1 ;;
+  esac
+  verify_clean_release_tree "$CHECKOUT_DIR" || return 1
+  head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD) || return 1
+  ref=$(git -C "$CHECKOUT_DIR" symbolic-ref -q HEAD || printf 'detached')
+  config_digest=$(sha256sum < "$CHECKOUT_DIR/.git/config") || return 1
+  refs_digest=$(git -C "$CHECKOUT_DIR" for-each-ref --format='%(refname) %(objectname)' | sha256sum) || return 1
+  printf '%s\n' "$head" "$ref" "$config_digest" "$refs_digest"
+}
+
+new_source_stage() {
+  # Same parent filesystem as the installed checkout so activation is a
+  # directory rename, not a cross-device copy with partial deletion.
+  mktemp -d "$(dirname "$CHECKOUT_DIR")/.regionhop-release.XXXXXX"
+}
+
+# A remote Git tag alone is not a published release. The anonymous
+# GitHub releases/tags endpoint only exposes published releases; require
+# it even when the architecture will build from source rather than assets.
+fetch_published_release() {
+  local tag="$1" checkout="$2"
+  if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-ach\.[1-9][0-9]*)?$ ]]; then
+    echo "Invalid RegionHop release tag." >&2
+    return 1
+  fi
+  if ! curl -fsSL "https://api.github.com/repos/${REPO}/releases/tags/${tag}" -o /dev/null; then
+    echo "Cannot verify published RegionHop release $tag; installed release unchanged." >&2
+    return 1
+  fi
+  git -C "$checkout" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
+  git -C "$checkout" rev-parse --verify 'FETCH_HEAD^{commit}'
+}
+
+prepare_release_checkout() {
+  local tag="$1" stage="$2" expected_head="${3:-}" identity selected_version commit
+  identity=$(checkout_identity) || return 1
+  printf '%s\n' "$identity" > "$stage/original.identity" || return 1
+  mkdir "$stage/source" || return 1
+  if [[ "$identity" != absent ]]; then
+    # Copy the Git metadata too: local branches, refs and non-origin
+    # remotes are retained on success, and the old directory is untouched.
+    cp -a "$CHECKOUT_DIR/." "$stage/source/" || return 1
+  else
+    git init -q "$stage/source" &&
+      git -C "$stage/source" remote add origin "$REPO_URL" || return 1
+  fi
+  commit=$(fetch_published_release "$tag" "$stage/source") || return 1
+  # A reinstall explicitly selected from the persistent checkout must
+  # identify that exact release, not just share its VERSION string.
+  if [[ -n "$expected_head" && "$commit" != "$expected_head" ]]; then
+    echo "Local checkout is not the selected published release; use Update to select a published version." >&2
+    return 1
+  fi
+  selected_version=$(git -C "$stage/source" show "$commit:VERSION" | tr -d ' \t\r\n') || return 1
+  if [[ "v$selected_version" != "$tag" ]]; then
+    echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
+    return 1
+  fi
+  git -C "$stage/source" -c core.worktree="$stage/source" -c core.hooksPath=/dev/null checkout --detach --quiet "$commit" &&
+    git -C "$stage/source" remote set-url origin "$REPO_URL" || return 1
+  printf '%s\n' "$tag" "$commit" > "$stage/release.identity" || return 1
+  verify_source_stage "$stage" "$tag" || return 1
+  SRC_DIR="$stage/source"
+}
+
+verify_source_stage() {
+  local stage="$1" tag="${2:-}" current head version origin root_path
+  local -a selected
+  [[ -n "$stage" && -d "$stage/source/.git" && -f "$stage/original.identity" && -f "$stage/release.identity" ]] || {
+    echo "A qualified published release source stage is required." >&2
+    return 1
+  }
+  current=$(checkout_identity) || return 1
+  if [[ "$current" != "$(cat "$stage/original.identity")" ]]; then
+    echo "Installed checkout changed since release selection; select the release again." >&2
+    return 1
+  fi
+  mapfile -t selected < "$stage/release.identity" || return 1
+  [[ ${#selected[@]} == 2 ]] || return 1
+  if [[ -n "$tag" && "$tag" != "${selected[0]}" ]]; then
+    echo "Requested release does not match the selected source stage." >&2
+    return 1
+  fi
+  root_path=$(git -C "$stage/source" rev-parse --show-toplevel) || return 1
+  [[ "$root_path" -ef "$stage/source" ]] || { echo "Selected release uses a different work tree." >&2; return 1; }
+  verify_clean_release_tree "$stage/source" || return 1
+  head=$(git -C "$stage/source" rev-parse HEAD) || return 1
+  origin=$(git -C "$stage/source" remote get-url origin) || return 1
+  version=$(tr -d ' \t\r\n' < "$stage/source/VERSION") || return 1
+  if [[ "$head" != "${selected[1]}" || "$origin" != "$REPO_URL" || "v$version" != "${selected[0]}" ]]; then
+    echo "Selected release source is modified or no longer matches its qualified identity." >&2
+    return 1
+  fi
+}
+
+# The bootstrap menu may remain open while the selected release changes.
+# Recheck the current public release/tag before executing its staged script.
+refresh_release_selection() {
+  local stage="$1" tag="$2" commit
+  verify_source_stage "$stage" "$tag" || return 1
+  commit=$(fetch_published_release "$tag" "$stage/source") || return 1
+  if [[ "$commit" != "$(git -C "$stage/source" rev-parse HEAD)" ]]; then
+    echo "Published release identity changed; select the release again." >&2
+    return 1
+  fi
+}
+
+activate_release_source() {
+  local stage="$1"
+  [[ -n "$stage" ]] || return 0
+  verify_source_stage "$stage" || return 1
+  if [[ -e "$CHECKOUT_DIR" ]]; then
+    mv -T -- "$CHECKOUT_DIR" "$stage/previous" || return 1
+  fi
+  if ! mv -T -- "$stage/source" "$CHECKOUT_DIR"; then
+    if [[ -d "$stage/previous" ]] && ! mv -T -- "$stage/previous" "$CHECKOUT_DIR"; then
+      echo "Source checkout rollback incomplete; retained previous checkout at $stage/previous." >&2
+    fi
+    return 1
+  fi
+  SRC_DIR="$CHECKOUT_DIR"
+}
+
+finish_source_stage() {
+  local stage="$1" rc="$2"
+  [[ -n "$stage" ]] || return 0
+  if [[ "$rc" != 0 && -d "$stage/previous" ]]; then
+    echo "Retained source checkout recovery at $stage/previous." >&2
+    return 0
+  fi
+  rm -rf -- "$stage"
+}
+
+MENU_SOURCE_STAGE=""
+resolve_source() {
+  local candidate tag
+  candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+  if [[ -n "$candidate" && -d "$candidate/systemd" && -d "$candidate/panel" ]]; then
+    SRC_DIR="$candidate"
+    return 0
+  fi
   if ! command -v git &>/dev/null; then
     case "$PKG_MGR" in
       apt) apt-get update -y && apt-get install -y --no-install-recommends git ca-certificates ;;
@@ -70,23 +233,18 @@ else
       pacman) pacman -Sy --noconfirm git ca-certificates ;;
     esac
   fi
-  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
-    # This checkout only ever mirrors upstream master — nothing local is
-    # ever committed into it — so a hard reset to origin/master is always
-    # the right outcome here, not a merge/rebase decision. Plain `pull
-    # --ff-only` fails outright if upstream's history was ever rewritten
-    # (a force-push changes every commit hash, so the old shallow clone and
-    # the new origin aren't a fast-forward of each other at all), which
-    # would otherwise turn one rewrite into a permanently broken `psictl
-    # update` for every server that installed before it.
-    git -C "$CHECKOUT_DIR" fetch --depth 1 origin master
-    git -C "$CHECKOUT_DIR" reset --hard origin/master
-  else
-    rm -rf "$CHECKOUT_DIR"
-    git clone --depth 1 "$REPO_URL" "$CHECKOUT_DIR"
+  tag=$(latest_release_tag)
+  if [[ -z "$tag" ]]; then
+    echo "No published RegionHop release available from $REPO." >&2
+    return 1
   fi
-  SRC_DIR="$CHECKOUT_DIR"
-fi
+  MENU_SOURCE_STAGE=$(new_source_stage) || return 1
+  if ! (lock_update && prepare_release_checkout "$tag" "$MENU_SOURCE_STAGE"); then
+    finish_source_stage "$MENU_SOURCE_STAGE" 1
+    return 1
+  fi
+  SRC_DIR="$MENU_SOURCE_STAGE/source"
+}
 
 ensure_user() {
   if ! id "$SERVICE_USER" &>/dev/null; then
@@ -104,7 +262,6 @@ ensure_user() {
   # psi-tunnel@<name>` for the Logs page — without this, journalctl refuses
   # with "No journal files were opened due to insufficient permissions."
   usermod -aG systemd-journal "$SERVICE_USER"
-  setup_sudo_control
   ensure_path_prefix
   fix_prefix_ownership
 }
@@ -158,25 +315,30 @@ install_sudoers_refresh_script() {
 #!/usr/bin/env bash
 set -euo pipefail
 REGISTRY="__REGISTRY__"
+PANEL="__PANEL__"
 SYSTEMCTL="__SYSTEMCTL__"
 ADMIN_DIR="__ADMIN_DIR__"
 SERVICE_USER="__SERVICE_USER__"
 SUDOERS_FILE=/etc/sudoers.d/regionhop-psipanel
 
+plan=$("$PANEL" -registry-plan "$REGISTRY")
 names=()
-if [[ -f "$REGISTRY" ]]; then
-  while IFS= read -r n; do names+=("$n"); done < <(grep -oP '"name"\s*:\s*"\K[a-z0-9][a-z0-9-]{1,30}(?=")' "$REGISTRY")
-fi
+while IFS= read -r n; do
+  [[ -n "$n" ]] && names+=("$n")
+done < <(printf '%s\n' "$plan" | awk 'NF {print $1}' | sort -u)
 # sudoers doesn't allow an empty Cmnd_Alias; "_none_" contains characters
 # validName() never allows in a real location name, so it can never
 # collide with one and is purely a placeholder for "no locations yet".
 [[ ${#names[@]} -eq 0 ]] && names=("_none_")
 
-enable_cmds="" disable_cmds="" restart_cmds=""
+enable_cmds="" disable_cmds="" restart_cmds="" pause_cmds="" resume_cmds="" restore_cmds=""
 for n in "${names[@]}"; do
   enable_cmds+="${enable_cmds:+, }$SYSTEMCTL enable --now psi-tunnel@${n}.service"
   disable_cmds+="${disable_cmds:+, }$SYSTEMCTL disable --now psi-tunnel@${n}.service"
   restart_cmds+="${restart_cmds:+, }$SYSTEMCTL restart psi-tunnel@${n}.service"
+  pause_cmds+="${pause_cmds:+, }$SYSTEMCTL stop psi-tunnel@${n}.service"
+  resume_cmds+="${resume_cmds:+, }$SYSTEMCTL start psi-tunnel@${n}.service"
+  restore_cmds+="${restore_cmds:+, }$SYSTEMCTL enable psi-tunnel@${n}.service, $SYSTEMCTL disable psi-tunnel@${n}.service, $SYSTEMCTL enable --runtime psi-tunnel@${n}.service"
 done
 
 tmp=$(mktemp)
@@ -188,12 +350,15 @@ tmp=$(mktemp)
   echo "Cmnd_Alias REGIONHOP_TUNNEL_ENABLE = $enable_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_DISABLE = $disable_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_RESTART = $restart_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_PAUSE = $pause_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_RESUME = $resume_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_RESTORE = $restore_cmds"
   echo "Cmnd_Alias REGIONHOP_PANEL_RESTART = $SYSTEMCTL restart psi-panel"
   echo "Cmnd_Alias REGIONHOP_SELF_UPDATE = $ADMIN_DIR/self-update.sh"
   echo "Cmnd_Alias REGIONHOP_SUDOERS_REFRESH = $ADMIN_DIR/refresh-sudoers.sh"
   echo "Cmnd_Alias REGIONHOP_CERT = $ADMIN_DIR/install-cert.sh *"
-  echo "Cmnd_Alias REGIONHOP_UPSTREAM = $SYSTEMCTL enable --now regionhop-upstream.service, $SYSTEMCTL disable --now regionhop-upstream.service, $SYSTEMCTL restart regionhop-upstream.service"
-  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
+  echo "Cmnd_Alias REGIONHOP_UPSTREAM = $SYSTEMCTL enable --now regionhop-upstream.service, $SYSTEMCTL disable --now regionhop-upstream.service, $SYSTEMCTL restart regionhop-upstream.service, $SYSTEMCTL stop regionhop-upstream.service, $SYSTEMCTL start regionhop-upstream.service, $SYSTEMCTL enable regionhop-upstream.service, $SYSTEMCTL disable regionhop-upstream.service, $SYSTEMCTL enable --runtime regionhop-upstream.service"
+  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_TUNNEL_PAUSE, REGIONHOP_TUNNEL_RESUME, REGIONHOP_TUNNEL_RESTORE, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
 } > "$tmp"
 
 if visudo -c -f "$tmp" &>/dev/null; then
@@ -201,15 +366,18 @@ if visudo -c -f "$tmp" &>/dev/null; then
 else
   echo "regionhop: regenerated sudoers rule failed validation, not installing it" >&2
   visudo -c -f "$tmp" >&2 || true
+  rm -f "$tmp"
+  exit 1
 fi
 rm -f "$tmp"
 
 # Keep the per-location SOCKS firewall rules in step with the registry too
 # (sync-firewall.sh is installed by setup_firewall; absent on very old setups).
-[[ -x "$ADMIN_DIR/sync-firewall.sh" ]] && "$ADMIN_DIR/sync-firewall.sh" || true
+if [[ -x "$ADMIN_DIR/sync-firewall.sh" ]]; then "$ADMIN_DIR/sync-firewall.sh"; fi
 EOF
   sed -i \
     -e "s#__REGISTRY__#$REGISTRY#" \
+    -e "s#__PANEL__#$PREFIX/panel/psi-panel#" \
     -e "s#__SYSTEMCTL__#$systemctl_path#" \
     -e "s#__ADMIN_DIR__#$ADMIN_DIR#" \
     -e "s#__SERVICE_USER__#$SERVICE_USER#" \
@@ -292,10 +460,17 @@ install_self_update_script() {
   # Clean up the old, vulnerable location from earlier regionhop versions
   # (it lived inside psipanel-owned $PREFIX/panel/ — see the comment below).
   rm -f "$PREFIX/panel/self-update.sh"
+  # Use the installed release's bootstrap, not executable code fetched from
+  # a mutable branch by a privileged helper. Replace atomically because the
+  # existing bootstrap may be running during an update.
+  local bootstrap
+  bootstrap=$(mktemp "$ADMIN_DIR/update-bootstrap.XXXXXX")
+  install -m 0700 -o root -g root "$SRC_DIR/install.sh" "$bootstrap"
+  mv -f "$bootstrap" "$ADMIN_DIR/update-bootstrap.sh"
   cat > "$ADMIN_DIR/self-update.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec bash <(curl -Ls https://raw.githubusercontent.com/${REPO}/master/install.sh) update
+exec systemctl start --no-block regionhop-update.service
 EOF
   chown root:root "$ADMIN_DIR/self-update.sh"
   chmod 0700 "$ADMIN_DIR/self-update.sh"
@@ -351,45 +526,57 @@ detect_arch() {
   case "$(uname -m)" in
     x86_64) echo "amd64" ;;
     aarch64) echo "arm64" ;;
-    armv7l | armv6l) echo "armv7" ;;
+    armv7l) echo "armv7" ;;
     *) return 1 ;;
   esac
 }
 
+# Verify one exact file against a checksum manifest. Never pass arbitrary
+# manifest paths to sha256sum.
+verify_release_file() {
+  local manifest="$1" file="$2" name digest
+  name=$(basename "$file")
+  digest=$(awk -v name="$name" '$2 == name && length($1) == 64 && $1 ~ /^[a-fA-F0-9]+$/ {print $1}' "$manifest") || return 1
+  [[ "$digest" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  printf '%s  %s\n' "$digest" "$name" | (cd "$(dirname "$file")" && sha256sum --strict -c -)
+}
+
+# A source fallback uses the pinned Go toolchain without replacing the host's
+# Go installation. An operator's existing exact version can be reused.
 ensure_go() {
-  if command -v go &>/dev/null && go version | grep -q "go1\."; then
-    return
+  local stage="$1" goarch archive
+  if command -v go &>/dev/null && [[ "$(go env GOVERSION)" == "go$GO_VERSION" ]]; then
+    return 0
   fi
-  echo "Installing Go $GO_VERSION..."
-  # go.dev's own release archive names don't match detect_arch's suffixes
-  # (its 32-bit ARM build in particular is published as "armv6l", covering
-  # both v6 and v7 hardware in one build).
-  local goarch
-  case "$(detect_arch)" in
-    amd64) goarch=amd64 ;;
-    arm64) goarch=arm64 ;;
-    armv7) goarch=armv6l ;;
-    *) echo "No Go build available for this architecture ($(uname -m))." >&2; exit 1 ;;
+  case "$(uname -m)" in
+    x86_64) goarch=amd64 ;;
+    i?86) goarch=386 ;;
+    aarch64) goarch=arm64 ;;
+    armv*l) goarch=armv6l ;;
+    loongarch64) goarch=loong64 ;;
+    ppc64|ppc64le|s390x|riscv64|mips|mipsle|mips64|mips64le) goarch=$(uname -m) ;;
+    *) echo "Provide Go $GO_VERSION for $(uname -m) to build from source." >&2; return 1 ;;
   esac
-  curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${goarch}.tar.gz" -o /tmp/go.tar.gz
-  rm -rf /usr/local/go
-  tar -C /usr/local -xzf /tmp/go.tar.gz
-  ln -sf /usr/local/go/bin/go /usr/local/bin/go
-  ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
-  rm -f /tmp/go.tar.gz
+  archive="$stage/go$GO_VERSION.linux-$goarch.tar.gz"
+  echo "Fetching isolated Go $GO_VERSION toolchain..."
+  curl -fsSL "https://go.dev/dl/$(basename "$archive")" -o "$archive" &&
+    verify_release_file "$SRC_DIR/release/go.sha256" "$archive" &&
+    tar -xzf "$archive" -C "$stage" || return 1
+  export PATH="$stage/go/bin:$PATH"
+  [[ "$(go env GOVERSION)" == "go$GO_VERSION" ]]
 }
 
 install_packages() {
   case "$PKG_MGR" in
     apt)
       apt-get update -y
-      apt-get install -y --no-install-recommends git curl ca-certificates iptables sudo
+      apt-get install -y --no-install-recommends git curl ca-certificates iptables sudo iproute2
       ;;
     dnf)
-      dnf install -y git curl ca-certificates iptables sudo
+      dnf install -y git curl ca-certificates iptables sudo iproute
       ;;
     pacman)
-      pacman -Sy --noconfirm git curl ca-certificates iptables sudo
+      pacman -Sy --noconfirm git curl ca-certificates iptables sudo iproute2
       ;;
   esac
 }
@@ -410,78 +597,194 @@ latest_release_tag() {
     | grep -o '"tag_name": *"[^"]*"' | head -1 | sed -E 's/.*"([^"]+)"$/\1/'
 }
 
-# download_release_bundle fetches the single per-architecture release
-# archive (regionhop-linux-<arch>.tar.gz, containing both the psi-panel and
-# ConsoleClient binaries) for the given tag and installs both into place,
-# root:root 0755. Returns non-zero, leaving both destinations untouched, if
-# this architecture has no prebuilt bundle or the download/extract fails,
-# so callers can fall back to a source build of whichever piece they need.
-download_release_bundle() {
-  local tag="$1" arch tmp
-  arch=$(detect_arch) || return 1
-  tmp=$(mktemp -d)
-  local url="https://github.com/${REPO}/releases/download/${tag}/regionhop-linux-${arch}.tar.gz"
-  if ! curl -fsSL "$url" -o "$tmp/bundle.tar.gz" || ! tar -xzf "$tmp/bundle.tar.gz" -C "$tmp"; then
-    rm -rf "$tmp"
-    return 1
-  fi
-  if [[ ! -f "$tmp/psi-panel" || ! -f "$tmp/ConsoleClient" ]]; then
-    rm -rf "$tmp"
-    return 1
-  fi
-  install -m 0755 -o root -g root "$tmp/psi-panel" "$PREFIX/panel/psi-panel"
-  install -m 0755 -o root -g root "$tmp/ConsoleClient" "$PREFIX/core/ConsoleClient"
-  # core-version.txt (the psiphon-tunnel-core commit it was built from,
-  # shown in the panel footer) is optional -- older release bundles don't
-  # have it, and its absence shouldn't fail the whole install.
-  [[ -f "$tmp/core-version.txt" ]] && install -m 0644 -o root -g root "$tmp/core-version.txt" "$PREFIX/core/VERSION"
-  # Xray powers the panel's optional V2Ray upstream mode; bundles from
-  # before that feature don't carry it, which just leaves that mode off.
-  if [[ -f "$tmp/xray" ]]; then
-    install -m 0755 -o root -g root "$tmp/xray" "$PREFIX/core/xray"
-  fi
-  rm -rf "$tmp"
+# Match both source and dependency identities, not merely a version label.
+release_build_info() {
+  local commit
+  commit=$(git -C "$SRC_DIR" rev-parse HEAD) || return 1
+  printf '%s\n' "$(repo_version)" "$commit" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT"
 }
 
-# install_release installs both the panel and the core, together, from the
-# single prebuilt bundle for this regionhop release when one exists for the
-# server's architecture -- falling back to building each from source (and
-# installing Go, only in that case) when it doesn't.
-install_release() {
-  local tag
+# A supported architecture must have a verified published bundle. An
+# unavailable or corrupt asset is a failed release, not a source-build signal.
+download_release_bundle() {
+  local tag="$1" arch="$2" stage="$3" archive url member
+  archive="regionhop-linux-$arch.tar.gz"
+  url="https://github.com/${REPO}/releases/download/${tag}"
+  curl -fsSL "$url/SHA256SUMS" -o "$stage/SHA256SUMS" &&
+    curl -fsSL "$url/$archive" -o "$stage/$archive" &&
+    verify_release_file "$stage/SHA256SUMS" "$stage/$archive" || return 1
+  local -a members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt)
+  # Only the expected files are accepted. Extract to individually opened
+  # regular files instead of letting tar create archive-controlled paths.
+  local actual expected
+  actual=$(tar -tzf "$stage/$archive" | LC_ALL=C sort) || return 1
+  expected=$(printf '%s\n' "${members[@]}" | LC_ALL=C sort)
+  [[ "$actual" == "$expected" ]] || return 1
+  for member in "${members[@]}"; do
+    tar -xOzf "$stage/$archive" "$member" > "$stage/$member" || return 1
+    [[ -s "$stage/$member" ]] || return 1
+  done
+  release_build_info > "$stage/expected-build-info" || return 1
+  cmp -s "$stage/expected-build-info" "$stage/build-info.txt" &&
+    [[ "$(cat "$stage/core-version.txt")" == "$PSIPHON_COMMIT" ]]
+}
+
+fetch_exact_source() {
+  local repo="$1" commit="$2" dest="$3"
+  git init -q "$dest" &&
+    git -C "$dest" fetch --depth 1 --no-tags "$repo" "$commit" &&
+    git -C "$dest" checkout -q --detach FETCH_HEAD &&
+    [[ "$(git -C "$dest" rev-parse HEAD)" == "$commit" ]]
+}
+
+build_release_from_source() (
+  local stage="$1"
+  # A systemd-launched root updater may have no HOME or GOPATH.
+  # Keep build state inside the private release stage, not the host's cache.
+  export GOTOOLCHAIN=local CGO_ENABLED=0
+  export GOPATH="$stage/gopath" GOCACHE="$stage/gocache"
+  # Keep compiler work and temporary files off a potentially small /tmp tmpfs.
+  mkdir -p "$stage/tmp" || return 1
+  export TMPDIR="$stage/tmp" GOTMPDIR="$stage/tmp"
+  ensure_go "$stage" || return 1
+  fetch_exact_source https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "$PSIPHON_COMMIT" "$stage/psiphon" &&
+    fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" || return 1
+  bash "$SRC_DIR/release/apply-core-patches.sh" "$stage/psiphon" || return 1
+  (cd "$stage/psiphon/ConsoleClient" && go build -mod=vendor -trimpath -o "$stage/ConsoleClient" .) &&
+    (cd "$stage/xray-source" && go build -mod=readonly -trimpath -o "$stage/xray" ./main) &&
+    (cd "$SRC_DIR/panel" && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$stage/psi-panel" .) || return 1
+  printf '%s\n' "$PSIPHON_COMMIT" > "$stage/core-version.txt" &&
+    release_build_info > "$stage/build-info.txt" &&
+    cp "$SRC_DIR/LICENSE" "$stage/regionhop-license.txt" &&
+    cp "$stage/psiphon/LICENSE" "$stage/psiphon-license.txt" &&
+    cp "$stage/xray-source/LICENSE" "$stage/xray-license.txt"
+)
+
+stage_release() {
+  local stage="$1" tag arch
+  # shellcheck source=release/dependencies.env
+  source "$SRC_DIR/release/dependencies.env" || return 1
   tag="v$(repo_version)"
-  echo "Installing regionhop core + panel ($tag)..."
-  if download_release_bundle "$tag"; then
-    echo "Core + panel installed from the prebuilt release bundle."
+  if arch=$(detect_arch); then
+    echo "Verifying published regionhop bundle ($tag, $arch)..."
+    download_release_bundle "$tag" "$arch" "$stage" || {
+      echo "Release bundle download, checksum or build identity verification failed; existing binaries untouched." >&2
+      return 1
+    }
   else
-    echo "No prebuilt bundle for this architecture/release, building core + panel from source instead..."
-    ensure_go
-    local build_dir=/tmp/psiphon-build
-    rm -rf "$build_dir"
-    git clone --depth 1 https://github.com/psiphon-labs/psiphon-tunnel-core.git "$build_dir"
-    (cd "$build_dir/ConsoleClient" && go build -o "$PREFIX/core/ConsoleClient" .)
-    chown root:root "$PREFIX/core/ConsoleClient"
-    chmod 0755 "$PREFIX/core/ConsoleClient"
-    git -C "$build_dir" rev-parse --short HEAD > "$PREFIX/core/VERSION"
-    chown root:root "$PREFIX/core/VERSION"
-    chmod 0644 "$PREFIX/core/VERSION"
-    (cd "$SRC_DIR/panel" && go mod tidy && go build -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$PREFIX/panel/psi-panel" .)
-    chown root:root "$PREFIX/panel/psi-panel"
-    chmod 0755 "$PREFIX/panel/psi-panel"
+    echo "No prebuilt bundle for $(uname -m); building pinned release inputs..."
+    build_release_from_source "$stage" || return 1
   fi
-  echo "$(repo_version)" > "$VERSION_FILE"
-  echo
-  echo "NOTE: edit propagation/sponsor IDs via menu option 'Set Psiphon IDs' before adding locations."
+}
+
+# Atomic replacement of an individual installed file, even while the old
+# executable is in use. The caller supplies only fixed installation paths.
+atomic_install() {
+  local src="$1" dest="$2" mode="$3" tmp
+  tmp=$(mktemp "${dest}.new.XXXXXX") || return 1
+  if ! install -m "$mode" -o root -g root "$src" "$tmp" || ! mv -fT "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# Snapshot exact files (including absence) before mutating any of them.
+# The enclosing stage is a private directory, never a user-supplied path.
+snapshot_files() {
+  local backup="$1" i=0 dest
+  shift
+  mkdir "$backup" || return 1
+  for dest in "$@"; do
+    if [[ -e "$dest" || -L "$dest" ]]; then
+      cp -a -- "$dest" "$backup/$i" || return 1
+    fi
+    i=$((i + 1))
+  done
+}
+
+restore_files() {
+  local backup="$1" i=0 dest tmp failed=0
+  shift
+  for dest in "$@"; do
+    if [[ -e "$backup/$i" || -L "$backup/$i" ]]; then
+      if tmp=$(mktemp "${dest}.restore.XXXXXX"); then
+        if ! rm -f -- "$tmp" || ! cp -a -- "$backup/$i" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
+          rm -f -- "$tmp"
+          failed=1
+        fi
+      else
+        failed=1
+      fi
+    else
+      rm -f -- "$dest" || failed=1
+    fi
+    i=$((i + 1))
+  done
+  return "$failed"
+}
+
+# release_destinations is the common installation layout used by the
+# standalone reinstall and the complete upgrade transaction.
+release_destinations() {
+  destinations=("$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient" "$PREFIX/core/xray" "$PREFIX/core/VERSION" "$PREFIX/core/build-info.txt" "$PREFIX/core/regionhop-license.txt" "$PREFIX/core/psiphon-license.txt" "$PREFIX/core/xray-license.txt")
+}
+
+install_release_files() {
+  local stage="$1" i mode
+  local -a files=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt) destinations
+  release_destinations
+  for i in "${!files[@]}"; do
+    mode=0644
+    [[ $i -lt 3 ]] && mode=0755
+    atomic_install "$stage/${files[$i]}" "${destinations[$i]}" "$mode" || return 1
+  done
+}
+
+activate_release() {
+  local stage="$1"
+  local -a destinations
+  release_destinations
+  snapshot_files "$stage/previous" "${destinations[@]}" || return 1
+  if ! install_release_files "$stage"; then
+    echo "Binary installation failed; restoring previous binaries and metadata." >&2
+    if ! restore_files "$stage/previous" "${destinations[@]}"; then
+      echo "Binary rollback incomplete; retained recovery files: $stage/previous" >&2
+      return 2
+    fi
+    return 1
+  fi
+}
+
+install_release() {
+  local stage rc=0
+  ensure_admin_dir || return 1
+  stage=$(mktemp -d "$ADMIN_DIR/install.XXXXXX") || return 1
+  if ! stage_release "$stage"; then
+    rm -rf -- "$stage"
+    return 1
+  fi
+  activate_release "$stage" || rc=$?
+  if [[ "$rc" != 2 ]]; then rm -rf -- "$stage"; fi
+  return "$rc"
+}
+
+mark_installed_version() {
+  local tmp
+  tmp=$(mktemp "$PREFIX/.version.XXXXXX") || return 1
+  printf '%s\n' "$(repo_version)" > "$tmp" &&
+    atomic_install "$tmp" "$VERSION_FILE" 0644 || { rm -f -- "$tmp"; return 1; }
+  rm -f -- "$tmp"
 }
 
 install_units() {
   cp "$SRC_DIR/systemd/psi-tunnel@.service" /etc/systemd/system/
   cp "$SRC_DIR/systemd/psi-panel.service" /etc/systemd/system/
   cp "$SRC_DIR/systemd/regionhop-upstream.service" /etc/systemd/system/
+  cp "$SRC_DIR/systemd/regionhop-update.service" /etc/systemd/system/
   systemctl daemon-reload
-  # Pick up a newly installed xray binary if V2Ray upstream is in use.
-  if systemctl is-enabled --quiet regionhop-upstream.service 2>/dev/null; then
-    systemctl restart regionhop-upstream.service || true
+  # The upgrade transaction handles its pre-existing active service once.
+  if [[ "${1:-}" != upgrade ]] && systemctl is-enabled --quiet regionhop-upstream.service 2>/dev/null; then
+    systemctl restart regionhop-upstream.service
   fi
   remove_healthcheck
 }
@@ -500,49 +803,28 @@ remove_healthcheck() {
   rm -f "$PREFIX/healthcheck.sh" "$PREFIX/data/health.json"
 }
 
-# Tells the admin about any location whose saved SOCKS port is also being
-# used by a different program (a 3x-ui panel/inbound, say). Existing
-# locations keep their ports -- other configs may point at them -- so this
-# only reports; the fix is to remove and re-add that location, which picks
-# a port nothing else is using.
+# Report managed port collisions with other processes without changing
+# their listeners or firewall rules. Existing ports stay assigned; the
+# operator can edit the location to choose another free port.
 warn_port_conflicts() {
-  command -v ss &>/dev/null || return 0
-  [[ -f "$REGISTRY" ]] || return 0
-  local port name holder
-  while IFS='|' read -r name port; do
-    holder=$(ss -ltnp "sport = :$port" 2>/dev/null | tail -n +2 | head -1)
-    [[ -z "$holder" || "$holder" == *ConsoleClient* ]] && continue
-    echo "WARNING: location '$name' uses SOCKS port $port, but another program is already listening on it:" >&2
-    echo "         $holder" >&2
-    echo "         Remove and re-add that location in the panel to give it a free port." >&2
-  done < <(paste -d'|' \
-    <(grep -oP '"name"\s*:\s*"\K[a-z0-9-]+(?=")' "$REGISTRY") \
-    <(grep -oP '"socks_port"\s*:\s*\K[0-9]+' "$REGISTRY"))
+  local plan name port access cidrs holder pid
+  plan=$("$PREFIX/panel/psi-panel" -registry-plan "$REGISTRY") || return 1
+  while read -r name port access cidrs; do
+    [[ -n "$name" ]] || continue
+    holder=$(ss -H -ltnp "sport = :$port") || return 1
+    [[ -n "$holder" ]] || continue
+    pid=$(systemctl show -p MainPID --value "psi-tunnel@$name.service") || return 1
+    if [[ "$pid" == 0 || -z "$pid" ]] || grep -vqF "pid=$pid," <<<"$holder"; then
+      echo "WARNING: location '$name' port $port is held by another process; edit the location to choose a free port." >&2
+    fi
+  done <<<"$plan"
 }
 
 setup_firewall() {
-  # Defense-in-depth: SOCKS ports are already bound to 127.0.0.1 by config,
-  # this additionally drops outside traffic to each location's OWN SOCKS
-  # port, even if a future config change forgot to bind to loopback.
-  #
-  # It used to drop the whole 19000-19999 range, which also blocked other
-  # software on the same server that happens to use a port in it -- confirmed
-  # in the field with a 3x-ui panel that became unreachable while regionhop
-  # was installed. Rules are now per location port only, kept in step with
-  # the registry by sync-firewall.sh (run here, at boot, and whenever a
-  # location is added or removed), in a chain of their own so they never
-  # touch anyone else's rules.
-  #
-  # iptables is used directly (installed by install_packages on every distro
-  # this script supports) instead of a distro-specific firewall manager, so
-  # one code path covers all of them. Raw iptables rules don't survive a
-  # reboot, so regionhop-firewall.service re-runs the sync at boot.
-  if ! command -v iptables &>/dev/null; then
-    echo "WARNING: iptables not found, skipping the SOCKS-port firewall rules (SOCKS proxies are still bound to 127.0.0.1 only, by config)." >&2
-    return 0
-  fi
-  # Remove the old range-wide rule from earlier versions, in both forms it
-  # has taken (with and without the loopback exception), and the ufw one.
+  # Native listener policy is the primary guard. This narrow per-port chain
+  # additionally drops disallowed peers without overriding other host rules.
+  for tool in iptables iptables-restore ss flock; do command -v "$tool" >/dev/null || return 1; done
+  # Remove exact old range-wide rules installed by legacy RegionHop.
   while iptables -D INPUT -p tcp --dport 19000:19999 -j DROP 2>/dev/null; do :; done
   while iptables -D INPUT ! -i lo -p tcp --dport 19000:19999 -j DROP 2>/dev/null; do :; done
   command -v ufw &>/dev/null && ufw delete deny in proto tcp from any to any port 19000:19999 2>/dev/null || true
@@ -552,30 +834,61 @@ setup_firewall() {
   chmod 0700 "$ADMIN_DIR"
   cat > "$ADMIN_DIR/sync-firewall.sh" <<'EOF'
 #!/usr/bin/env bash
-# Managed by regionhop. Makes the REGIONHOP-SOCKS iptables chain contain one
-# rule per location's SOCKS port, dropping non-loopback TCP to it (loopback
-# traffic -- the panel, psictl, your own 3x-ui outbound -- is untouched).
-set -uo pipefail
+# Root-owned. The plan is generated by the installed binary and contains
+# validated IDs, numeric ports, access modes and canonical prefixes only.
+set -euo pipefail
 REGISTRY="__REGISTRY__"
-command -v iptables >/dev/null 2>&1 || exit 0
+PANEL="__PANEL__"
 CHAIN=REGIONHOP-SOCKS
-iptables -N "$CHAIN" 2>/dev/null || true
-iptables -F "$CHAIN"
-if [[ -f "$REGISTRY" ]]; then
-  while IFS= read -r port; do
-    # If some other program is already listening on this port, leave it
-    # reachable rather than blocking that program (see regionhop's
-    # warn_port_conflicts, which tells the admin about the clash).
-    holder=$(ss -ltnp "sport = :$port" 2>/dev/null | tail -n +2)
-    if [[ -n "$holder" && "$holder" != *ConsoleClient* ]]; then
-      continue
+exec 9>/run/regionhop-firewall.lock
+flock -x 9
+plan=$("$PANEL" -registry-plan "$REGISTRY")
+work=$(mktemp)
+trap 'rm -f "$work"' EXIT
+render_family() {
+  local command="$1" restore="$2" family="$3" name port access cidrs holder pid prefix
+  {
+    echo '*filter'
+    echo ":$CHAIN - [0:0]"
+    echo "-F $CHAIN"
+    if ! "$command" -w -C INPUT -j "$CHAIN" 2>/dev/null; then
+      echo "-I INPUT 1 -j $CHAIN"
     fi
-    iptables -A "$CHAIN" ! -i lo -p tcp --dport "$port" -j DROP
-  done < <(grep -oP '"socks_port"\s*:\s*\K[0-9]+' "$REGISTRY")
+    while read -r name port access cidrs; do
+      [[ -n "$name" ]] || continue
+      [[ "$access" != public ]] || continue
+      holder=$(ss -H -ltnp "sport = :$port") || return 1
+      if [[ -n "$holder" ]]; then
+        pid=$(systemctl show -p MainPID --value "psi-tunnel@$name.service") || return 1
+        if [[ "$pid" == 0 || -z "$pid" ]] || grep -vqF "pid=$pid," <<<"$holder"; then
+          echo "RegionHop: port $port held by another process; leaving its firewall unchanged." >&2
+          continue
+        fi
+      fi
+      echo "-A $CHAIN -i lo -p tcp --dport $port -j RETURN"
+      if [[ "$access" == allowlist ]]; then
+        IFS=',' read -ra prefixes <<<"$cidrs"
+        for prefix in "${prefixes[@]}"; do
+          case "$family:$prefix" in
+            4:*:*) continue ;;
+            6:*.*) continue ;;
+          esac
+          echo "-A $CHAIN -p tcp --dport $port -s $prefix -j RETURN"
+        done
+      fi
+      echo "-A $CHAIN -p tcp --dport $port -j DROP"
+    done <<<"$plan"
+    echo COMMIT
+  } > "$work"
+  "$restore" --wait --noflush < "$work"
+}
+render_family iptables iptables-restore 4
+if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 && "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == 0 ]]; then
+  command -v ip6tables >/dev/null && command -v ip6tables-restore >/dev/null
+  render_family ip6tables ip6tables-restore 6
 fi
-iptables -C INPUT -j "$CHAIN" 2>/dev/null || iptables -I INPUT 1 -j "$CHAIN"
 EOF
-  sed -i -e "s#__REGISTRY__#$REGISTRY#" "$ADMIN_DIR/sync-firewall.sh"
+  sed -i -e "s#__REGISTRY__#$REGISTRY#" -e "s#__PANEL__#$PREFIX/panel/psi-panel#" "$ADMIN_DIR/sync-firewall.sh"
   chown root:root "$ADMIN_DIR/sync-firewall.sh"
   chmod 0700 "$ADMIN_DIR/sync-firewall.sh"
   "$ADMIN_DIR/sync-firewall.sh"
@@ -583,7 +896,7 @@ EOF
 
   cat > /etc/systemd/system/regionhop-firewall.service <<EOF
 [Unit]
-Description=Reapply regionhop's per-location SOCKS port firewall rules (not persisted across reboots otherwise)
+Description=Apply RegionHop managed proxy access rules
 After=network.target
 
 [Service]
@@ -606,7 +919,7 @@ ask_port_range() {
   [[ -t 0 ]] || return 0
   local ans lo hi
   echo
-  echo "SOCKS port range: each location gets one local port from this range."
+  echo "Automatic proxy port range: used for each enabled protocol with an automatic port."
   echo "Press Enter to use the default (19000-19999), or type your own, e.g. 30000-30999."
   while true; do
     read -rp "Port range [19000-19999]: " ans
@@ -821,11 +1134,27 @@ install_psictl() {
   cat > "$tmp" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-usage() { echo "usage: psictl {list|start|stop|restart|logs} <name> | panel-url | panel-logs | panel-restart | update | check-update" >&2; }
+usage() {
+  echo "usage: psictl list | locations | show <id> | add < location.json | edit <id> < location.json | {start|stop|restart|remove|logs} <id> | panel-url | panel-logs | panel-restart | update | check-update" >&2
+  echo "add/edit JSON: {\"location\":{\"name\":\"de-1\",\"region\":\"DE\",\"protocols\":[\"socks5\",\"http\"],\"socks_port\":0,\"http_port\":0,\"network_access\":\"local\"}}" >&2
+}
+control() (
+  # Compatible with curl versions predating --fail-with-body.
+  local response status
+  response=$(mktemp)
+  trap 'rm -f -- "$response"' EXIT
+  status=$(curl -sS --unix-socket /run/regionhop/control.sock --noproxy '*' -o "$response" -w '%{http_code}' "$@") || return
+  if [[ "$status" == 2?? ]]; then
+    cat "$response"
+  else
+    cat "$response" >&2
+    return 1
+  fi
+)
 cmd="${1:-}"
 case "$cmd" in
-  start|stop|restart|logs)
-    if [ -z "${2:-}" ]; then
+  start|stop|restart|remove|logs|edit|show)
+    if [[ ! "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]]; then
       echo "psictl $cmd: missing <name>" >&2
       usage
       exit 1
@@ -834,9 +1163,23 @@ case "$cmd" in
 esac
 case "$cmd" in
   list) systemctl list-units 'psi-tunnel@*' --no-pager ;;
-  start) systemctl enable --now "psi-tunnel@$2" ;;
-  stop) systemctl disable --now "psi-tunnel@$2" ;;
-  restart) systemctl restart "psi-tunnel@$2" ;;
+  locations) control http://localhost/locations ;;
+  show) control "http://localhost/locations/$2" ;;
+  add) control -X POST -H 'Content-Type: application/json' --data-binary @- http://localhost/locations/add ;;
+  edit) control -X POST -H 'Content-Type: application/json' --data-binary @- "http://localhost/locations/$2/edit" ;;
+  start|stop|restart)
+    if [[ -S /run/regionhop/control.sock ]]; then
+      control -X POST "http://localhost/locations/$2/$cmd"
+    else
+      # Preserve the original SSH recovery workflow when the web panel is
+      # stopped, without replaying an uncertain HTTP mutation.
+      [[ $EUID -eq 0 ]] || { echo "Run as root for offline control." >&2; exit 1; }
+      exec 9>>/opt/regionhop-admin/update.lock
+      flock -n 9 || { echo "RegionHop update in progress." >&2; exit 1; }
+      /opt/psi-panel/panel/psi-panel -offline-action "$2" "$cmd"
+    fi
+    ;;
+  remove) control -X POST "http://localhost/locations/$2/remove" ;;
   logs) journalctl -u "psi-tunnel@$2" -n 200 --no-pager ;;
   panel-url)
     envf=/opt/psi-panel/panel/panel.env
@@ -854,8 +1197,8 @@ case "$cmd" in
     ;;
   panel-logs) journalctl -u psi-panel -n 200 --no-pager ;;
   panel-restart) systemctl restart psi-panel ;;
-  update) bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update ;;
-  check-update) bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) check-update ;;
+  update) bash /opt/regionhop-admin/update-bootstrap.sh update ;;
+  check-update) bash /opt/regionhop-admin/update-bootstrap.sh check-update ;;
   *) usage; exit 1 ;;
 esac
 EOF
@@ -888,37 +1231,232 @@ check_update() {
   echo "Up to date."
 }
 
-self_update() {
+ensure_admin_dir() {
+  if [[ ! -d "$ADMIN_DIR" ]]; then
+    install -d -m 0700 -o root -g root "$ADMIN_DIR" || return 1
+  fi
+  if [[ -L "$ADMIN_DIR" || "$(stat -c %u:%a "$ADMIN_DIR")" != 0:700 ]]; then
+    echo "Unsafe RegionHop admin directory; reconcile its ownership and permissions." >&2
+    return 1
+  fi
+}
+
+lock_update() {
+  ensure_admin_dir || return 1
+  if [[ ! /proc/$BASHPID/fd/9 -ef "$ADMIN_DIR/update.lock" ]]; then
+    exec 9>>"$ADMIN_DIR/update.lock"
+  fi
+  flock -n 9 || { echo "Another RegionHop release operation is in progress." >&2; return 1; }
+}
+
+# Run the selected release's implementation as a separate process, with
+# the same inherited lock. The persistent checkout is activated only as
+# the last step of the operational transaction.
+run_selected_release() (
+  lock_update || return 1
+  local tag="$1" expected_head="${2:-}" mode="${3:-reinstall}" stage rc=0
+  stage=$(new_source_stage) || return 1
+  if ! prepare_release_checkout "$tag" "$stage" "$expected_head"; then
+    finish_source_stage "$stage" 1
+    return 1
+  fi
+  bash "$SRC_DIR/install.sh" apply-release "$tag" "$stage" "$mode" || rc=$?
+  finish_source_stage "$stage" "$rc"
+  return "$rc"
+)
+
+self_update() (
+  lock_update || return 1
   echo "Checking for updates..."
-  local latest
+  local latest installed
   latest=$(latest_release_tag)
   if [[ -z "$latest" ]]; then
     echo "Could not reach GitHub to check for updates." >&2
     return 1
   fi
-  echo "Updating checkout to $latest..."
-  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
-    git -C "$CHECKOUT_DIR" fetch --depth 1 origin "$latest"
-    # -f: this checkout is never locally modified, so any conflict here can
-    # only be an artifact of a prior upstream history rewrite — always take
-    # the freshly fetched ref, the same reasoning as the reset --hard above.
-    git -C "$CHECKOUT_DIR" checkout -qf "FETCH_HEAD" 2>/dev/null \
-      || { git -C "$CHECKOUT_DIR" fetch --depth 1 origin master \
-           && git -C "$CHECKOUT_DIR" checkout -qf "FETCH_HEAD"; }
-  else
-    rm -rf "$CHECKOUT_DIR"
-    git clone --depth 1 --branch "$latest" "$REPO_URL" "$CHECKOUT_DIR" 2>/dev/null \
-      || git clone --depth 1 "$REPO_URL" "$CHECKOUT_DIR"
+  installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || echo "0.0.0")
+  if version_lt "${latest#v}" "$installed"; then
+    echo "Latest release $latest is older than installed $installed; refusing an implicit downgrade." >&2
+    return 1
   fi
+  run_selected_release "$latest"
+)
+
+# The existing panel is stopped before replacing release-managed files.
+# Keep the operational data in place: running location processes may still
+# write their own state, and rolling back a binary must not roll back it.
+upgrade_destinations() {
+  release_destinations
+  destinations+=("$VERSION_FILE" "$PANEL_ENV"
+    "$PREFIX/panel/extra-config.json" "$PREFIX/data/extra-config.json"
+    "$ADMIN_DIR/update-bootstrap.sh" "$ADMIN_DIR/self-update.sh"
+    "$ADMIN_DIR/refresh-sudoers.sh" "$ADMIN_DIR/install-cert.sh"
+    "$ADMIN_DIR/sync-firewall.sh"
+    /etc/sudoers.d/regionhop-psipanel /usr/local/bin/psictl
+    /etc/systemd/system/psi-panel.service /etc/systemd/system/psi-tunnel@.service
+    /etc/systemd/system/regionhop-upstream.service /etc/systemd/system/regionhop-firewall.service
+    /etc/systemd/system/regionhop-update.service)
+}
+
+# Probe the existing login route through its actual configured listener.
+# A local HTTPS probe checks readiness, not certificate trust/hostname.
+wait_panel_ready() {
+  local listen prefix scheme status i
+  listen=$(sed -n 's/^PANEL_LISTEN=//p' "$PANEL_ENV" | tail -1)
+  prefix=$(sed -n 's/^PANEL_PATH_PREFIX=//p' "$PANEL_ENV" | tail -1)
+  listen=${listen#\"}; listen=${listen%\"}
+  prefix=${prefix#\"}; prefix=${prefix%\"}
+  listen=${listen#\'}; listen=${listen%\'}
+  prefix=${prefix#\'}; prefix=${prefix%\'}
+  listen=${listen:-127.0.0.1:8443}
+  case "$listen" in
+    0.0.0.0:*) listen="127.0.0.1:${listen##*:}" ;;
+    '[::]:'*) listen="[::1]:${listen##*:}" ;;
+    :*) listen="127.0.0.1$listen" ;;
+  esac
+  for ((i=0;i<30;i++)); do
+    if systemctl is-active --quiet psi-panel; then
+      for scheme in http https; do
+        status=$(curl --noproxy '*' -ksS --max-time 2 -o /dev/null -w '%{http_code}' "$scheme://$listen${prefix%/}/login" 2>/dev/null) || continue
+        [[ "$status" == 200 ]] && return 0
+      done
+    fi
+    sleep 1
+  done
+  echo "Panel login route did not become ready after release installation." >&2
+  return 1
+}
+
+remove_new_firewall_chain() {
+  local command="$1"
+  command -v "$command" >/dev/null || return 0
+  "$command" -w -S REGIONHOP-SOCKS >/dev/null 2>&1 || return 0
+  while "$command" -w -C INPUT -j REGIONHOP-SOCKS >/dev/null 2>&1; do
+    "$command" -w -D INPUT -j REGIONHOP-SOCKS || return 1
+  done
+  "$command" -w -F REGIONHOP-SOCKS && "$command" -w -X REGIONHOP-SOCKS
+}
+
+apply_release() {
+  lock_update || return 1
+  local tag="$1" source_stage="${2:-}" mode="${3:-reinstall}" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
+  local installed
+  local firewall4_present=0 firewall6_present=0
+  local -a destinations
+  [[ "$mode" == reinstall || "$mode" == full ]] || return 1
+  verify_source_stage "$source_stage" "$tag" || return 1
+  SRC_DIR="$source_stage/source"
+  installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || echo "0.0.0")
+  if version_lt "${tag#v}" "$installed"; then
+    echo "Selected release is older than installed; refusing an implicit downgrade." >&2
+    return 1
+  fi
+  if [[ ! -s "$PANEL_ENV" || ! -d "$PREFIX/core" || ! -d "$PREFIX/panel" ]]; then
+    if [[ "$mode" != full ]]; then
+      echo "No installed RegionHop panel found; use Full setup." >&2
+      return 1
+    fi
+    # Fresh provisioning has no previous operational release to restore.
+    install_packages; ensure_user; ensure_dirs
+    install_release; install_units; setup_firewall; setup_sudo_control
+    first_time_panel_setup; start_panel; install_psictl; mark_installed_version
+    activate_release_source "$source_stage"
+    return
+  fi
+  if [[ "$mode" == full ]]; then install_packages; fi
+  stage=$(mktemp -d "$ADMIN_DIR/upgrade.XXXXXX") || return 1
+  if ! stage_release "$stage"; then
+    rm -rf -- "$stage"
+    return 1
+  fi
+
+  systemctl is-active --quiet psi-panel && panel_active=1
+  systemctl is-active --quiet regionhop-upstream.service && upstream_active=1
+  systemctl is-enabled --quiet regionhop-firewall.service && firewall_enabled=1
+  if command -v iptables >/dev/null && iptables -w -S REGIONHOP-SOCKS >/dev/null 2>&1; then firewall4_present=1; fi
+  if command -v ip6tables >/dev/null && ip6tables -w -S REGIONHOP-SOCKS >/dev/null 2>&1; then firewall6_present=1; fi
+  if [[ "$panel_active" == 1 ]] && ! systemctl stop psi-panel; then
+    rm -rf -- "$stage"
+    return 1
+  fi
+  upgrade_destinations
+  if ! snapshot_files "$stage/rollback" "${destinations[@]}"; then
+    echo "Could not snapshot the installed release; no files replaced." >&2
+    if [[ "$panel_active" == 1 ]] && ! systemctl start psi-panel; then
+      echo "Could not restart the previous panel after snapshot failure." >&2
+    fi
+    rm -rf -- "$stage"
+    return 1
+  fi
+  # Capture failure with errexit active inside the implementation shell.
+  set +e
+  (
+    set -e
+    ensure_user
+    install_release_files "$stage"
+    install_units upgrade
+    setup_firewall
+    setup_sudo_control
+    if [[ -e /usr/local/bin/psictl ]]; then install_psictl; fi
+    if [[ "$upstream_active" == 1 ]]; then
+      systemctl restart regionhop-upstream.service
+      systemctl is-active --quiet regionhop-upstream.service
+    fi
+    if [[ "$panel_active" == 1 ]]; then
+      systemctl start psi-panel
+      wait_panel_ready
+    fi
+    mark_installed_version
+    activate_release_source "$source_stage"
+  )
+  rc=$?
+  set -e
+  if [[ "$rc" != 0 ]]; then
+    echo "Update failed; restoring the previous release." >&2
+    systemctl stop psi-panel || recovery_failed=1
+    if [[ "$firewall_enabled" == 0 ]]; then
+      systemctl disable regionhop-firewall.service 2>/dev/null || true
+    fi
+    if [[ "$recovery_failed" == 0 ]] && restore_files "$stage/rollback" "${destinations[@]}"; then
+      systemctl daemon-reload || recovery_failed=1
+      if [[ -x "$ADMIN_DIR/sync-firewall.sh" ]]; then
+        "$ADMIN_DIR/sync-firewall.sh" || recovery_failed=1
+      fi
+      # Older installations did not own an IPv6 chain. Remove only chains
+      # created by this failed upgrade, without flushing other firewall rules.
+      if [[ "$firewall4_present" == 0 ]]; then remove_new_firewall_chain iptables || recovery_failed=1; fi
+      if [[ "$firewall6_present" == 0 ]]; then remove_new_firewall_chain ip6tables || recovery_failed=1; fi
+      if [[ "$upstream_active" == 1 ]]; then
+        systemctl restart regionhop-upstream.service || recovery_failed=1
+      else
+        systemctl stop regionhop-upstream.service 2>/dev/null || true
+      fi
+      if [[ "$panel_active" == 1 ]]; then
+        systemctl start psi-panel && wait_panel_ready || recovery_failed=1
+      fi
+    else
+      recovery_failed=1
+    fi
+    if [[ -n "$source_stage" && -d "$source_stage/previous" && -d "$source_stage/source" ]]; then
+      if [[ ! -e "$CHECKOUT_DIR" ]]; then
+        mv -T -- "$source_stage/previous" "$CHECKOUT_DIR" || recovery_failed=1
+      else
+        recovery_failed=1
+      fi
+    fi
+    if [[ -n "$source_stage" ]] && ! verify_source_stage "$source_stage"; then recovery_failed=1; fi
+    if [[ "$recovery_failed" == 0 ]]; then
+      echo "Previous release restored." >&2
+      rm -rf -- "$stage"
+    else
+      echo "Rollback incomplete. Root-only recovery snapshot retained at $stage/rollback." >&2
+    fi
+    return "$rc"
+  fi
+  rm -rf -- "$stage"
   SRC_DIR="$CHECKOUT_DIR"
-  ensure_user
-  install_release
-  install_units
-  setup_firewall
-  [[ -e /usr/local/bin/psictl ]] && install_psictl
-  systemctl restart psi-panel 2>/dev/null || true
   echo "Updated core + panel to $(repo_version)."
-  echo "Note: already-running tunnel processes keep using the old core binary until you restart them (Restart from the panel, or 'psictl restart <name>') — the new one only takes effect on their next start."
+  echo "Note: already-running tunnel processes keep using the old core binary until their next restart."
 }
 
 uninstall_all() {
@@ -933,7 +1471,8 @@ uninstall_all() {
   done
   rm -f /etc/systemd/system/psi-panel.service /etc/systemd/system/psi-tunnel@.service \
         /etc/systemd/system/psi-healthcheck.service /etc/systemd/system/psi-healthcheck.timer \
-        /etc/systemd/system/regionhop-firewall.service /etc/systemd/system/regionhop-upstream.service
+        /etc/systemd/system/regionhop-firewall.service /etc/systemd/system/regionhop-upstream.service \
+        /etc/systemd/system/regionhop-update.service
   systemctl daemon-reload
   if command -v iptables &>/dev/null; then
     while iptables -D INPUT -p tcp --dport 19000:19999 -j DROP 2>/dev/null; do :; done
@@ -942,10 +1481,63 @@ uninstall_all() {
     iptables -F REGIONHOP-SOCKS 2>/dev/null || true
     iptables -X REGIONHOP-SOCKS 2>/dev/null || true
   fi
+  if command -v ip6tables &>/dev/null; then
+    while ip6tables -D INPUT -j REGIONHOP-SOCKS 2>/dev/null; do :; done
+    ip6tables -F REGIONHOP-SOCKS 2>/dev/null || true
+    ip6tables -X REGIONHOP-SOCKS 2>/dev/null || true
+  fi
   rm -f /etc/sudoers.d/regionhop-psipanel /etc/polkit-1/rules.d/49-regionhop.rules
   rm -rf "$PREFIX" "$ADMIN_DIR" /usr/local/bin/psictl
   userdel "$SERVICE_USER" 2>/dev/null || true
   echo "Removed."
+}
+
+# All menu release replacements use the same qualified source selection
+# and transaction. A direct installed-checkout invocation is not a
+# development-build escape hatch.
+install_or_replace() (
+  lock_update || return 1
+  local mode="$1" source_stage="${MENU_SOURCE_STAGE:-}" tag expected_head=""
+  tag="v$(repo_version)"
+  if [[ -n "$source_stage" ]]; then
+    refresh_release_selection "$source_stage" "$tag" || return 1
+    # Child Bash enforces its own errexit and reuses the lock FD.
+    bash "$source_stage/source/install.sh" apply-release "$tag" "$source_stage" "$mode"
+  else
+    if [[ "$SRC_DIR" -ef "$CHECKOUT_DIR" ]]; then
+      expected_head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD) || return 1
+    fi
+    run_selected_release "$tag" "$expected_head" "$mode"
+  fi
+)
+
+start_installed_panel() (
+  lock_update || return 1
+  start_panel
+  wait_panel_ready
+)
+
+install_installed_cli() (
+  lock_update || return 1
+  local installed
+  installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || true)
+  if [[ -z "$installed" ]]; then echo "Use Full setup before installing the CLI." >&2; return 1; fi
+  if [[ "$(repo_version)" == "$installed" ]]; then
+    install_psictl
+  elif [[ -f "$CHECKOUT_DIR/install.sh" && "$(cat "$CHECKOUT_DIR/VERSION")" == "$installed" ]]; then
+    # Use the actual installed release's helper, not the newer menu source.
+    bash -c 'source "$1"; SRC_DIR="$2"; install_psictl' _ "$CHECKOUT_DIR/install.sh" "$CHECKOUT_DIR"
+  else
+    echo "Matching installed release source unavailable; use Reinstall to repair the CLI." >&2
+    return 1
+  fi
+)
+
+refresh_menu_source() {
+  if [[ -n "$MENU_SOURCE_STAGE" && ! -d "$MENU_SOURCE_STAGE/source" ]]; then
+    SRC_DIR="$CHECKOUT_DIR"
+    MENU_SOURCE_STAGE=""
+  fi
 }
 
 menu() {
@@ -966,19 +1558,15 @@ menu() {
   )
   select opt in "${options[@]}"; do
     case $REPLY in
-      1)
-        install_packages; ensure_user; ensure_dirs
-        install_release; install_units; setup_firewall
-        first_time_panel_setup; start_panel; install_psictl
-        ;;
-      2) ensure_user; install_release; systemctl restart psi-panel 2>/dev/null || true ;;
+      1) install_or_replace full; refresh_menu_source ;;
+      2) install_or_replace reinstall; refresh_menu_source ;;
       3) set_psiphon_ids ;;
       4) set_panel_password; systemctl restart psi-panel 2>/dev/null || true ;;
-      5) install_units; start_panel ;;
-      6) install_psictl ;;
+      5) start_installed_panel ;;
+      6) install_installed_cli ;;
       7) status_all ;;
       8) check_update || true ;;
-      9) self_update ;;
+      9) self_update; return ;;
       10) uninstall_all ;;
       11) panel_address || true ;;
       12) break ;;
@@ -992,9 +1580,27 @@ menu() {
 # the interactive select menu:
 #   bash install.sh update         (or piped via curl, see README)
 #   bash install.sh check-update
-case "${1:-}" in
-  update) self_update; exit 0 ;;
-  check-update) check_update; exit $? ;;
-esac
-
-menu
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  require_host
+  case "${1:-}" in
+    update) self_update; exit 0 ;;
+    check-update) check_update; exit $? ;;
+    apply-release) apply_release "${2:?missing release tag}" "${3:-}" "${4:-reinstall}"; exit 0 ;;
+    menu-source)
+      MENU_SOURCE_STAGE="${2:?missing source stage}"
+      SRC_DIR="$MENU_SOURCE_STAGE/source"
+      verify_source_stage "$MENU_SOURCE_STAGE" || exit 1
+      menu
+      exit 0
+      ;;
+  esac
+  resolve_source || exit 1
+  # A standalone bootstrap delegates the actual menu to the selected source.
+  if [[ "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)" != "$SRC_DIR" ]]; then
+    rc=0
+    bash "$SRC_DIR/install.sh" menu-source "$MENU_SOURCE_STAGE" || rc=$?
+    finish_source_stage "$MENU_SOURCE_STAGE" "$rc"
+    exit "$rc"
+  fi
+  menu
+fi

@@ -1,6 +1,7 @@
 [Unit]
 Description=Psiphon tunnel instance for location %i
-After=network-online.target regionhop-upstream.service
+After=network-online.target regionhop-upstream.service regionhop-firewall.service
+Requires=regionhop-firewall.service
 Wants=network-online.target
 StartLimitIntervalSec=0
 

@@ -5,18 +5,20 @@
 # regionhop
 
 **Multi-region Psiphon tunnel manager for a single Linux server.**
-Web panel + SSH CLI. SOCKS proxies stay local to the box — always.
+Web panel + SSH CLI. Native SOCKS5 and HTTP proxies; local-only by default.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%2FFedora%2FArch%20(systemd)-informational)](install.sh)
-[![Release](https://img.shields.io/github/v/release/freeb5d/regionhop)](https://github.com/freeb5d/regionhop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
 </div>
 
 ---
+
+Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). See the [fork project specification](docs/PROJECT-SPEC.md) for the maintenance boundary and release policy.
 
 ## Contents
 
@@ -42,24 +44,24 @@ Web panel + SSH CLI. SOCKS proxies stay local to the box — always.
 
 regionhop runs several [`psiphon-tunnel-core`](https://github.com/psiphon-labs/psiphon-tunnel-core)
 instances on one server, each configured to exit through a different Psiphon
-region. Each instance exposes its own SOCKS5 proxy — bound to `127.0.0.1`
-only, so it is **never reachable from outside the box**. A small Go web panel
+region. Each instance exposes SOCKS5, HTTP CONNECT/forward proxy, or both.
+Local-only is the default; allowlisted or public access is explicit. A small Go web panel
 lets you add, remove, start/stop, and watch logs for each region and see
 which one is actually connected; the same actions are available over SSH via
 a `psictl` command.
 
 - ⚡ **No Go install, one download** — the installer fetches one prebuilt file with everything already compiled (on `amd64`/`arm64`/`armv7`); nothing is built on your server, which matters a lot on slow or restricted networks where downloading a whole toolchain and compiling from source is the step most likely to fail
 - 🌍 **Multiple regions, one server** — spin up as many location tunnels as you want, each isolated in its own systemd unit
-- 🔒 **Local-only by design** — SOCKS ports are bound to loopback in the Psiphon config *and* blocked at the firewall as a second layer; nothing in the panel can expose them externally
+- 🔒 **Access policy** — local-only by default, explicit IP/CIDR allowlists or public access, optional shared authentication, native listener enforcement and per-port IPv4/IPv6 firewall rules
 - 🖥 **Web panel** — bcrypt-hashed password, signed session cookies, login-attempt lockout, random listen port chosen at install time
 - 📡 **Real connection status** — the dashboard shows *connecting* vs. *active* based on the tunnel's own notices, plus the exit region and flag once it lands
 - 🕒 **Auto restart** — restart all your locations, or just the ones you pick, on a schedule you choose (every N hours, days or weeks) from the panel's Settings page, so connections don't go stale over days of uptime
 - 🌐 **Exit IP check** — the latency test also shows the address websites see for traffic through each location
 - 🔀 **Upstream proxy** — on servers whose network blocks Psiphon, send every tunnel through a SOCKS/HTTP proxy or a V2Ray link (VLESS/VMess/Trojan/Shadowsocks, run by a bundled Xray) first — see [Upstream](#upstream)
 - 🤖 **Telegram bot** — manage the panel from Telegram with buttons: add a location, restart, test, remove, get the backup
-- 🔗 **3x-ui integration** — every location is added to your 3x-ui panel as a SOCKS outbound, automatically
+- 🔗 **3x-ui integration** — every location is added to your 3x-ui panel as an authenticated or unauthenticated SOCKS/HTTP outbound, automatically
 - 🔐 **HTTPS for the panel** — use a certificate you already have (typed in, or read from 3x-ui)
-- ⌨️ **SSH-side control** — `psictl list|start|stop|restart|logs` for anyone who prefers the terminal
+- ⌨️ **SSH-side control** — `psictl list|locations|show|add|edit|start|stop|restart|remove|logs` for anyone who prefers the terminal
 - ⚙️ **systemd-native** — every tunnel and the panel itself are ordinary systemd services: `systemctl status`, `journalctl`, auto-restart on failure, all work as expected
 - 🔄 **Self-updating** — one command pulls the latest release and restarts the panel; the dashboard tells you when one's available
 - 🌐 **Multi-language panel** — English, فارسی (Vazirmatn font, RTL), العربية (RTL), Русский, 中文; a switcher on every page, remembered per browser
@@ -79,16 +81,16 @@ a `psictl` command.
 ## Install
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)
 ```
 
 This opens an interactive menu. For a first run, pick **1) Full setup** — it
 detects your server's architecture and downloads a single bundle containing
 both the panel and `psiphon-tunnel-core`'s `ConsoleClient` from the
-[latest release](https://github.com/freeb5d/regionhop/releases/latest) (no Go
+[latest release](https://github.com/ach1992/regionhop/releases/latest) (no Go
 install needed on `amd64`/`arm64`/`armv7`; anything else falls back to
-installing Go and building both from source), installs the systemd units,
-adds firewall rules blocking external access to each location's SOCKS port, and
+using an isolated pinned Go toolchain to build the pinned sources), installs the systemd units,
+installs per-location firewall policy management, and
 walks you through setting the panel's admin password. It prints the panel's
 URL at the end — including a random path prefix (e.g.
 `http://1.2.3.4:34521/a1b2c3d4e5f6/`), not just a random port. Save that
@@ -106,14 +108,14 @@ You can re-run the same command any time to reopen the menu (reinstall the
 core + panel, rotate the password, check status, uninstall, etc.) — it's
 idempotent.
 
-> Both the panel and `ConsoleClient` (Psiphon's own tunnel core) ship
-> together in one `regionhop-linux-<arch>.tar.gz` bundle per release, for
-> `amd64`, `arm64`, and `armv7` — installing either is just one download on
-> those architectures. Neither is rebuilt against a newer upstream source
-> automatically — each regionhop release pins the `ConsoleClient` version it
-> ships, and `psictl update` always installs that same pinned bundle rather
-> than fetching
-> Psiphon's latest source at install time.
+> Release bundles contain the panel, ConsoleClient and Xray for
+> `amd64`, `arm64` and `armv7`. The installer verifies the archive against
+> the release checksum manifest and checks its source/dependency identities
+> before replacing installed binaries. A missing or invalid bundle on one of
+> those architectures is an error, not a reason to silently build another
+> version. Other architectures use the exact inputs recorded in
+> [release/dependencies.env](release/dependencies.env). Releases include license
+> notices and the corresponding Psiphon source archive.
 
 ## Before you add a location
 
@@ -128,18 +130,18 @@ up automatically.
 
 `EgressRegion`, `LocalSocksProxyPort`, `ListenInterface`, and
 `DataRootDirectory` always come from regionhop itself and can't be
-overridden by what you paste — that's what keeps every SOCKS proxy bound to
-`127.0.0.1` no matter what your config contains.
+overridden by what you paste. Managed protocol selection, ports, binding, access
+policy and authentication also take precedence over global deployment JSON.
 
 ## Using it
 
 Open the panel URL printed at the end of setup, sign in, and:
 
 1. **Psiphon config** (top-right) — paste your deployment config once
-2. **Add location** — a name and a region; a SOCKS port is assigned automatically
+2. **Add location** — name, region (including custom two-letter codes), SOCKS5 and/or HTTP, automatic or manual ports, network access and optional authentication
 3. Watch the status badge go **connecting** → **active**, and the Exit
    column fill in with the region Psiphon actually landed on
-4. **Restart** / **Stop** / **Remove** / **Logs** per location, as needed
+4. **Edit** / **Restart** / **Stop** / **Remove** / **Logs** per location, as needed. Renaming changes the displayed label without changing the service ID, data path or Xray tag.
 5. Use the ⚡ button (or **Test all**) to measure latency. The result also
    shows the exit IP under it, looked up through that location's tunnel via
    `api.ipify.org` (with `checkip.amazonaws.com` as a fallback) — those
@@ -255,7 +257,7 @@ The upstream is included in [backups](#updating) too.
 ## Connect it to 3x-ui
 
 If you use a 3x-ui panel on the same server, regionhop can add every location
-to it as a SOCKS **outbound**, so you can route inbounds or users through a
+to it as a SOCKS or HTTP **outbound**, so you can route inbounds or users through a
 location with 3x-ui's own routing rules.
 
 1. In 3x-ui open **Settings → Security → API Token** and create a token.
@@ -274,8 +276,8 @@ location with 3x-ui's own routing rules.
 > 3x-ui has SSL turned on, the `http://` address is switched to `https://`
 > automatically, and its certificate is not checked on `127.0.0.1`.
 
-Each location becomes an outbound named `regionhop-<name>` that points at its
-local SOCKS port. Adding a location creates its outbound, removing one deletes
+Each location becomes an outbound named `regionhop-<id>` that points at its
+selected local proxy endpoint (SOCKS5 preferred when both are enabled). Adding a location creates its outbound, removing one deletes
 it, and the panel re-syncs when it starts. Only outbounds with the
 `regionhop-` prefix are ever touched, and nothing is written unless something
 changed (saving in 3x-ui restarts its Xray). The token is stored on the
@@ -356,6 +358,11 @@ contains your Psiphon config, so only add admins you trust.
 
 ```bash
 psictl list                 # show all location units
+psictl locations            # location settings (no passwords)
+psictl show de-1            # effective location JSON (password omitted), suitable for editing
+psictl add < location.json  # create through the local control socket
+psictl edit de-1 < location.json
+psictl remove de-1
 psictl start de-1           # enable + start a location
 psictl stop de-1
 psictl restart de-1
@@ -366,6 +373,22 @@ psictl panel-logs
 psictl check-update          # compare installed vs. latest GitHub release
 psictl update                # update the panel to the latest release, restart it
 ```
+
+Create/edit JSON uses the same validation and lifecycle as the panel. For example:
+
+```json
+{"location":{"name":"de-1","region":"DE","protocols":["socks5","http"],"socks_port":0,"http_port":0,"network_access":"local"}}
+```
+
+Zero selects an automatic port (retains the current port on edit). Use
+`network_access` = `local`, `allowlist`, or `public`; set `allowed_cidrs`
+for an allowlist, and optionally `listen_interface`, `auth_required`,
+`socks_username`, and `socks_password`. The latter two are shared by both
+protocols. A blank password on an authenticated edit retains the current
+password. Public access without authentication additionally requires
+`"confirm_public":true` at the top level. Keep input JSON containing secrets
+private. The control socket is available only to its service account/root;
+offline start/stop/restart remains available to root when the panel is stopped.
 
 ## Updating
 
@@ -386,15 +409,30 @@ psictl update
 or, without `psictl` installed:
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
-Any of the three fetches the latest release, reinstalls both the core and
-the panel (from the prebuilt bundle when available), reinstalls the systemd
-units, and restarts the panel. Tunnels that were already running keep using
-the old core binary until you restart them — from the panel's **Restart**
-button or `psictl restart <name>` — since replacing the file on disk
-doesn't affect an already-running process.
+All three use the maintained fork's published releases. Full setup and
+Reinstall use the same release-source qualification, including when the menu
+is opened from the installed checkout. A Git tag alone or a matching local
+`VERSION` does not qualify a source tree; the release must be published and
+the selected source must match its exact commit. Local edits and extra files
+are preserved by refusing the replacement until the operator reconciles them.
+The updater verifies and stages the release before stopping the panel,
+snapshots release-managed files, and checks readiness before recording the
+new installed version. On an update failure it attempts to restore the
+preceding release; if restoration
+fails, the root-only recovery snapshot is retained and reported. The panel
+button starts a separate systemd update unit so that restarting the panel
+does not terminate its updater. Inspect its result with:
+
+```bash
+sudo journalctl -u regionhop-update.service -n 100 --no-pager
+```
+
+Running location processes keep using their old core binary until restarted
+from the panel or via `psictl restart <name>`. Location data is not replaced
+by the binary updater.
 
 ## How it's laid out
 
@@ -420,17 +458,27 @@ On the server, everything lives under `/opt/psi-panel/`:
 
 ## Security model
 
-- Each location's `LocalSocksProxyPort` and `ListenInterface: "lo"` are
-  applied *after* merging your pasted Psiphon config, so nothing you paste
-  in can move a SOCKS port off loopback — that guarantee doesn't depend on
-  the content of your config at all.
-- Firewall rules additionally drop external traffic to each location's own
-  SOCKS port as defense-in-depth, independent of the config. They cover only
-  the ports regionhop itself assigned (kept in a dedicated `REGIONHOP-SOCKS`
-  iptables chain), so other software on the same server — a 3x-ui panel or
-  inbound that happens to use a port in 19000–19999, say — is never blocked.
-  New locations also skip any port something else is already listening on.
-- **Ports.** The installer also asks for the web panel port (Enter = random). It asks which SOCKS port range to use for the local SOCKS proxies. Press Enter for the default (19000–19999) or type your own, e.g. `30000-30999`. It is saved as `SOCKS_PORT_RANGE` in `/opt/psi-panel/panel.env`.
+- Native managed listeners enforce local-only, allowlist or public policy;
+  managed HTTP rejects direct URL relay and uses the same access/authentication
+  policy as SOCKS5. Both protocols relay TCP; UDP ASSOCIATE and native regional
+  UDP/QUIC are not claimed. An existing unmanaged local HTTP configuration
+  is retained on upgrade, unrelated edits, CLI inspection and backup/restore.
+  An explicit managed protocol selection (or changed access/authentication
+  policy) can replace it. Backup format 3 records the effective legacy HTTP
+  setting separately from global deployment JSON; formats 1 and 2 remain
+  importable.
+- Access changes update only managed per-port IPv4/IPv6 firewall rules. Allowed
+  traffic returns to the host firewall rather than overriding its policy.
+  Ports in use by unrelated processes are not claimed by RegionHop.
+  Local diagnostics verify the current systemd invocation, listener and
+  accepted socket ownership before any proxy authentication bytes are sent;
+  conflicting or stale endpoints are rejected.
+- Public access without credentials requires explicit confirmation. Prefer an
+  allowlist with authentication for external nodes. SOCKS5 and HTTP Basic
+  credentials are not transport encryption; use a trusted/private network.
+  Registry and configuration files containing passwords are private, and
+  backup exports must also be treated as secrets.
+- **Ports.** The installer also asks for the web panel port (Enter = random). It asks which automatic port range to use for the managed proxies. Press Enter for the default (19000–19999) or type your own, e.g. `30000-30999`. It is saved as `SOCKS_PORT_RANGE` in `/opt/psi-panel/panel.env`.
 - The panel itself: bcrypt password hash, HMAC-signed session cookies,
   `HttpOnly`/`SameSite=Strict` cookies, and a 5-attempt login lockout per
   IP. Every tunnel-manipulating route requires an authenticated session.
@@ -449,11 +497,11 @@ On the server, everything lives under `/opt/psi-panel/`:
 - The panel process runs as an unprivileged `psipanel` system user. It has
   no standing root access. Everything it can do as root goes through one
   narrowly-scoped `sudoers` rule limited to exactly
-  `systemctl {enable --now|disable --now|restart}` on each location's own
-  unit by its exact name (enumerated explicitly, not a `psi-tunnel@*`
+  the required systemctl start/stop/restart and separate enable/disable
+  operations on each location's own unit by its exact name (enumerated explicitly, not a `psi-tunnel@*`
   wildcard — some `sudo` builds are compiled without wildcard support and
-  reject one outright), `systemctl restart psi-panel`, and executing two
-  fixed, root-owned scripts (no arguments, exact paths): `self-update.sh`
+  reject one outright), `systemctl restart psi-panel`, the dedicated upstream service, and executing
+  fixed, root-owned management helpers: `self-update.sh`
   for the **Update now** button, and `refresh-sudoers.sh`, which
   regenerates that same per-location allowlist whenever a location is
   added or removed — nothing else on the box, and no open shell access, is

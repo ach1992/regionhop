@@ -25,38 +25,65 @@ jobs:
       - name: Checkout regionhop
         uses: actions/checkout@v4
 
+      - name: Load exact release dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          source release/dependencies.env
+          echo "go=$GO_VERSION" >> "$GITHUB_OUTPUT"
+          echo "psiphon=$PSIPHON_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "xray=$XRAY_TAG" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: ${{ steps.deps.outputs.go }}
+          cache-dependency-path: panel/go.sum
 
       - name: Checkout psiphon-tunnel-core
         uses: actions/checkout@v4
         with:
           repository: Psiphon-Labs/psiphon-tunnel-core
+          ref: ${{ steps.deps.outputs.psiphon }}
           path: psiphon-tunnel-core
+
+      - name: Apply maintained Core patches and test native proxies
+        run: |
+          bash release/apply-core-patches.sh psiphon-tunnel-core
+          cd psiphon-tunnel-core
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          GOTOOLCHAIN=local go test -mod=vendor -c -o "$work/core.test" ./psiphon
+          unshare -Urn bash -c 'set -e; ip link set lo up; for n in 1 2 3; do ip addr add "192.0.2.$n/32" dev lo; ip -6 addr add "2001:db8::$n/128" dev lo nodad; done; REGIONHOP_ISOLATED_NETNS=1 "$1" -test.v -test.run "^(TestRegionHop|Test(Socks|Http)Proxy.*UnixSocket)"' _ "$work/core.test"
 
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Latest Xray-core at build time, then frozen into this release's
-          # bundles -- same "pinned per regionhop release" model as the core.
+          source release/dependencies.env
+          test "$(git -C psiphon-tunnel-core rev-parse HEAD)" = "$PSIPHON_COMMIT"
+          test "$(git ls-remote https://github.com/XTLS/Xray-core.git "refs/tags/$XRAY_TAG" | cut -f1)" = "$XRAY_COMMIT"
           mkdir -p xray
           declare -A xray_assets=( [amd64]="Xray-linux-64.zip" [arm64]="Xray-linux-arm64-v8a.zip" [armv7]="Xray-linux-arm32-v7a.zip" )
           for name in "${!xray_assets[@]}"; do
-            gh release download --repo XTLS/Xray-core --pattern "${xray_assets[$name]}" --dir "xray/$name"
-            unzip -o -q "xray/$name/${xray_assets[$name]}" xray -d "xray/$name"
+            gh release download "$XRAY_TAG" --repo XTLS/Xray-core --pattern "${xray_assets[$name]}" --dir "xray/$name"
+            grep -F "  ${xray_assets[$name]}" release/xray.sha256 | (cd "xray/$name" && sha256sum --strict -c -)
+            unzip -o -q "xray/$name/${xray_assets[$name]}" xray LICENSE -d "xray/$name"
             chmod 0755 "xray/$name/xray"
           done
+
+      - name: Test release checkout, bundle verification and binary rollback
+        run: |
+          bash tests/release-checkout.sh
+          bash tests/release-bundle.sh
+          bash tests/release-upgrade.sh
 
       - name: Test panel (incl. generated V2Ray configs against real Xray)
         run: |
           set -euo pipefail
           cd panel
-          go mod tidy
-          XRAY_BIN="$GITHUB_WORKSPACE/xray/amd64/xray" go test -v -count=1 ./...
+          XRAY_BIN="$GITHUB_WORKSPACE/xray/amd64/xray" go test -mod=readonly -v -count=1 ./...
 
       - name: Real systemd/journalctl status test (manual runs only)
         if: github.event_name == 'workflow_dispatch'
@@ -65,47 +92,9 @@ jobs:
           cd panel
           sudo env "PATH=$PATH" REGIONHOP_REAL_SYSTEMD=1 go test -v -count=1 -run TestRealSystemd ./...
 
-      - name: Firewall sync script test (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Isolated real IPv4/IPv6 firewall regression
         run: |
-          set -euo pipefail
-          must()    { grep -q -- "$1" <<<"$2" || { echo "MISSING: $1"; echo "$2"; exit 1; }; }
-          mustnot() { if grep -q -- "$1" <<<"$2"; then echo "UNEXPECTED: $1"; echo "$2"; exit 1; fi; }
-          work=$(mktemp -d)
-          # Extract the script exactly as install.sh embeds it.
-          awk '/sync-firewall\.sh" <<.EOF.$/{f=1;next} /^EOF$/{if(f){exit}} f' install.sh > "$work/sync.sh"
-          test -s "$work/sync.sh"
-          printf '[\n {"name":"a","region":"US","socks_port": 19013},\n {"name":"b","region":"DE","socks_port": 19002}\n]\n' > "$work/tunnels.json"
-          sed -i "s#__REGISTRY__#$work/tunnels.json#" "$work/sync.sh"
-          chmod +x "$work/sync.sh"
-          sudo "$work/sync.sh"; sudo "$work/sync.sh"   # twice: must be idempotent
-          rules=$(sudo iptables -S REGIONHOP-SOCKS); echo "$rules"
-          must '--dport 19013' "$rules"; must '--dport 19002' "$rules"
-          mustnot '--dport 19500' "$rules"
-          mustnot '19000:19999' "$(sudo iptables -S)"
-          jumps=$(sudo iptables -S INPUT | grep -c -- '-j REGIONHOP-SOCKS' || true)
-          [ "$jumps" = 1 ] || { echo "expected 1 jump, got $jumps"; exit 1; }
-          # Another program (not ConsoleClient) already listening on a location's
-          # port: that port must be left alone, and the clash reported.
-          python3 -m http.server 19002 --bind 0.0.0.0 >/dev/null 2>&1 &
-          srv=$!; sleep 1
-          sudo "$work/sync.sh"
-          rules=$(sudo iptables -S REGIONHOP-SOCKS)
-          must '--dport 19013' "$rules"; mustnot '--dport 19002' "$rules"
-          awk '/^warn_port_conflicts\(\) \{/{f=1} f{print} /^}/{if(f){exit}}' install.sh > "$work/fn.sh"
-          test -s "$work/fn.sh"
-          warn=$(sudo env REGISTRY="$work/tunnels.json" bash -c "source $work/fn.sh; warn_port_conflicts" 2>&1)
-          echo "$warn"
-          must "location 'b'" "$warn"; must '19002' "$warn"; mustnot "location 'a'" "$warn"
-          kill "$srv"; wait "$srv" 2>/dev/null || true
-          sudo "$work/sync.sh"
-          must '--dport 19002' "$(sudo iptables -S REGIONHOP-SOCKS)"   # blocked again once nothing else holds it
-          # A registry change must drop the stale rule and keep the other.
-          printf '[{"name":"a","region":"US","socks_port": 19013}]\n' > "$work/tunnels.json"
-          sudo "$work/sync.sh"
-          rules=$(sudo iptables -S REGIONHOP-SOCKS)
-          must '--dport 19013' "$rules"; mustnot '--dport 19002' "$rules"
-          echo "firewall sync OK"
+          bash tests/firewall-sync.sh
 
       - name: Panel SSL certificate helper test (manual runs only)
         if: github.event_name == 'workflow_dispatch'
@@ -134,7 +123,7 @@ jobs:
           cat c.pem c2.pem > chain.pem; sudo bash h.sh chain.pem k.pem >/dev/null
           [ "$(grep -c 'BEGIN CERTIFICATE' pfx/data/ssl/cert.pem)" = 2 ]
           sed 's/$/\r/' c.pem > crlf.pem; sudo bash h.sh crlf.pem k.pem >/dev/null
-          ! grep -q $'\r' pfx/data/ssl/cert.pem
+          if grep -q $'\r' pfx/data/ssl/cert.pem; then echo 'CRLF was not normalized' >&2; exit 1; fi
           sudo bash h.sh link.pem linkk.pem >/dev/null   # leave a known pair installed
           # Everything else must be refused and leave the installed pair alone.
           before=$(sha256sum pfx/data/ssl/cert.pem)
@@ -153,8 +142,13 @@ jobs:
       - name: Build psi-panel + ConsoleClient and pack per-architecture bundles
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse --short HEAD)
+          source release/dependencies.env
+          export GOTOOLCHAIN=local
+          VERSION=$(tr -d ' \t\n\r' < VERSION)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
+          CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse HEAD)
+          test "$CORE_VERSION" = "$PSIPHON_COMMIT"
+          REGIONHOP_COMMIT=$(git rev-parse HEAD)
           mkdir -p dist
           declare -A targets=( [amd64]="amd64" [arm64]="arm64" [armv7]="arm:7" )
           for name in "${!targets[@]}"; do
@@ -165,13 +159,28 @@ jobs:
             [[ "$goarch" == "arm" ]] && export GOARM="$goarm" || unset GOARM || true
 
             workdir=$(mktemp -d)
-            (cd panel && go mod tidy && go build -ldflags "-X main.CurrentVersion=$VERSION" -o "$workdir/psi-panel" .)
-            (cd psiphon-tunnel-core/ConsoleClient && go build -o "$workdir/ConsoleClient" .)
+            (cd panel && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$VERSION" -o "$workdir/psi-panel" .)
+            (cd psiphon-tunnel-core/ConsoleClient && go build -mod=vendor -trimpath -o "$workdir/ConsoleClient" .)
             echo "$CORE_VERSION" > "$workdir/core-version.txt"
             cp "xray/$name/xray" "$workdir/xray"
-            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray
+            printf '%s\n' "$VERSION" "$REGIONHOP_COMMIT" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT" > "$workdir/build-info.txt"
+            cp LICENSE "$workdir/regionhop-license.txt"
+            cp psiphon-tunnel-core/LICENSE "$workdir/psiphon-license.txt"
+            cp "xray/$name/LICENSE" "$workdir/xray-license.txt"
+            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt
             rm -rf "$workdir"
           done
+
+          CORE_SOURCE_TREE=$(git -C psiphon-tunnel-core write-tree)
+          git -C psiphon-tunnel-core archive --format=tar.gz --prefix=psiphon-tunnel-core/ -o "$GITHUB_WORKSPACE/dist/psiphon-source-$PSIPHON_COMMIT.tar.gz" "$CORE_SOURCE_TREE"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Retain dry-run build evidence
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: regionhop-release-candidate
+          path: dist/
 
       - name: Upload bundles to the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -179,4 +188,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz --clobber
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS
