@@ -109,3 +109,10 @@ func findFreePort(existing []Tunnel, base, max int) (int, error) {
 	}
 	return 0, fmt.Errorf("no free port in range %d-%d", base, max)
 }
+
+// explicitPortAvailable checks the actual port, independent of the range used
+// to allocate new locations. Binding privileges and competing listeners are
+// discovered by portAvailable rather than guessed from the port number.
+func explicitPortAvailable(used map[int]bool, port int) bool {
+	return port > 0 && port <= 65535 && !used[port] && portAvailable(port)
+}

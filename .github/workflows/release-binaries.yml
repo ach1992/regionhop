@@ -51,6 +51,9 @@ jobs:
             chmod 0755 "xray/$name/xray"
           done
 
+      - name: Test release checkout and migration
+        run: bash tests/release-checkout.sh
+
       - name: Test panel (incl. generated V2Ray configs against real Xray)
         run: |
           set -euo pipefail

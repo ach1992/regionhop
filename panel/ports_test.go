@@ -47,3 +47,20 @@ func TestFindFreePortExhausted(t *testing.T) {
 		t.Fatal(fmt.Sprint("expected an error when every port is busy"))
 	}
 }
+
+func TestExplicitPortAvailability(t *testing.T) {
+	old := portAvailable
+	defer func() { portAvailable = old }()
+	portAvailable = func(p int) bool { return p != 5401 }
+	used := map[int]bool{5402: true}
+	for _, tc := range []struct {
+		port int
+		want bool
+	}{
+		{5400, true}, {5401, false}, {5402, false}, {0, false}, {-1, false}, {65536, false}, {443, true},
+	} {
+		if got := explicitPortAvailable(used, tc.port); got != tc.want {
+			t.Errorf("port %d: got %v want %v", tc.port, got, tc.want)
+		}
+	}
+}

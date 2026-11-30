@@ -10,13 +10,15 @@ Web panel + SSH CLI. SOCKS proxies stay local to the box — always.
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%2FFedora%2FArch%20(systemd)-informational)](install.sh)
-[![Release](https://img.shields.io/github/v/release/freeb5d/regionhop)](https://github.com/freeb5d/regionhop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
 </div>
 
 ---
+
+Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). See the [fork project specification](docs/PROJECT-SPEC.md) for the maintenance boundary and release policy.
 
 ## Contents
 
@@ -79,13 +81,13 @@ a `psictl` command.
 ## Install
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)
 ```
 
 This opens an interactive menu. For a first run, pick **1) Full setup** — it
 detects your server's architecture and downloads a single bundle containing
 both the panel and `psiphon-tunnel-core`'s `ConsoleClient` from the
-[latest release](https://github.com/freeb5d/regionhop/releases/latest) (no Go
+[latest release](https://github.com/ach1992/regionhop/releases/latest) (no Go
 install needed on `amd64`/`arm64`/`armv7`; anything else falls back to
 installing Go and building both from source), installs the systemd units,
 adds firewall rules blocking external access to each location's SOCKS port, and
@@ -386,7 +388,7 @@ psictl update
 or, without `psictl` installed:
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
 Any of the three fetches the latest release, reinstalls both the core and

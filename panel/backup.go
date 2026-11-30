@@ -182,7 +182,7 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 			result.Skipped[t.Name] = "already exists"
 			continue
 		}
-		if t.SocksPort < portBase || t.SocksPort > portMax || usedPorts[t.SocksPort] {
+		if !explicitPortAvailable(usedPorts, t.SocksPort) {
 			result.Skipped[t.Name] = "port unavailable"
 			continue
 		}

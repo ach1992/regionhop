@@ -16,7 +16,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%20(systemd)-informational)](install.sh)
-[![Release](https://img.shields.io/github/v/release/freeb5d/regionhop)](https://github.com/freeb5d/regionhop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 </div>
 
@@ -70,12 +70,12 @@ regionhop چند نمونه از
 ## نصب
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)
 ```
 
 این دستور یک منوی تعاملی باز می‌کند. برای اولین اجرا گزینهٔ **۱) Full setup**
 را انتخاب کنید — معماری سرور شما را تشخیص می‌دهد و یک بستهٔ واحد را از
-[آخرین انتشار](https://github.com/freeb5d/regionhop/releases/latest) دانلود
+[آخرین انتشار](https://github.com/ach1992/regionhop/releases/latest) دانلود
 می‌کند که هم پنل و هم `ConsoleClient` مربوط به `psiphon-tunnel-core` در آن
 آماده است (روی `amd64`/`arm64`/`armv7` نیازی به Go نیست؛ در معماری‌های دیگر Go
 نصب می‌شود و همه‌چیز از سورس ساخته می‌شود)، سرویس‌های systemd را نصب می‌کند،
@@ -271,7 +271,7 @@ psictl update
 یا بدون نصب `psictl`:
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
 هرکدام از این سه روش، آخرین انتشار را دریافت می‌کند، پنل را (در صورت امکان

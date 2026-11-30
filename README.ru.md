@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%20(systemd)-informational)](install.sh)
-[![Release](https://img.shields.io/github/v/release/freeb5d/regionhop)](https://github.com/freeb5d/regionhop/releases/latest)
+[![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 </div>
 
@@ -64,12 +64,12 @@ Go позволяет добавлять, удалять, запускать/о�
 ## Установка
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)
 ```
 
 Откроется интерактивное меню. При первом запуске выберите **1) Full setup** —
 скрипт определит архитектуру сервера и скачает один архив из
-[последнего релиза](https://github.com/freeb5d/regionhop/releases/latest), в
+[последнего релиза](https://github.com/ach1992/regionhop/releases/latest), в
 котором уже лежат и панель, и `ConsoleClient` из `psiphon-tunnel-core` (Go не
 нужен на `amd64`/`arm64`/`armv7`; на остальных архитектурах Go устанавливается
 и всё собирается из исходников), установит systemd-юниты, добавит правила
@@ -264,7 +264,7 @@ psictl update
 или без установленного `psictl`:
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update
+bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
 Любой из трёх способов скачивает последний релиз, обновляет панель (по

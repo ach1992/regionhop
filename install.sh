@@ -27,7 +27,7 @@ detect_pkg_mgr() {
 
 PREFIX=/opt/psi-panel
 ADMIN_DIR=/opt/regionhop-admin
-REPO="freeb5d/regionhop"
+REPO="ach1992/regionhop"
 REPO_URL="https://github.com/${REPO}.git"
 CHECKOUT_DIR=/opt/regionhop-src
 SERVICE_USER=psipanel
@@ -36,33 +36,88 @@ PANEL_ENV="$PREFIX/panel/panel.env"
 REGISTRY="$PREFIX/data/tunnels.json"
 VERSION_FILE="$PREFIX/VERSION"
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Run this as root, e.g.:" >&2
-  echo "  sudo bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)" >&2
-  exit 1
-fi
+require_host() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "Run this as root, e.g.:" >&2
+    echo "  sudo bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh)" >&2
+    exit 1
+  fi
 
-if ! command -v systemctl &>/dev/null; then
-  echo "This server has no systemd — regionhop's tunnel units, log reading, and" >&2
-  echo "privilege model all depend on it, so it isn't supported here." >&2
-  exit 1
-fi
+  if ! command -v systemctl &>/dev/null; then
+    echo "This server has no systemd — regionhop's tunnel units, log reading, and" >&2
+    echo "privilege model all depend on it, so it isn't supported here." >&2
+    exit 1
+  fi
 
-if ! PKG_MGR=$(detect_pkg_mgr); then
-  echo "No supported package manager found (looked for apt-get, dnf, pacman)." >&2
-  echo "regionhop supports Debian/Ubuntu, Fedora, and Arch (and their derivatives)." >&2
-  exit 1
-fi
+  if ! PKG_MGR=$(detect_pkg_mgr); then
+    echo "No supported package manager found (looked for apt-get, dnf, pacman)." >&2
+    echo "regionhop supports Debian/Ubuntu, Fedora, and Arch (and their derivatives)." >&2
+    exit 1
+  fi
+}
 
-# Resolve SRC_DIR: if this script is run from a real checkout (has sibling
-# systemd/ and panel/ dirs), use that. If it's run standalone — e.g. via
-#   bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh)
-# — ${BASH_SOURCE[0]} points at a process-substitution fd with no siblings,
-# so clone the repo first and use that checkout instead.
-_candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [[ -n "$_candidate" && -d "$_candidate/systemd" && -d "$_candidate/panel" ]]; then
-  SRC_DIR="$_candidate"
-else
+# Use a checkout containing the exact published version, rather than
+# updating master as a side effect of checking for updates. The original
+# upstream installation can migrate to this fork's release source.
+prepare_release_checkout() {
+  local tag="$1" origin_url selected_version status new_checkout=""
+  if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-ach\.[1-9][0-9]*)?$ ]]; then
+    echo "Invalid RegionHop release tag: $tag" >&2
+    return 1
+  fi
+  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
+    origin_url=$(git -C "$CHECKOUT_DIR" remote get-url origin) || return 1
+    case "$origin_url" in
+      "$REPO_URL"|"https://github.com/${REPO}"|https://github.com/freeb5d/regionhop.git|https://github.com/freeb5d/regionhop) ;;
+      *) echo "Unexpected RegionHop checkout origin: $origin_url" >&2; return 1 ;;
+    esac
+    status=$(git -C "$CHECKOUT_DIR" status --porcelain) || return 1
+    if [[ -n "$status" ]]; then
+      echo "RegionHop source checkout has local changes; preserve or reconcile them before updating." >&2
+      return 1
+    fi
+    git -C "$CHECKOUT_DIR" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
+    selected_version=$(git -C "$CHECKOUT_DIR" show FETCH_HEAD:VERSION | tr -d ' \t\n\r') || return 1
+    if [[ "v$selected_version" != "$tag" ]]; then
+      echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
+      return 1
+    fi
+    git -C "$CHECKOUT_DIR" checkout --detach --quiet FETCH_HEAD || return 1
+    git -C "$CHECKOUT_DIR" remote set-url origin "$REPO_URL" || return 1
+  elif [[ -e "$CHECKOUT_DIR" ]]; then
+    echo "RegionHop source path exists but is not a Git checkout: $CHECKOUT_DIR" >&2
+    return 1
+  else
+    new_checkout=$(mktemp -d "$(dirname "$CHECKOUT_DIR")/.regionhop-source.XXXXXX") || return 1
+    if ! git init -q "$new_checkout" ||
+       ! git -C "$new_checkout" remote add origin "$REPO_URL" ||
+       ! git -C "$new_checkout" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" ||
+       ! git -C "$new_checkout" checkout --detach --quiet FETCH_HEAD; then
+      rm -rf -- "$new_checkout"
+      return 1
+    fi
+    SRC_DIR="$new_checkout"
+    if [[ "v$(repo_version)" != "$tag" ]] || [[ -e "$CHECKOUT_DIR" ]]; then
+      echo "Release source mismatch or source path already exists." >&2
+      rm -rf -- "$new_checkout"
+      return 1
+    fi
+    mv -T -- "$new_checkout" "$CHECKOUT_DIR" || { rm -rf -- "$new_checkout"; return 1; }
+  fi
+  SRC_DIR="$CHECKOUT_DIR"
+  if [[ "v$(repo_version)" != "$tag" ]]; then
+    echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
+    return 1
+  fi
+}
+
+resolve_source() {
+  local candidate tag
+  candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+  if [[ -n "$candidate" && -d "$candidate/systemd" && -d "$candidate/panel" ]]; then
+    SRC_DIR="$candidate"
+    return 0
+  fi
   if ! command -v git &>/dev/null; then
     case "$PKG_MGR" in
       apt) apt-get update -y && apt-get install -y --no-install-recommends git ca-certificates ;;
@@ -70,23 +125,13 @@ else
       pacman) pacman -Sy --noconfirm git ca-certificates ;;
     esac
   fi
-  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
-    # This checkout only ever mirrors upstream master — nothing local is
-    # ever committed into it — so a hard reset to origin/master is always
-    # the right outcome here, not a merge/rebase decision. Plain `pull
-    # --ff-only` fails outright if upstream's history was ever rewritten
-    # (a force-push changes every commit hash, so the old shallow clone and
-    # the new origin aren't a fast-forward of each other at all), which
-    # would otherwise turn one rewrite into a permanently broken `psictl
-    # update` for every server that installed before it.
-    git -C "$CHECKOUT_DIR" fetch --depth 1 origin master
-    git -C "$CHECKOUT_DIR" reset --hard origin/master
-  else
-    rm -rf "$CHECKOUT_DIR"
-    git clone --depth 1 "$REPO_URL" "$CHECKOUT_DIR"
+  tag=$(latest_release_tag)
+  if [[ -z "$tag" ]]; then
+    echo "No published RegionHop release available from $REPO." >&2
+    return 1
   fi
-  SRC_DIR="$CHECKOUT_DIR"
-fi
+  prepare_release_checkout "$tag"
+}
 
 ensure_user() {
   if ! id "$SERVICE_USER" &>/dev/null; then
@@ -292,10 +337,17 @@ install_self_update_script() {
   # Clean up the old, vulnerable location from earlier regionhop versions
   # (it lived inside psipanel-owned $PREFIX/panel/ — see the comment below).
   rm -f "$PREFIX/panel/self-update.sh"
+  # Use the installed release's bootstrap, not executable code fetched from
+  # a mutable branch by a privileged helper. Replace atomically because the
+  # existing bootstrap may be running during an update.
+  local bootstrap
+  bootstrap=$(mktemp "$ADMIN_DIR/update-bootstrap.XXXXXX")
+  install -m 0700 -o root -g root "$SRC_DIR/install.sh" "$bootstrap"
+  mv -f "$bootstrap" "$ADMIN_DIR/update-bootstrap.sh"
   cat > "$ADMIN_DIR/self-update.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec bash <(curl -Ls https://raw.githubusercontent.com/${REPO}/master/install.sh) update
+exec bash "$ADMIN_DIR/update-bootstrap.sh" update
 EOF
   chown root:root "$ADMIN_DIR/self-update.sh"
   chmod 0700 "$ADMIN_DIR/self-update.sh"
@@ -465,7 +517,7 @@ install_release() {
     git -C "$build_dir" rev-parse --short HEAD > "$PREFIX/core/VERSION"
     chown root:root "$PREFIX/core/VERSION"
     chmod 0644 "$PREFIX/core/VERSION"
-    (cd "$SRC_DIR/panel" && go mod tidy && go build -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$PREFIX/panel/psi-panel" .)
+    (cd "$SRC_DIR/panel" && go build -mod=readonly -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$PREFIX/panel/psi-panel" .)
     chown root:root "$PREFIX/panel/psi-panel"
     chmod 0755 "$PREFIX/panel/psi-panel"
   fi
@@ -854,8 +906,8 @@ case "$cmd" in
     ;;
   panel-logs) journalctl -u psi-panel -n 200 --no-pager ;;
   panel-restart) systemctl restart psi-panel ;;
-  update) bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) update ;;
-  check-update) bash <(curl -Ls https://raw.githubusercontent.com/freeb5d/regionhop/master/install.sh) check-update ;;
+  update) bash /opt/regionhop-admin/update-bootstrap.sh update ;;
+  check-update) bash /opt/regionhop-admin/update-bootstrap.sh check-update ;;
   *) usage; exit 1 ;;
 esac
 EOF
@@ -897,26 +949,26 @@ self_update() {
     return 1
   fi
   echo "Updating checkout to $latest..."
-  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
-    git -C "$CHECKOUT_DIR" fetch --depth 1 origin "$latest"
-    # -f: this checkout is never locally modified, so any conflict here can
-    # only be an artifact of a prior upstream history rewrite — always take
-    # the freshly fetched ref, the same reasoning as the reset --hard above.
-    git -C "$CHECKOUT_DIR" checkout -qf "FETCH_HEAD" 2>/dev/null \
-      || { git -C "$CHECKOUT_DIR" fetch --depth 1 origin master \
-           && git -C "$CHECKOUT_DIR" checkout -qf "FETCH_HEAD"; }
-  else
-    rm -rf "$CHECKOUT_DIR"
-    git clone --depth 1 --branch "$latest" "$REPO_URL" "$CHECKOUT_DIR" 2>/dev/null \
-      || git clone --depth 1 "$REPO_URL" "$CHECKOUT_DIR"
-  fi
+  prepare_release_checkout "$latest" || return 1
+  # Execute the installer from the selected release, not the bootstrap script
+  # from master. This also picks up any new upgrade steps in that release.
+  exec bash "$SRC_DIR/install.sh" apply-release "$latest"
+}
+
+apply_release() {
+  local tag="$1"
   SRC_DIR="$CHECKOUT_DIR"
+  if [[ "v$(repo_version)" != "$tag" ]]; then
+    echo "Release source and requested version disagree." >&2
+    return 1
+  fi
   ensure_user
   install_release
   install_units
   setup_firewall
   [[ -e /usr/local/bin/psictl ]] && install_psictl
-  systemctl restart psi-panel 2>/dev/null || true
+  systemctl restart psi-panel
+  systemctl is-active --quiet psi-panel
   echo "Updated core + panel to $(repo_version)."
   echo "Note: already-running tunnel processes keep using the old core binary until you restart them (Restart from the panel, or 'psictl restart <name>') — the new one only takes effect on their next start."
 }
@@ -992,9 +1044,17 @@ menu() {
 # the interactive select menu:
 #   bash install.sh update         (or piped via curl, see README)
 #   bash install.sh check-update
-case "${1:-}" in
-  update) self_update; exit 0 ;;
-  check-update) check_update; exit $? ;;
-esac
-
-menu
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  require_host
+  case "${1:-}" in
+    update) self_update; exit 0 ;;
+    check-update) check_update; exit $? ;;
+    apply-release) apply_release "${2:?missing release tag}"; exit 0 ;;
+  esac
+  resolve_source || exit 1
+  # A standalone bootstrap delegates the actual menu to the selected source.
+  if [[ "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)" != "$SRC_DIR" ]]; then
+    exec bash "$SRC_DIR/install.sh"
+  fi
+  menu
+fi
