@@ -14,6 +14,9 @@ type Tunnel struct {
 	Name            string   `json:"name"`
 	Region          string   `json:"region"`
 	SocksPort       int      `json:"socks_port"`
+	HTTPPort        int      `json:"http_port,omitempty"`
+	Protocols       []string `json:"protocols,omitempty"`
+	DisplayName     string   `json:"display_name,omitempty"`
 	Access          string   `json:"network_access,omitempty"`
 	ListenInterface string   `json:"listen_interface,omitempty"`
 	AllowedCIDRs    []string `json:"allowed_cidrs,omitempty"`
@@ -93,6 +96,9 @@ func loadRegistry(path string) ([]Tunnel, error) {
 }
 
 func saveRegistry(path string, list []Tunnel) error {
+	if list == nil {
+		list = []Tunnel{}
+	}
 	b, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
@@ -111,6 +117,10 @@ func writePrivateFile(path string, body []byte) error {
 		f.Close()
 		return err
 	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	if err = f.Close(); err != nil {
 		return err
 	}
@@ -120,7 +130,9 @@ func writePrivateFile(path string, body []byte) error {
 func findFreePort(existing []Tunnel, base, max int) (int, error) {
 	used := map[int]bool{}
 	for _, t := range existing {
-		used[t.SocksPort] = true
+		for _, p := range t.ports() {
+			used[p] = true
+		}
 	}
 	for p := base; p <= max; p++ {
 		if !used[p] && portAvailable(p) {

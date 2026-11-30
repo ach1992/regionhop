@@ -1,3 +1,5 @@
+> **یادداشت نسخهٔ Fork:** توضیحات قدیمی این راهنما دربارهٔ SOCKS-only و loopback همیشگی مربوط به upstream است. در این Fork، SOCKS5 و HTTP اختیاری، دسترسی شبکه و احراز هویت قابل تنظیم هستند؛ پیش‌فرض فقط محلی است. برای تنظیمات و CLI فعلی، [راهنمای اصلی](README.md) را ببینید.
+
 <div align="center">
 
 **[English](README.md) · [Русский](README.ru.md) · فارسی · [中文](README.zh.md)**

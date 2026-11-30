@@ -46,6 +46,7 @@ ensure_user() {
 }
 install_units() { printf 'new unit\n' > "$root/system/panel.unit"; }
 setup_firewall() { [[ "$scenario" != firewall_failure ]]; }
+setup_sudo_control() { :; }
 systemctl() {
   local verb="$1"
   shift

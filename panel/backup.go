@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"time"
 )
@@ -11,7 +10,7 @@ import (
 // backupFormatVersion guards against importing a file from an incompatible
 // future export format; bump it only if the shape of backupFile changes in
 // a way older code can't just ignore.
-const backupFormatVersion = 1
+const backupFormatVersion = 2
 
 // backupFile is the single-file, portable snapshot of everything needed to
 // recreate a regionhop panel's locations on a freshly-installed server:
@@ -111,7 +110,7 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		a.renderSettingsError(w, r, "backup: invalid file: "+err.Error())
 		return
 	}
-	if b.FormatVersion != backupFormatVersion {
+	if b.FormatVersion != 1 && b.FormatVersion != backupFormatVersion {
 		a.renderSettingsError(w, r, fmt.Sprintf("backup: unsupported format version %d", b.FormatVersion))
 		return
 	}
@@ -159,58 +158,24 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	list, err := loadRegistry(registryPath)
-	if err != nil {
-		a.renderSettingsError(w, r, "backup: "+err.Error())
-		return
-	}
-	existing := map[string]bool{}
-	usedPorts := map[int]bool{}
-	for _, t := range list {
-		existing[t.Name] = true
-		usedPorts[t.SocksPort] = true
-	}
-
 	result := backupImportResult{Skipped: map[string]string{}}
-	var started []string
 	for _, t := range b.Tunnels {
-		if !validName(t.Name) {
-			result.Skipped[t.Name] = "invalid name"
+		if t.accessMode() == accessPublic && !t.AuthRequired && r.FormValue("confirm_public") != "on" {
+			result.Skipped[t.Name] = "public proxy without authentication requires explicit confirmation"
 			continue
 		}
-		if existing[t.Name] {
-			result.Skipped[t.Name] = "already exists"
+		if (t.socksEnabled() && t.SocksPort == 0) || (t.httpEnabled() && t.HTTPPort == 0) {
+			result.Skipped[t.Name] = "backup has no assigned proxy port"
 			continue
 		}
-		if !explicitPortAvailable(usedPorts, t.SocksPort) {
-			result.Skipped[t.Name] = "port unavailable"
-			continue
-		}
-		if err := writeTunnelConfig(configsDir, dataDir, t, a.creds); err != nil {
-			result.Skipped[t.Name] = "config: " + err.Error()
-			continue
-		}
-		list = append(list, t)
-		existing[t.Name] = true
-		usedPorts[t.SocksPort] = true
-		result.Added = append(result.Added, t.Name)
-		started = append(started, t.Name)
-	}
-
-	if err := saveRegistry(registryPath, list); err != nil {
-		a.renderSettingsError(w, r, "backup: failed saving registry: "+err.Error())
-		return
-	}
-	if len(started) > 0 {
-		if err := refreshSudoersRule(); err != nil {
-			log.Printf("refresh sudoers after backup import: %v", err)
+		if _, err := a.locations().save(t, ""); err != nil {
+			result.Skipped[t.Name] = err.Error()
+		} else {
+			result.Added = append(result.Added, t.Name)
 		}
 	}
-	for _, name := range started {
-		if err := startTunnel(name); err != nil {
-			log.Printf("start %s after backup import: %v", name, err)
-		}
-	}
+	invalidateRows()
+	xuiSyncAsync()
 
 	data := credsTemplateData(a.creds, true, "")
 	data["ImportResult"] = result

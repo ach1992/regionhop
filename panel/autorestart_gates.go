@@ -112,7 +112,7 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 	return true, ""
 }
 
-func (a *app) realGateDeps(name string, endpoint socksEndpoint, s autoRestartSettings) gateDeps {
+func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
 		restart:   func() bool { return a.restartIfRunning(name) },
 		connected: func() bool { return waitSocksUp(endpoint, reconnectTimeout) },
@@ -123,7 +123,7 @@ func (a *app) realGateDeps(name string, endpoint socksEndpoint, s autoRestartSet
 }
 
 // waitSocksUp polls until a connection through the location's proxy works.
-func waitSocksUp(endpoint socksEndpoint, max time.Duration) bool {
+func waitSocksUp(endpoint proxyEndpoint, max time.Duration) bool {
 	deadline := time.Now().Add(max)
 	for time.Now().Before(deadline) {
 		if probeTCP(endpoint).OK {
@@ -137,7 +137,7 @@ func waitSocksUp(endpoint socksEndpoint, max time.Duration) bool {
 // bestRealDelay measures the real delay (with the exit IP), and measures once
 // more if the first sample failed or was over the limit, keeping the better
 // one: a single slow sample right after a reconnect shouldn't cost a restart.
-func bestRealDelay(endpoint socksEndpoint, maxMs int) probeResult {
+func bestRealDelay(endpoint proxyEndpoint, maxMs int) probeResult {
 	r := runProbe("real", endpoint)
 	if r.OK && r.LatencyMs <= maxMs {
 		return r

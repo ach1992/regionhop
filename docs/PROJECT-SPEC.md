@@ -4,7 +4,7 @@
 
 Maintain `ach1992/regionhop` as a small fork of `freeb5d/regionhop`, providing regional Psiphon egress for operators and external Xray nodes. Prefer the original Linux/systemd architecture and upstream implementation; make network binding, explicit access policy and operator-variable settings usable without requiring another proxy or arbitrary source changes. Keep existing installations, locations, credentials and useful management features functional. Do not promise provider capability, UDP, region availability or IP stability that has not been verified.
 
-Local-only access remains the safe default; additional network exposure is an explicit operator choice. Preserve effective access controls, port/resource collision handling, data protection, honest diagnostic output and recoverability. Avoid unnecessary fixed limits or duplicate settings. Do not add a new framework, management service or separate Psiphon fork without evidence of need. Native packet-mode capability must be qualified independently before claiming UDP relay.
+A location supports native SOCKS5, HTTP forward/CONNECT, or both, sharing the same tunnel and access/authentication policy. Managed HTTP must not expose direct URL relay. Local-only access remains the safe default; additional network exposure is an explicit operator choice. Preserve effective access controls, port/resource collision handling, data protection, honest diagnostic output and recoverability. Avoid unnecessary fixed limits or duplicate settings. Do not add a new framework, management service or separate Psiphon fork without evidence of need. Native packet-mode capability must be qualified independently before claiming UDP relay.
 
 ## Maintenance and delivery
 

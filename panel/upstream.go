@@ -151,6 +151,19 @@ func applyUpstreamService(s upstreamSettings) error {
 // location's config rewritten and running tunnels restarted to pick it up.
 // Caller must hold a.mu and pass an already-normalized s.
 func (a *app) applyUpstream(s upstreamSettings) error {
+	list, err := loadRegistry(registryPath)
+	if err != nil {
+		return err
+	}
+	if s.Mode == upstreamV2Ray {
+		for _, t := range list {
+			for _, port := range t.ports() {
+				if port == upstreamXrayPort {
+					return fmt.Errorf("upstream port %d conflicts with location %s; change that location's port first", port, t.label())
+				}
+			}
+		}
+	}
 	if err := applyUpstreamService(s); err != nil {
 		return err
 	}
@@ -159,10 +172,6 @@ func (a *app) applyUpstream(s upstreamSettings) error {
 	}
 	a.creds.UpstreamProxyURL = s.effectiveProxyURL()
 
-	list, err := loadRegistry(registryPath)
-	if err != nil {
-		return err
-	}
 	for _, t := range list {
 		if err := writeTunnelConfig(configsDir, dataDir, t, a.creds); err != nil {
 			return fmt.Errorf("%s: %w", t.Name, err)

@@ -1,3 +1,5 @@
+> **Fork 说明：** 本文中旧版仅 SOCKS 和强制 loopback 的描述来自 upstream。本 Fork 支持可选 SOCKS5、HTTP、网络访问策略及认证，默认仅本机访问。当前配置和 CLI 请参阅[主文档](README.md)。
+
 <div align="center">
 
 **[English](README.md) · [Русский](README.ru.md) · [فارسی](README.fa.md) · 中文**

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"io"
@@ -33,12 +34,61 @@ const probeTargetHost = "example.com"
 
 const probeTimeout = 10 * time.Second
 
+// Use one selected endpoint for diagnostics and auto-restart. HTTP-only
+// locations use CONNECT, while dual-protocol locations retain SOCKS probes.
+func proxyConnect(ctx context.Context, endpoint proxyEndpoint, host string, port int) (net.Conn, error) {
+	if endpoint.kind() != "http" {
+		return socks5Connect(ctx, endpoint, host, port)
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", endpoint.Address)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			conn.Close()
+		}
+	}()
+	if dl, exists := ctx.Deadline(); exists {
+		if err := conn.SetDeadline(dl); err != nil {
+			return nil, err
+		}
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: make(http.Header)}
+	if endpoint.Username != "" {
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(endpoint.Username+":"+endpoint.Password)))
+	}
+	if err := req.Write(conn); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		return nil, fmt.Errorf("invalid HTTP CONNECT response")
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP CONNECT failed (status %d)", resp.StatusCode)
+	}
+	ok = true
+	return &proxyBufferedConn{Conn: conn, reader: reader}, nil
+}
+
+type proxyBufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *proxyBufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
 // socks5Connect performs SOCKS5 CONNECT with the configured authentication
 // policy through the local endpoint to
 // host:port, returning the established connection. Written by hand instead
 // of pulling in a SOCKS client library — the CONNECT handshake is small
 // enough that a dependency isn't worth it for three read-only probe modes.
-func socks5Connect(ctx context.Context, endpoint socksEndpoint, host string, port int) (net.Conn, error) {
+func socks5Connect(ctx context.Context, endpoint proxyEndpoint, host string, port int) (net.Conn, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", endpoint.Address)
 	if err != nil {
@@ -100,7 +150,7 @@ func socks5Connect(ctx context.Context, endpoint socksEndpoint, host string, por
 
 // negotiateSocks also checks local listener authentication without needing
 // an active provider connection. Never silently downgrade authentication.
-func negotiateSocks(ctx context.Context, conn net.Conn, endpoint socksEndpoint) error {
+func negotiateSocks(ctx context.Context, conn net.Conn, endpoint proxyEndpoint) error {
 	if dl, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(dl); err != nil {
 			return err
@@ -144,11 +194,11 @@ func negotiateSocks(ctx context.Context, conn net.Conn, endpoint socksEndpoint) 
 // probeTCP measures only the time to open a TCP connection through the
 // tunnel to the probe target — the cheapest, fastest check, good for a
 // quick "is this location's proxy alive at all" read.
-func probeTCP(endpoint socksEndpoint) probeResult {
+func probeTCP(endpoint proxyEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 443)
+	conn, err := proxyConnect(ctx, endpoint, probeTargetHost, 443)
 	elapsed := time.Since(start)
 	if err != nil {
 		return probeResult{Error: err.Error()}
@@ -160,11 +210,11 @@ func probeTCP(endpoint socksEndpoint) probeResult {
 // probeHTTP sends a real plain-HTTP GET through the tunnel and waits for a
 // response, measuring the full request/response round trip (not just the
 // connection setup).
-func probeHTTP(endpoint socksEndpoint) probeResult {
+func probeHTTP(endpoint proxyEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 80)
+	conn, err := proxyConnect(ctx, endpoint, probeTargetHost, 80)
 	if err != nil {
 		return probeResult{Error: err.Error()}
 	}
@@ -187,11 +237,11 @@ func probeHTTP(endpoint socksEndpoint) probeResult {
 // HTTPS through the tunnel — SOCKS handshake, TCP connect, and TLS
 // handshake together — the closest of the three modes to what a real user
 // would experience opening a page.
-func probeReal(endpoint socksEndpoint) probeResult {
+func probeReal(endpoint proxyEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 443)
+	conn, err := proxyConnect(ctx, endpoint, probeTargetHost, 443)
 	if err != nil {
 		return probeResult{Error: err.Error()}
 	}
@@ -214,7 +264,7 @@ func probeReal(endpoint socksEndpoint) probeResult {
 	return probeResult{OK: true, LatencyMs: int(elapsed.Milliseconds())}
 }
 
-func runProbe(mode string, endpoint socksEndpoint) probeResult {
+func runProbe(mode string, endpoint proxyEndpoint) probeResult {
 	var r probeResult
 	switch mode {
 	case "tcp":
@@ -259,7 +309,7 @@ const ipLookupTimeout = 8 * time.Second
 // Returns "" if every service fails; the latency result stands without it.
 // Only a successfully parsed IP address is ever returned, because the text
 // comes from a third party and ends up on the dashboard.
-func fetchExitIP(endpoint socksEndpoint) string {
+func fetchExitIP(endpoint proxyEndpoint) string {
 	for _, t := range ipLookupTargets {
 		if ip := fetchExitIPFrom(endpoint, t); ip != "" {
 			return ip
@@ -268,10 +318,10 @@ func fetchExitIP(endpoint socksEndpoint) string {
 	return ""
 }
 
-func fetchExitIPFrom(endpoint socksEndpoint, t ipLookupTarget) string {
+func fetchExitIPFrom(endpoint proxyEndpoint, t ipLookupTarget) string {
 	ctx, cancel := context.WithTimeout(context.Background(), ipLookupTimeout)
 	defer cancel()
-	conn, err := socks5Connect(ctx, endpoint, t.host, t.port)
+	conn, err := proxyConnect(ctx, endpoint, t.host, t.port)
 	if err != nil {
 		return ""
 	}
@@ -341,7 +391,7 @@ type geminiResult struct {
 // Only the first 64 KB is read (the real page is ~800 KB; a block page is a
 // few KB), and redirects are followed only within the same host, so nothing a
 // remote server says can make the panel dial somewhere else.
-func checkGemini(endpoint socksEndpoint) geminiResult {
+func checkGemini(endpoint proxyEndpoint) geminiResult {
 	ctx, cancel := context.WithTimeout(context.Background(), geminiTimeout)
 	defer cancel()
 	tr := &http.Transport{
@@ -354,7 +404,7 @@ func checkGemini(endpoint socksEndpoint) geminiResult {
 			if err != nil {
 				return nil, err
 			}
-			return socks5Connect(ctx, endpoint, host, port)
+			return proxyConnect(ctx, endpoint, host, port)
 		},
 		DisableKeepAlives: true,
 	}
@@ -460,7 +510,7 @@ func classifyGemini(status int, u *url.URL, location, csp, body string) (bool, s
 // probeGoogle is the dashboard's "Google" test: OK means the request got an
 // answer (so the exit IP can be looked up), Google says whether Gemini is
 // being served to that IP.
-func probeGoogle(endpoint socksEndpoint) probeResult {
+func probeGoogle(endpoint proxyEndpoint) probeResult {
 	g := checkGemini(endpoint)
 	if !g.Reached {
 		return probeResult{Error: g.Reason, Google: "blocked", Detail: g.Reason}

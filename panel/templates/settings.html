@@ -300,6 +300,7 @@
               <a class="btn btn-ghost" href="{{url "/backup/export"}}">{{t .Lang "backup.export"}}</a>
               <form class="inline" method="post" action="{{url "/backup/import"}}" enctype="multipart/form-data" id="backup-import-form">
                 <input type="file" name="backup_file" id="backup-file" accept=".json,application/json" required hidden>
+                <label class="location-check"><input type="checkbox" name="confirm_public"> {{t .Lang "location.restore_public"}}</label>
                 <button type="button" class="btn-ghost" id="backup-import-btn">{{t .Lang "backup.import"}}</button>
               </form>
             </div>

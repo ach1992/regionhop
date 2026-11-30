@@ -15,6 +15,11 @@ are produced from that patched tree.
   binding tests run only inside an isolated network namespace. Panel and
   firewall lifecycle acceptance must still be verified as a whole.
 
+- `0003-native-http-policy.patch`: native managed HTTP forward/CONNECT,
+  shared IP and credential enforcement, removal of direct URL relay for
+  managed listeners, and preservation of buffered CONNECT payload. Legacy
+  unmanaged HTTP listeners retain upstream behavior.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the

@@ -105,7 +105,7 @@ func TestFetchExitIPThroughSocks(t *testing.T) {
 	socks := fakeSocks(t, map[string]string{"ip.test:80": web.Listener.Addr().String()})
 
 	withIPTargets(t, []ipLookupTarget{{"ip.test", 80, false}})
-	if got := fetchExitIP(socksEndpoint{Address: socks}); got != "198.51.100.23" {
+	if got := fetchExitIP(proxyEndpoint{Address: socks}); got != "198.51.100.23" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -120,7 +120,7 @@ func TestFetchExitIPFallsBackToSecondService(t *testing.T) {
 		"second.test:80": good.Listener.Addr().String(),
 	})
 	withIPTargets(t, []ipLookupTarget{{"first.test", 80, false}, {"second.test", 80, false}})
-	if got := fetchExitIP(socksEndpoint{Address: socks}); got != "192.0.2.55" {
+	if got := fetchExitIP(proxyEndpoint{Address: socks}); got != "192.0.2.55" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -132,7 +132,7 @@ func TestFetchExitIPRejectsHostileBody(t *testing.T) {
 	defer web.Close()
 	socks := fakeSocks(t, map[string]string{"ip.test:80": web.Listener.Addr().String()})
 	withIPTargets(t, []ipLookupTarget{{"ip.test", 80, false}})
-	if got := fetchExitIP(socksEndpoint{Address: socks}); got != "" {
+	if got := fetchExitIP(proxyEndpoint{Address: socks}); got != "" {
 		t.Fatalf("hostile body produced %q", got)
 	}
 }
@@ -145,7 +145,7 @@ func TestFetchExitIPWhenProxyIsDown(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close() // nothing listening any more
 	withIPTargets(t, []ipLookupTarget{{"ip.test", 80, false}})
-	if got := fetchExitIP(socksEndpoint{Address: addr}); got != "" {
+	if got := fetchExitIP(proxyEndpoint{Address: addr}); got != "" {
 		t.Fatalf("got %q from a dead proxy", got)
 	}
 }
@@ -158,13 +158,13 @@ func TestRunProbeAttachesIPOnlyOnSuccess(t *testing.T) {
 	socks := fakeSocks(t, map[string]string{"ip.test:80": web.Listener.Addr().String()})
 	withIPTargets(t, []ipLookupTarget{{"ip.test", 80, false}})
 
-	r := runProbe("tcp", socksEndpoint{Address: socks})
+	r := runProbe("tcp", proxyEndpoint{Address: socks})
 	if !r.OK || r.IP != "203.0.113.99" {
 		t.Fatalf("tcp probe: %+v", r)
 	}
 
 	withIPTargets(t, []ipLookupTarget{{"nowhere.test", 80, false}})
-	r = runProbe("tcp", socksEndpoint{Address: socks})
+	r = runProbe("tcp", proxyEndpoint{Address: socks})
 	if !r.OK || r.IP != "" {
 		t.Fatalf("latency should survive a failed lookup: %+v", r)
 	}
@@ -172,7 +172,7 @@ func TestRunProbeAttachesIPOnlyOnSuccess(t *testing.T) {
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	dead := l.Addr().String()
 	l.Close()
-	r = runProbe("tcp", socksEndpoint{Address: dead})
+	r = runProbe("tcp", proxyEndpoint{Address: dead})
 	if r.OK || r.IP != "" || r.Error == "" {
 		t.Fatalf("a failed probe must carry an error and no IP: %+v", r)
 	}

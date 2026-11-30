@@ -121,7 +121,7 @@ func TestCheckGeminiThroughSocks(t *testing.T) {
 	}
 	for _, c := range cases {
 		withGeminiURL(t, "http://gem.test"+c.path)
-		g := checkGemini(socksEndpoint{Address: socks})
+		g := checkGemini(proxyEndpoint{Address: socks})
 		if g.OK != c.ok || g.Reached != c.reached || !strings.Contains(g.Reason, c.contains) {
 			t.Errorf("%s: %+v, want ok=%v reached=%v containing %q", c.path, g, c.ok, c.reached, c.contains)
 		}
@@ -133,7 +133,7 @@ func TestCheckGeminiThroughSocks(t *testing.T) {
 
 func TestCheckGeminiUnreachable(t *testing.T) {
 	withGeminiURL(t, "http://gem.test/")
-	g := checkGemini(socksEndpoint{Address: "127.0.0.1:1"}) // nothing listens there
+	g := checkGemini(proxyEndpoint{Address: "127.0.0.1:1"}) // nothing listens there
 	if g.OK || g.Reached || !strings.Contains(g.Reason, "unreachable") {
 		t.Fatalf("%+v", g)
 	}
@@ -153,14 +153,14 @@ func TestProbeGoogleResult(t *testing.T) {
 	withIPTargets(t, nil) // no IP lookup in this test
 
 	withGeminiURL(t, "http://gem.test/")
-	if r := probeGoogle(socksEndpoint{Address: socks}); !r.OK || r.Google != "ok" || r.Error != "" {
+	if r := probeGoogle(proxyEndpoint{Address: socks}); !r.OK || r.Google != "ok" || r.Error != "" {
 		t.Errorf("ok page: %+v", r)
 	}
 	withGeminiURL(t, "http://gem.test/blocked")
-	if r := probeGoogle(socksEndpoint{Address: socks}); !r.OK || r.Google != "blocked" || !strings.Contains(r.Detail, "403") {
+	if r := probeGoogle(proxyEndpoint{Address: socks}); !r.OK || r.Google != "blocked" || !strings.Contains(r.Detail, "403") {
 		t.Errorf("blocked page must still count as reachable (so the IP is shown): %+v", r)
 	}
-	if r := probeGoogle(socksEndpoint{Address: "127.0.0.1:1"}); r.OK || r.Google != "blocked" || r.Error == "" {
+	if r := probeGoogle(proxyEndpoint{Address: "127.0.0.1:1"}); r.OK || r.Google != "blocked" || r.Error == "" {
 		t.Errorf("unreachable: %+v", r)
 	}
 }
@@ -182,12 +182,12 @@ func TestCheckGeminiWhenTheTitleIsBeyondTheReadWindow(t *testing.T) {
 	socks := fakeSocks(t, map[string]string{"gem.test:80": web.Listener.Addr().String()})
 
 	withGeminiURL(t, "http://gem.test/real")
-	if g := checkGemini(socksEndpoint{Address: socks}); !g.OK {
+	if g := checkGemini(proxyEndpoint{Address: socks}); !g.OK {
 		t.Errorf("real-shaped page judged %+v", g)
 	}
 	// With no marker in the part that was read, a far-away title proves nothing.
 	withGeminiURL(t, "http://gem.test/other")
-	if g := checkGemini(socksEndpoint{Address: socks}); g.OK || !strings.Contains(g.Reason, "unexpected page") {
+	if g := checkGemini(proxyEndpoint{Address: socks}); g.OK || !strings.Contains(g.Reason, "unexpected page") {
 		t.Errorf("a page without any marker in view must not count as OK: %+v", g)
 	}
 }

@@ -47,11 +47,14 @@ jobs:
           ref: ${{ steps.deps.outputs.psiphon }}
           path: psiphon-tunnel-core
 
-      - name: Apply maintained Core patches and test native SOCKS
+      - name: Apply maintained Core patches and test native proxies
         run: |
           bash release/apply-core-patches.sh psiphon-tunnel-core
           cd psiphon-tunnel-core
-          GOTOOLCHAIN=local go test -mod=vendor -count=1 -run '^(TestRegionHopSocks|TestSocksProxyOverUnixSocket)' ./psiphon
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          GOTOOLCHAIN=local go test -mod=vendor -c -o "$work/core.test" ./psiphon
+          unshare -Urn bash -c 'set -e; ip link set lo up; for n in 1 2 3; do ip addr add "192.0.2.$n/32" dev lo; ip -6 addr add "2001:db8::$n/128" dev lo nodad; done; REGIONHOP_ISOLATED_NETNS=1 "$1" -test.v -test.run "^(TestRegionHop|Test(Socks|Http)Proxy.*UnixSocket)"' _ "$work/core.test"
 
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
         env:
@@ -89,47 +92,9 @@ jobs:
           cd panel
           sudo env "PATH=$PATH" REGIONHOP_REAL_SYSTEMD=1 go test -v -count=1 -run TestRealSystemd ./...
 
-      - name: Firewall sync script test (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Isolated real IPv4/IPv6 firewall regression
         run: |
-          set -euo pipefail
-          must()    { grep -q -- "$1" <<<"$2" || { echo "MISSING: $1"; echo "$2"; exit 1; }; }
-          mustnot() { if grep -q -- "$1" <<<"$2"; then echo "UNEXPECTED: $1"; echo "$2"; exit 1; fi; }
-          work=$(mktemp -d)
-          # Extract the script exactly as install.sh embeds it.
-          awk '/sync-firewall\.sh" <<.EOF.$/{f=1;next} /^EOF$/{if(f){exit}} f' install.sh > "$work/sync.sh"
-          test -s "$work/sync.sh"
-          printf '[\n {"name":"a","region":"US","socks_port": 19013},\n {"name":"b","region":"DE","socks_port": 19002}\n]\n' > "$work/tunnels.json"
-          sed -i "s#__REGISTRY__#$work/tunnels.json#" "$work/sync.sh"
-          chmod +x "$work/sync.sh"
-          sudo "$work/sync.sh"; sudo "$work/sync.sh"   # twice: must be idempotent
-          rules=$(sudo iptables -S REGIONHOP-SOCKS); echo "$rules"
-          must '--dport 19013' "$rules"; must '--dport 19002' "$rules"
-          mustnot '--dport 19500' "$rules"
-          mustnot '19000:19999' "$(sudo iptables -S)"
-          jumps=$(sudo iptables -S INPUT | grep -c -- '-j REGIONHOP-SOCKS' || true)
-          [ "$jumps" = 1 ] || { echo "expected 1 jump, got $jumps"; exit 1; }
-          # Another program (not ConsoleClient) already listening on a location's
-          # port: that port must be left alone, and the clash reported.
-          python3 -m http.server 19002 --bind 0.0.0.0 >/dev/null 2>&1 &
-          srv=$!; sleep 1
-          sudo "$work/sync.sh"
-          rules=$(sudo iptables -S REGIONHOP-SOCKS)
-          must '--dport 19013' "$rules"; mustnot '--dport 19002' "$rules"
-          awk '/^warn_port_conflicts\(\) \{/{f=1} f{print} /^}/{if(f){exit}}' install.sh > "$work/fn.sh"
-          test -s "$work/fn.sh"
-          warn=$(sudo env REGISTRY="$work/tunnels.json" bash -c "source $work/fn.sh; warn_port_conflicts" 2>&1)
-          echo "$warn"
-          must "location 'b'" "$warn"; must '19002' "$warn"; mustnot "location 'a'" "$warn"
-          kill "$srv"; wait "$srv" 2>/dev/null || true
-          sudo "$work/sync.sh"
-          must '--dport 19002' "$(sudo iptables -S REGIONHOP-SOCKS)"   # blocked again once nothing else holds it
-          # A registry change must drop the stale rule and keep the other.
-          printf '[{"name":"a","region":"US","socks_port": 19013}]\n' > "$work/tunnels.json"
-          sudo "$work/sync.sh"
-          rules=$(sudo iptables -S REGIONHOP-SOCKS)
-          must '--dport 19013' "$rules"; mustnot '--dport 19002' "$rules"
-          echo "firewall sync OK"
+          bash tests/firewall-sync.sh
 
       - name: Panel SSL certificate helper test (manual runs only)
         if: github.event_name == 'workflow_dispatch'

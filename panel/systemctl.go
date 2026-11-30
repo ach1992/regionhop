@@ -103,6 +103,55 @@ func stopTunnel(name string) error {
 	return wrapErr(out, err)
 }
 
+func pauseTunnel(name string) error {
+	out, err := runSystemctlPrivileged("stop", unitName(name))
+	invalidateNoticeCache(name)
+	return wrapErr(out, err)
+}
+
+func resumeTunnel(name string) error {
+	out, err := runSystemctlPrivileged("start", unitName(name))
+	invalidateNoticeCache(name)
+	return wrapErr(out, err)
+}
+
+// Listener readiness is deliberately separate from provider connectivity.
+// systemd Type=simple can return before either proxy has bound its port.
+func waitLocationListener(t Tunnel) error {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := runSystemctl("show", "-p", "Id", "-p", "ActiveState", "-p", "InvocationID", unitName(t.Name))
+		if err != nil {
+			return fmt.Errorf("read unit state: %w", err)
+		}
+		st := parseUnitStates(out)[t.Name]
+		if st.Active == "failed" || st.Active == "inactive" {
+			return fmt.Errorf("unit %s", st.Active)
+		}
+		if st.Active == "active" && st.InvocationID != "" {
+			journal := journalGrep(st.InvocationID, `"noticeType":"Listening(Socks|Http)ProxyPort"`)
+			socksOK, httpOK := !t.socksEnabled(), !t.httpEnabled()
+			for _, line := range strings.Split(journal, "\n") {
+				n, ok := parseNoticeLine(line)
+				if !ok {
+					continue
+				}
+				if n.NoticeType == "ListeningSocksProxyPort" && n.Data.Port == t.SocksPort {
+					socksOK = true
+				}
+				if n.NoticeType == "ListeningHttpProxyPort" && n.Data.Port == t.HTTPPort {
+					httpOK = true
+				}
+			}
+			if socksOK && httpOK {
+				return nil
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("expected proxy listeners did not report readiness")
+}
+
 func restartTunnel(name string) error {
 	out, err := runSystemctlPrivileged("restart", unitName(name))
 	invalidateNoticeCache(name)
@@ -141,6 +190,7 @@ type psiphonNotice struct {
 	Timestamp  string `json:"timestamp"` // RFC3339 with fixed-width fraction: compares correctly as a string
 	Data       struct {
 		Count  int    `json:"count"`
+		Port   int    `json:"port"`
 		Region string `json:"serverRegion"`
 	} `json:"data"`
 }

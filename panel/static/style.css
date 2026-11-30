@@ -598,3 +598,14 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   .settings-nav a.active { border-color: var(--accent); }
   .set-head, .set-body, .set-foot { padding-inline: 1rem; }
 }
+
+/* Location settings follow the existing card and field design. */
+.location-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:.8rem; align-items:start; }
+.location-fieldset { border:1px solid var(--border); border-radius:var(--radius); margin:1rem 0; padding:1rem; min-width:0; }
+.location-fieldset legend { padding:0 .35rem; color:var(--text-muted); font-weight:600; }
+.location-check { display:flex; gap:.55rem; align-items:flex-start; margin:.25rem 0 .65rem; color:var(--text); }
+.location-check input { width:auto; margin-top:.25rem; flex-shrink:0; }
+.location-form [hidden] { display:none !important; }
+.location-public-warning { border-inline-start:3px solid var(--warn); padding:.55rem .8rem; color:var(--warn); }
+.location-form textarea { min-height:4rem; }
+.actions form[hidden] { display:none !important; }

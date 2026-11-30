@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>regionhop</title>
+{{if .Font}}<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family={{.Font}}:wght@400;500;600;700&display=swap">{{end}}
+<link rel="stylesheet" href="{{asset "/static/style.css"}}">
+{{if .Font}}<style>body{font-family:"{{.Font}}",sans-serif}</style>{{end}}
+</head>
+<body><div class="page"><div class="topbar"><div class="brand"><div class="brand-mark">R</div>regionhop</div><a class="btn btn-ghost btn-sm" href="{{url "/"}}">{{t .Lang "nav.dashboard"}}</a></div>
+<main class="main"><div class="card"><h2>{{if .Form.Editing}}{{t .Lang "action.edit"}}{{else}}{{t .Lang "add.title"}}{{end}}</h2>
+{{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+{{template "location-form" .}}
+</div></main></div></body></html>
+
+{{define "location-form"}}
+{{$f := .Form}}{{$lang := .Lang}}
+<form class="location-form" method="post" action="{{if $f.Editing}}{{url "/tunnels/"}}{{$f.ID}}/edit{{else}}{{url "/tunnels/add"}}{{end}}">
+  <div class="location-grid">
+    <div class="field"><label for="location-name">{{t $lang "add.name"}}</label>
+      <input id="location-name" name="name" value="{{$f.Name}}" placeholder="{{t $lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9-]{0,61}" dir="ltr">
+      {{if $f.Editing}}<small class="note">ID: {{$f.ID}}</small>{{end}}
+    </div>
+    <div class="field"><label for="location-region">{{t $lang "location.region"}}</label>
+      <select id="location-region" name="region">
+        {{range $f.Regions}}<option value="{{.Code}}" {{if eq .Code $f.Region}}selected{{end}}>{{.Label}}</option>{{end}}
+        <option value="custom" {{if eq $f.Region "custom"}}selected{{end}}>{{t $lang "location.custom"}}</option>
+      </select>
+    </div>
+    <div class="field" data-when="custom"><label for="location-custom-region">{{t $lang "location.custom"}}</label>
+      <input id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
+    </div>
+  </div>
+  <fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
+    <div class="location-grid">
+      <div>
+        <label class="location-check"><input type="checkbox" name="protocol" value="socks5" {{if $f.Socks}}checked{{end}}> SOCKS5</label>
+        <div class="location-grid" data-when="socks">
+          <div class="field"><label for="location-socks-mode">{{t $lang "location.port"}}</label>
+            <select id="location-socks-mode" name="socks_port_mode"><option value="auto" {{if not $f.SocksPort}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if $f.SocksPort}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
+          <div class="field" data-when="socks-manual"><label for="location-socks-port">{{t $lang "location.port"}}</label><input id="location-socks-port" type="number" name="socks_port" min="1" max="65535" value="{{if $f.SocksPort}}{{$f.SocksPort}}{{end}}" dir="ltr"></div>
+        </div>
+      </div>
+      <div>
+        <label class="location-check"><input type="checkbox" name="protocol" value="http" {{if $f.HTTP}}checked{{end}}> HTTP Proxy</label>
+        <div class="location-grid" data-when="http">
+          <div class="field"><label for="location-http-mode">{{t $lang "location.port"}}</label>
+            <select id="location-http-mode" name="http_port_mode"><option value="auto" {{if not $f.HTTPPort}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if $f.HTTPPort}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
+          <div class="field" data-when="http-manual"><label for="location-http-port">{{t $lang "location.port"}}</label><input id="location-http-port" type="number" name="http_port" min="1" max="65535" value="{{if $f.HTTPPort}}{{$f.HTTPPort}}{{end}}" dir="ltr"></div>
+        </div>
+      </div>
+    </div>
+  </fieldset>
+  <fieldset class="location-fieldset"><legend>{{t $lang "location.access"}}</legend>
+    <div class="location-grid">
+      <div class="field"><label for="location-access">{{t $lang "location.access"}}</label>
+        <select id="location-access" name="network_access">
+          <option value="local" {{if eq $f.Access "local"}}selected{{end}}>{{t $lang "location.local"}}</option>
+          <option value="allowlist" {{if eq $f.Access "allowlist"}}selected{{end}}>{{t $lang "location.allowlist"}}</option>
+          <option value="public" {{if eq $f.Access "public"}}selected{{end}}>{{t $lang "location.public"}}</option>
+        </select>
+      </div>
+      <div class="field" data-when="remote"><label for="location-interface-mode">{{t $lang "location.interface"}}</label>
+        <select id="location-interface-mode" name="interface_mode">
+          <option value="auto" {{if eq $f.InterfaceMode "auto"}}selected{{end}}>{{t $lang "location.automatic"}}</option>
+          <option value="all" {{if eq $f.InterfaceMode "all"}}selected{{end}}>{{t $lang "location.all"}}</option>
+          <option value="custom" {{if eq $f.InterfaceMode "custom"}}selected{{end}}>{{t $lang "location.custom_interface"}}</option>
+        </select>
+      </div>
+      <div class="field" data-when="interface"><label for="location-interface">{{t $lang "location.interface"}}</label><input id="location-interface" name="interface_name" list="location-interfaces" value="{{$f.InterfaceName}}" dir="ltr">
+        <datalist id="location-interfaces">{{range $f.Interfaces}}<option value="{{.}}">{{end}}</datalist>
+      </div>
+    </div>
+    <div class="field" data-when="allowlist"><label for="location-allowed">{{t $lang "location.allowlist"}} (IP / CIDR)</label><textarea id="location-allowed" name="allowed_cidrs" rows="3" dir="ltr" placeholder="192.0.2.1&#10;2001:db8::/64">{{$f.Allowed}}</textarea></div>
+    <div class="card-sub">{{t $lang "location.host_firewall"}}</div>
+  </fieldset>
+  <fieldset class="location-fieldset"><legend>{{t $lang "location.authentication"}}</legend>
+    <label class="location-check"><input type="checkbox" name="require_auth" {{if $f.Auth}}checked{{end}}> {{t $lang "location.require_auth"}}</label>
+    <div class="location-grid" data-when="auth">
+      <div class="field"><label for="location-user">{{t $lang "location.username"}}</label><input id="location-user" name="username" value="{{$f.Username}}" autocomplete="off" dir="ltr"></div>
+      <div class="field"><label for="location-password">{{t $lang "location.password"}}</label><input id="location-password" name="password" type="password" autocomplete="new-password" dir="ltr">
+        {{if $f.HasPassword}}<small class="note">{{t $lang "location.password_keep"}}</small>{{end}}</div>
+      <div class="card-sub">{{t $lang "location.cleartext"}}</div>
+    </div>
+    <div class="location-public-warning" data-when="unsafe-public">
+      <label class="location-check"><input type="checkbox" name="confirm_public"> {{t $lang "location.public_warning"}}</label>
+    </div>
+  </fieldset>
+  <div class="actions"><button type="submit">{{if $f.Editing}}{{t $lang "location.save"}}{{else}}{{t $lang "add.submit"}}{{end}}</button>{{if $f.Editing}}<a class="btn btn-ghost" href="{{url "/"}}">{{t $lang "nav.dashboard"}}</a>{{end}}</div>
+</form>
+<script>
+(function(){
+  var form=document.currentScript.previousElementSibling;
+  function selected(name){return form.querySelector('[name="'+name+'"]');}
+  function update(){
+    var socks=form.querySelector('[name="protocol"][value="socks5"]').checked;
+    var http=form.querySelector('[name="protocol"][value="http"]').checked;
+    var access=selected('network_access').value, auth=selected('require_auth').checked;
+    var conditions={custom:selected('region').value==='custom',socks:socks,http:http,
+      'socks-manual':socks&&selected('socks_port_mode').value==='manual',
+      'http-manual':http&&selected('http_port_mode').value==='manual',
+      remote:access!=='local',interface:access!=='local'&&selected('interface_mode').value==='custom',
+      allowlist:access==='allowlist',auth:auth,'unsafe-public':access==='public'&&!auth};
+    form.querySelectorAll('[data-when]').forEach(function(node){node.hidden=!conditions[node.dataset.when];});
+    form.querySelectorAll('[data-when] input,[data-when] select,[data-when] textarea').forEach(function(input){input.disabled=!!input.closest('[hidden]');});
+    ['custom_region','socks_port','http_port','interface_name','allowed_cidrs','username','confirm_public'].forEach(function(name){var input=selected(name);input.required=!input.disabled;});
+    selected('password').required=auth&&!{{if $f.HasPassword}}true{{else}}false{{end}};
+    form.querySelector('[name="protocol"][value="socks5"]').setCustomValidity(socks||http?'':{{t $lang "location.select_protocol"}});
+  }
+  form.addEventListener('change',update);update();
+})();
+</script>
+{{end}}

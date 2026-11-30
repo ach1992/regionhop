@@ -34,11 +34,52 @@ func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
 	if !validRegion(t.Region) {
 		return t, fmt.Errorf("region must be Any or a two-letter region code")
 	}
-	if t.SocksPort < 0 || t.SocksPort > 65535 {
-		return t, fmt.Errorf("SOCKS port must be between 1 and 65535, or automatic")
+	if t.DisplayName != "" {
+		t.DisplayName = strings.TrimSpace(t.DisplayName)
+		if !validName(t.DisplayName) {
+			return t, fmt.Errorf("invalid location display name")
+		}
+		if t.DisplayName == t.Name {
+			t.DisplayName = ""
+		}
 	}
-	if t.SocksPort == 0 && previous != nil {
-		t.SocksPort = previous.SocksPort
+	if t.Protocols != nil {
+		seen := map[string]bool{}
+		for _, protocol := range t.Protocols {
+			if protocol != "socks5" && protocol != "http" {
+				return t, fmt.Errorf("invalid proxy protocol")
+			}
+			seen[protocol] = true
+		}
+		t.Protocols = []string{}
+		for _, protocol := range []string{"socks5", "http"} {
+			if seen[protocol] {
+				t.Protocols = append(t.Protocols, protocol)
+			}
+		}
+		if len(t.Protocols) == 0 {
+			return t, fmt.Errorf("enable at least one proxy protocol")
+		}
+	}
+	if t.SocksPort < 0 || t.SocksPort > 65535 || t.HTTPPort < 0 || t.HTTPPort > 65535 {
+		return t, fmt.Errorf("proxy port must be between 1 and 65535, or automatic")
+	}
+	if t.socksEnabled() {
+		if t.SocksPort == 0 && previous != nil && previous.socksEnabled() {
+			t.SocksPort = previous.SocksPort
+		}
+	} else {
+		t.SocksPort = 0
+	}
+	if t.httpEnabled() {
+		if t.HTTPPort == 0 && previous != nil && previous.httpEnabled() {
+			t.HTTPPort = previous.HTTPPort
+		}
+	} else {
+		t.HTTPPort = 0
+	}
+	if t.SocksPort != 0 && t.SocksPort == t.HTTPPort {
+		return t, fmt.Errorf("SOCKS and HTTP must use different ports")
 	}
 	t.Access = t.accessMode()
 	switch t.Access {
@@ -91,11 +132,53 @@ func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
 		if t.SocksPassword == "" && previous != nil && previous.AuthRequired {
 			t.SocksPassword = previous.SocksPassword
 		}
-		if len(t.SocksUsername) < 1 || len(t.SocksUsername) > 255 || len(t.SocksPassword) < 1 || len(t.SocksPassword) > 255 {
-			return t, fmt.Errorf("SOCKS5 authentication requires username and password of 1-255 bytes each")
+		if t.SocksUsername == "" || t.SocksPassword == "" {
+			return t, fmt.Errorf("proxy authentication requires username and password")
+		}
+		if t.socksEnabled() && (len(t.SocksUsername) > 255 || len(t.SocksPassword) > 255) {
+			return t, fmt.Errorf("SOCKS5 username and password must each be at most 255 bytes")
+		}
+		if t.httpEnabled() && strings.Contains(t.SocksUsername, ":") {
+			return t, fmt.Errorf("HTTP Basic authentication username cannot contain a colon")
 		}
 	}
 	return t, nil
+}
+
+func (t Tunnel) label() string {
+	if t.DisplayName != "" {
+		return t.DisplayName
+	}
+	return t.Name
+}
+func (t Tunnel) socksEnabled() bool {
+	if t.Protocols == nil {
+		return true
+	} // existing installations
+	for _, p := range t.Protocols {
+		if p == "socks5" {
+			return true
+		}
+	}
+	return false
+}
+func (t Tunnel) httpEnabled() bool {
+	for _, p := range t.Protocols {
+		if p == "http" {
+			return true
+		}
+	}
+	return false
+}
+func (t Tunnel) ports() []int {
+	var ports []int
+	if t.socksEnabled() && t.SocksPort != 0 {
+		ports = append(ports, t.SocksPort)
+	}
+	if t.httpEnabled() && t.HTTPPort != 0 {
+		ports = append(ports, t.HTTPPort)
+	}
+	return ports
 }
 
 // Matches the native Core's interface selection: the first usable IPv4,
@@ -132,31 +215,57 @@ func (t Tunnel) localHost() (string, error) {
 }
 
 // Credentials must never appear in diagnostic strings or dashboard rows.
-type socksEndpoint struct {
+type proxyEndpoint struct {
+	Protocol string // empty means SOCKS, for existing callers
 	Address  string
 	Username string
 	Password string
 }
 
-func (t Tunnel) endpoint() (socksEndpoint, error) {
+func (t Tunnel) endpoint() (proxyEndpoint, error) {
 	host, err := t.localHost()
 	if err != nil {
-		return socksEndpoint{}, err
+		return proxyEndpoint{}, err
 	}
-	e := socksEndpoint{Address: net.JoinHostPort(host, strconv.Itoa(t.SocksPort))}
+	port, protocol := t.SocksPort, "socks"
+	if !t.socksEnabled() {
+		port, protocol = t.HTTPPort, "http"
+	}
+	if port < 1 {
+		return proxyEndpoint{}, fmt.Errorf("proxy port not assigned")
+	}
+	e := proxyEndpoint{Address: net.JoinHostPort(host, strconv.Itoa(port)), Protocol: protocol}
 	if t.AuthRequired {
 		e.Username, e.Password = t.SocksUsername, t.SocksPassword
 	}
 	return e, nil
 }
 
+func (e proxyEndpoint) kind() string {
+	if e.Protocol == "http" {
+		return "http"
+	}
+	return "socks"
+}
+
 func (t Tunnel) bindingLabel() string {
+	var labels []string
+	if t.socksEnabled() {
+		labels = append(labels, "SOCKS5 "+t.bindingAddress(t.SocksPort))
+	}
+	if t.httpEnabled() {
+		labels = append(labels, "HTTP "+t.bindingAddress(t.HTTPPort))
+	}
+	return strings.Join(labels, " · ")
+}
+
+func (t Tunnel) bindingAddress(port int) string {
 	if t.accessMode() != accessLocal && (t.ListenInterface == "" || t.ListenInterface == "any") {
-		return fmt.Sprintf("*:%d", t.SocksPort)
+		return fmt.Sprintf("*:%d", port)
 	}
 	host, err := t.localHost()
 	if err != nil {
-		return fmt.Sprintf("%s:%d", t.ListenInterface, t.SocksPort)
+		return fmt.Sprintf("%s:%d", t.ListenInterface, port)
 	}
-	return net.JoinHostPort(host, strconv.Itoa(t.SocksPort))
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

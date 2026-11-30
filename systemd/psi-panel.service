@@ -12,6 +12,9 @@ Restart=on-failure
 RestartSec=5
 User=psipanel
 Group=psipanel
+RuntimeDirectory=regionhop
+RuntimeDirectoryMode=0700
+Environment=REGIONHOP_CONTROL_SOCKET=/run/regionhop/control.sock
 # NoNewPrivileges is intentionally NOT set here: the panel needs to exec
 # `sudo systemctl ...` (via a narrowly-scoped, NOPASSWD sudoers rule — see
 # install.sh's setup_sudo_control()) to manage the psi-tunnel@*.service and

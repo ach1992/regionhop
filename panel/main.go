@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,13 +87,41 @@ func coreVersion() string {
 }
 
 type app struct {
-	mu        sync.Mutex
-	sessions  *sessionStore
-	adminHash string
-	creds     psiphonCreds
+	mu                sync.Mutex
+	sessions          *sessionStore
+	adminHash         string
+	creds             psiphonCreds
+	locationStore     *locationManager
+	onLocationChanged func()
 }
 
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "-offline-action" {
+		if os.Geteuid() != 0 {
+			log.Fatal("offline service control requires root")
+		}
+		id, action := os.Args[2], os.Args[3]
+		if !validName(id) || (action != "start" && action != "stop" && action != "restart") {
+			log.Fatal("invalid offline location action")
+		}
+		out, _ := runSystemctl("is-active", "psi-panel.service")
+		state := strings.TrimSpace(out)
+		if state != "inactive" && state != "failed" {
+			log.Fatal("panel must be stopped for offline service control")
+		}
+		a := &app{creds: credsFromEnv()}
+		if err := a.locationAction(id, action); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Location action completed; panel is offline.")
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "-registry-plan" {
+		if err := writeRegistryPlan(os.Args[2], os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "-hash-password" {
 		hash, err := hashPassword(os.Args[2])
 		if err != nil {
@@ -114,11 +141,15 @@ func main() {
 	}
 
 	a := &app{
-		sessions:  newSessionStore([]byte(secretHex)),
-		adminHash: adminHash,
-		creds:     credsFromEnv(),
+		sessions:          newSessionStore([]byte(secretHex)),
+		adminHash:         adminHash,
+		creds:             credsFromEnv(),
+		onLocationChanged: xuiSyncAsync,
 	}
 
+	if err := a.startLocationControl(os.Getenv("REGIONHOP_CONTROL_SOCKET")); err != nil {
+		log.Fatal("local control socket: ", err)
+	}
 	startUpdateChecker(1 * time.Hour)
 	a.startAutoRestart()
 	ensureNoEstablishTimeout(configsDir)
@@ -157,7 +188,7 @@ func main() {
 	mux.HandleFunc(basePath+"/backup/import", a.requireAuth(a.handleBackupImport))
 	mux.HandleFunc(basePath+"/update", a.requireAuth(a.handleUpdateTrigger))
 
-	log.Printf("psi-panel listening on %s, base path %q (localhost-management; SOCKS ports stay bound to 127.0.0.1 independently)", listenAddr, basePath)
+	log.Printf("psi-panel listening on %s, base path %q (proxy endpoints have independent Location access policies)", listenAddr, basePath)
 	// Explicit timeouts: a bare http.ListenAndServe has none, so anyone who
 	// can reach the port could hold connections open forever (slowloris)
 	// and exhaust the panel's file descriptors without ever logging in.
@@ -278,6 +309,8 @@ type regionOpt struct {
 
 type row struct {
 	Name        string
+	DisplayName string
+	Binding     string
 	Region      string
 	SocksPort   int
 	Status      string
@@ -359,7 +392,7 @@ func (a *app) computeRows() ([]row, error) {
 				class = "inactive"
 			}
 			rows[i] = row{
-				Name: t.Name, Region: regionLabel(t.Region), SocksPort: t.SocksPort,
+				Name: t.Name, DisplayName: t.label(), Binding: t.bindingLabel(), Region: regionLabel(t.Region), SocksPort: t.SocksPort,
 				Status: info.State, StatusClass: class,
 				ExitRegion: exitRegionLabel(info.Region), ExitFlagURL: flagImageURL(info.Region),
 			}
@@ -382,16 +415,10 @@ func (a *app) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	regions := make([]regionOpt, 0, len(regionCodes))
-	for code, label := range regionCodes {
-		regions = append(regions, regionOpt{Code: code, Label: label})
-	}
-	sort.Slice(regions, func(i, j int) bool { return regions[i].Label < regions[j].Label })
-
 	latest, available, _, _ := updates.snapshot()
 	tmpl.ExecuteTemplate(w, "dashboard.html", withLang(r, map[string]any{
 		"Tunnels":         rows,
-		"Regions":         regions,
+		"Form":            locationFormFor(Tunnel{}, false),
 		"CurrentVersion":  CurrentVersion,
 		"CoreVersion":     coreVersion(),
 		"LatestVersion":   latest,
@@ -458,67 +485,24 @@ func (a *app) handleAdd(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	limitBody(w, r, 64<<10)
-	name := strings.TrimSpace(r.FormValue("name"))
-	region := strings.TrimSpace(r.FormValue("region"))
-	if code, err := a.addLocation(name, region); err != nil {
-		http.Error(w, err.Error(), code)
+	input, err := parseLocationForm(w, r, "")
+	code := 400
+	if err == nil {
+		code, err = a.saveLocation(input, "")
+	}
+	if err != nil {
+		input.SocksPassword = ""
+		a.renderLocationForm(w, r, input, false, code, err.Error())
 		return
 	}
+
 	http.Redirect(w, r, urlFor("/"), http.StatusSeeOther)
 }
 
-// addLocation creates, registers and starts a new location. When it returns
-// an error, the int is the HTTP status that fits it. Shared by the web form
-// and the Telegram bot.
+// The Telegram quick-add path retains its defaults; all mutation paths
+// share validation, allocation and the service lifecycle.
 func (a *app) addLocation(name, region string) (int, error) {
-	if !validName(name) {
-		return 400, fmt.Errorf("invalid name: use lowercase letters, digits, hyphens (1-62 chars)")
-	}
-	region = strings.ToUpper(strings.TrimSpace(region))
-	if !validRegion(region) {
-		return 400, fmt.Errorf("region must be Any or a two-letter region code")
-	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	list, err := loadRegistry(registryPath)
-	if err != nil {
-		return 500, err
-	}
-	for _, t := range list {
-		if t.Name == name {
-			return 409, fmt.Errorf("a location with this name already exists")
-		}
-	}
-
-	port, err := findFreePort(list, portBase, portMax)
-	if err != nil {
-		return 500, err
-	}
-
-	t := Tunnel{Name: name, Region: region, SocksPort: port}
-	if err := writeTunnelConfig(configsDir, dataDir, t, a.creds); err != nil {
-		return 500, fmt.Errorf("failed writing config: %w", err)
-	}
-	list = append(list, t)
-	if err := saveRegistry(registryPath, list); err != nil {
-		return 500, err
-	}
-	// Must happen before startTunnel: sudo only permits controlling units
-	// whose exact name is already in the sudoers rule (see
-	// refreshSudoersRule's comment), which for a brand-new location is
-	// only true after this regenerates it from the registry just saved
-	// above.
-	if err := refreshSudoersRule(); err != nil {
-		log.Printf("refresh sudoers for %s: %v", name, err)
-	}
-	if err := startTunnel(name); err != nil {
-		log.Printf("start %s: %v", name, err)
-	}
-	xuiSyncAsync()
-	return 0, nil
+	return a.saveLocation(Tunnel{Name: name, Region: region, Protocols: []string{"socks5"}}, "")
 }
 
 func (a *app) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -612,6 +596,9 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch action {
+	case "edit":
+		a.handleEdit(w, r, name)
+		return
 	case "logs":
 		out, _ := tunnelLogs(name, 200)
 		tmpl.ExecuteTemplate(w, "logs.html", withLang(r, map[string]any{"Name": name, "Logs": out}))
@@ -630,7 +617,7 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		var endpoint socksEndpoint
+		var endpoint proxyEndpoint
 		found := false
 		for _, t := range list {
 			if t.Name == name {
@@ -651,12 +638,21 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 		return
+	case "start":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		if err := a.locationAction(name, "start"); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 	case "restart":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		if err := restartTunnel(name); err != nil {
+		if err := a.locationAction(name, "restart"); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
@@ -665,7 +661,7 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		if err := stopTunnel(name); err != nil {
+		if err := a.locationAction(name, "stop"); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
@@ -674,35 +670,13 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		a.removeLocation(name)
+		if err := a.locationAction(name, "remove"); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 	default:
 		http.NotFound(w, r)
 		return
 	}
 	http.Redirect(w, r, urlFor("/"), http.StatusSeeOther)
-}
-
-// removeLocation stops a location and deletes its config, data and registry
-// entry. Shared by the web page and the Telegram bot.
-func (a *app) removeLocation(name string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	stopTunnel(name)
-	removeTunnelConfig(configsDir, name)
-	os.RemoveAll(filepath.Join(dataDir, name))
-	list, err := loadRegistry(registryPath)
-	if err == nil {
-		out := list[:0]
-		for _, t := range list {
-			if t.Name != name {
-				out = append(out, t)
-			}
-		}
-		saveRegistry(registryPath, out)
-	}
-	xuiSyncAsync()
-	invalidateRows()
-	if err := refreshSudoersRule(); err != nil {
-		log.Printf("refresh sudoers after removing %s: %v", name, err)
-	}
 }

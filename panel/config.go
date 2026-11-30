@@ -101,13 +101,13 @@ func validateExtraConfigJSON(s string) error {
 // port allocator's assignment — that guarantee doesn't depend on the
 // content of ConfigJSON at all.
 func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds) error {
-	if t.SocksPort < 1 || t.SocksPort > 65535 {
-		return fmt.Errorf("invalid assigned SOCKS port")
-	}
 	var err error
 	t, err = normalizeLocation(t, nil)
 	if err != nil {
 		return err
+	}
+	if (t.socksEnabled() && t.SocksPort == 0) || (t.httpEnabled() && t.HTTPPort == 0) {
+		return fmt.Errorf("enabled proxy requires an assigned port")
 	}
 	dir := filepath.Join(dataDir, t.Name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -145,7 +145,7 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		"EgressRegion":           t.Region,
 		"LocalSocksProxyPort":    t.SocksPort,
 		"ListenInterface":        "lo",
-		"DisableLocalSocksProxy": false,
+		"DisableLocalSocksProxy": !t.socksEnabled(),
 		"DataRootDirectory":      dir,
 		// SOCKS authentication and network access are managed by Location settings.
 		"RegionHopSocksUsername":        t.SocksUsername,
@@ -154,6 +154,21 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		"RegionHopSocksListenInterface": t.ListenInterface,
 		"RegionHopSocksAllowedCIDRs":    t.AllowedCIDRs,
 		"UseUnixDomainSockets":          false,
+		"RegionHopHTTPManaged":          t.httpEnabled(),
+	}
+	// Legacy locations may have an explicitly configured local HTTP proxy
+	// in the imported deployment JSON. Do not silently disable it on upgrade.
+	// An explicit protocol selection, however, owns both listeners.
+	if t.Protocols != nil {
+		protected["DisableLocalHTTPProxy"] = !t.httpEnabled()
+		protected["LocalHttpProxyPort"] = t.HTTPPort
+		// Managed regional proxies must not silently route a destination
+		// directly or through a fallback which ignores EgressRegion.
+		protected["SplitTunnelOwnRegion"] = false
+		protected["SplitTunnelRegions"] = []string{}
+		protected["EnableLightProxyFallback"] = false
+		protected["EnableLightProxy"] = false
+		protected["DisableTunnels"] = false
 	}
 	for key := range cfg {
 		for protectedKey := range protected {

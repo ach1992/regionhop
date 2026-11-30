@@ -148,7 +148,6 @@ ensure_user() {
   # psi-tunnel@<name>` for the Logs page — without this, journalctl refuses
   # with "No journal files were opened due to insufficient permissions."
   usermod -aG systemd-journal "$SERVICE_USER"
-  setup_sudo_control
   ensure_path_prefix
   fix_prefix_ownership
 }
@@ -202,25 +201,29 @@ install_sudoers_refresh_script() {
 #!/usr/bin/env bash
 set -euo pipefail
 REGISTRY="__REGISTRY__"
+PANEL="__PANEL__"
 SYSTEMCTL="__SYSTEMCTL__"
 ADMIN_DIR="__ADMIN_DIR__"
 SERVICE_USER="__SERVICE_USER__"
 SUDOERS_FILE=/etc/sudoers.d/regionhop-psipanel
 
+plan=$("$PANEL" -registry-plan "$REGISTRY")
 names=()
-if [[ -f "$REGISTRY" ]]; then
-  while IFS= read -r n; do names+=("$n"); done < <(grep -oP '"name"\s*:\s*"\K[a-z0-9][a-z0-9-]{0,61}(?=")' "$REGISTRY")
-fi
+while IFS= read -r n; do
+  [[ -n "$n" ]] && names+=("$n")
+done < <(printf '%s\n' "$plan" | awk 'NF {print $1}' | sort -u)
 # sudoers doesn't allow an empty Cmnd_Alias; "_none_" contains characters
 # validName() never allows in a real location name, so it can never
 # collide with one and is purely a placeholder for "no locations yet".
 [[ ${#names[@]} -eq 0 ]] && names=("_none_")
 
-enable_cmds="" disable_cmds="" restart_cmds=""
+enable_cmds="" disable_cmds="" restart_cmds="" pause_cmds="" resume_cmds=""
 for n in "${names[@]}"; do
   enable_cmds+="${enable_cmds:+, }$SYSTEMCTL enable --now psi-tunnel@${n}.service"
   disable_cmds+="${disable_cmds:+, }$SYSTEMCTL disable --now psi-tunnel@${n}.service"
   restart_cmds+="${restart_cmds:+, }$SYSTEMCTL restart psi-tunnel@${n}.service"
+  pause_cmds+="${pause_cmds:+, }$SYSTEMCTL stop psi-tunnel@${n}.service"
+  resume_cmds+="${resume_cmds:+, }$SYSTEMCTL start psi-tunnel@${n}.service"
 done
 
 tmp=$(mktemp)
@@ -232,12 +235,14 @@ tmp=$(mktemp)
   echo "Cmnd_Alias REGIONHOP_TUNNEL_ENABLE = $enable_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_DISABLE = $disable_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_RESTART = $restart_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_PAUSE = $pause_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_RESUME = $resume_cmds"
   echo "Cmnd_Alias REGIONHOP_PANEL_RESTART = $SYSTEMCTL restart psi-panel"
   echo "Cmnd_Alias REGIONHOP_SELF_UPDATE = $ADMIN_DIR/self-update.sh"
   echo "Cmnd_Alias REGIONHOP_SUDOERS_REFRESH = $ADMIN_DIR/refresh-sudoers.sh"
   echo "Cmnd_Alias REGIONHOP_CERT = $ADMIN_DIR/install-cert.sh *"
   echo "Cmnd_Alias REGIONHOP_UPSTREAM = $SYSTEMCTL enable --now regionhop-upstream.service, $SYSTEMCTL disable --now regionhop-upstream.service, $SYSTEMCTL restart regionhop-upstream.service"
-  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
+  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_TUNNEL_PAUSE, REGIONHOP_TUNNEL_RESUME, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
 } > "$tmp"
 
 if visudo -c -f "$tmp" &>/dev/null; then
@@ -256,6 +261,7 @@ if [[ -x "$ADMIN_DIR/sync-firewall.sh" ]]; then "$ADMIN_DIR/sync-firewall.sh"; f
 EOF
   sed -i \
     -e "s#__REGISTRY__#$REGISTRY#" \
+    -e "s#__PANEL__#$PREFIX/panel/psi-panel#" \
     -e "s#__SYSTEMCTL__#$systemctl_path#" \
     -e "s#__ADMIN_DIR__#$ADMIN_DIR#" \
     -e "s#__SERVICE_USER__#$SERVICE_USER#" \
@@ -448,13 +454,13 @@ install_packages() {
   case "$PKG_MGR" in
     apt)
       apt-get update -y
-      apt-get install -y --no-install-recommends git curl ca-certificates iptables sudo
+      apt-get install -y --no-install-recommends git curl ca-certificates iptables sudo iproute2
       ;;
     dnf)
-      dnf install -y git curl ca-certificates iptables sudo
+      dnf install -y git curl ca-certificates iptables sudo iproute
       ;;
     pacman)
-      pacman -Sy --noconfirm git curl ca-certificates iptables sudo
+      pacman -Sy --noconfirm git curl ca-certificates iptables sudo iproute2
       ;;
   esac
 }
@@ -680,43 +686,24 @@ remove_healthcheck() {
 # only reports; the fix is to remove and re-add that location, which picks
 # a port nothing else is using.
 warn_port_conflicts() {
-  command -v ss &>/dev/null || return 0
-  [[ -f "$REGISTRY" ]] || return 0
-  local port name holder
-  while IFS='|' read -r name port; do
-    holder=$(ss -ltnp "sport = :$port" 2>/dev/null | tail -n +2 | head -1)
-    [[ -z "$holder" || "$holder" == *ConsoleClient* ]] && continue
-    echo "WARNING: location '$name' uses SOCKS port $port, but another program is already listening on it:" >&2
-    echo "         $holder" >&2
-    echo "         Remove and re-add that location in the panel to give it a free port." >&2
-  done < <(paste -d'|' \
-    <(grep -oP '"name"\s*:\s*"\K[a-z0-9-]+(?=")' "$REGISTRY") \
-    <(grep -oP '"socks_port"\s*:\s*\K[0-9]+' "$REGISTRY"))
+  local plan name port access cidrs holder pid
+  plan=$("$PREFIX/panel/psi-panel" -registry-plan "$REGISTRY") || return 1
+  while read -r name port access cidrs; do
+    [[ -n "$name" ]] || continue
+    holder=$(ss -H -ltnp "sport = :$port") || return 1
+    [[ -n "$holder" ]] || continue
+    pid=$(systemctl show -p MainPID --value "psi-tunnel@$name.service") || return 1
+    if [[ "$pid" == 0 || -z "$pid" ]] || grep -vqF "pid=$pid," <<<"$holder"; then
+      echo "WARNING: location '$name' port $port is held by another process; edit the location to choose a free port." >&2
+    fi
+  done <<<"$plan"
 }
 
 setup_firewall() {
-  # Defense-in-depth: SOCKS ports are already bound to 127.0.0.1 by config,
-  # this additionally drops outside traffic to each location's OWN SOCKS
-  # port, even if a future config change forgot to bind to loopback.
-  #
-  # It used to drop the whole 19000-19999 range, which also blocked other
-  # software on the same server that happens to use a port in it -- confirmed
-  # in the field with a 3x-ui panel that became unreachable while regionhop
-  # was installed. Rules are now per location port only, kept in step with
-  # the registry by sync-firewall.sh (run here, at boot, and whenever a
-  # location is added or removed), in a chain of their own so they never
-  # touch anyone else's rules.
-  #
-  # iptables is used directly (installed by install_packages on every distro
-  # this script supports) instead of a distro-specific firewall manager, so
-  # one code path covers all of them. Raw iptables rules don't survive a
-  # reboot, so regionhop-firewall.service re-runs the sync at boot.
-  if ! command -v iptables &>/dev/null; then
-    echo "WARNING: iptables not found, skipping the SOCKS-port firewall rules (SOCKS proxies are still bound to 127.0.0.1 only, by config)." >&2
-    return 0
-  fi
-  # Remove the old range-wide rule from earlier versions, in both forms it
-  # has taken (with and without the loopback exception), and the ufw one.
+  # Native listener policy is the primary guard. This narrow per-port chain
+  # additionally drops disallowed peers without overriding other host rules.
+  for tool in iptables iptables-restore ss flock; do command -v "$tool" >/dev/null || return 1; done
+  # Remove exact old range-wide rules installed by legacy RegionHop.
   while iptables -D INPUT -p tcp --dport 19000:19999 -j DROP 2>/dev/null; do :; done
   while iptables -D INPUT ! -i lo -p tcp --dport 19000:19999 -j DROP 2>/dev/null; do :; done
   command -v ufw &>/dev/null && ufw delete deny in proto tcp from any to any port 19000:19999 2>/dev/null || true
@@ -726,30 +713,61 @@ setup_firewall() {
   chmod 0700 "$ADMIN_DIR"
   cat > "$ADMIN_DIR/sync-firewall.sh" <<'EOF'
 #!/usr/bin/env bash
-# Managed by regionhop. Makes the REGIONHOP-SOCKS iptables chain contain one
-# rule per location's SOCKS port, dropping non-loopback TCP to it (loopback
-# traffic -- the panel, psictl, your own 3x-ui outbound -- is untouched).
+# Root-owned. The plan is generated by the installed binary and contains
+# validated IDs, numeric ports, access modes and canonical prefixes only.
 set -euo pipefail
 REGISTRY="__REGISTRY__"
-command -v iptables >/dev/null 2>&1 || exit 0
+PANEL="__PANEL__"
 CHAIN=REGIONHOP-SOCKS
-iptables -N "$CHAIN" 2>/dev/null || true
-iptables -F "$CHAIN"
-if [[ -f "$REGISTRY" ]]; then
-  while IFS= read -r port; do
-    # If some other program is already listening on this port, leave it
-    # reachable rather than blocking that program (see regionhop's
-    # warn_port_conflicts, which tells the admin about the clash).
-    holder=$(ss -ltnp "sport = :$port" 2>/dev/null | tail -n +2)
-    if [[ -n "$holder" && "$holder" != *ConsoleClient* ]]; then
-      continue
+exec 9>/run/regionhop-firewall.lock
+flock -x 9
+plan=$("$PANEL" -registry-plan "$REGISTRY")
+work=$(mktemp)
+trap 'rm -f "$work"' EXIT
+render_family() {
+  local command="$1" restore="$2" family="$3" name port access cidrs holder pid prefix
+  {
+    echo '*filter'
+    echo ":$CHAIN - [0:0]"
+    echo "-F $CHAIN"
+    if ! "$command" -w -C INPUT -j "$CHAIN" 2>/dev/null; then
+      echo "-I INPUT 1 -j $CHAIN"
     fi
-    iptables -A "$CHAIN" ! -i lo -p tcp --dport "$port" -j DROP
-  done < <(grep -oP '"socks_port"\s*:\s*\K[0-9]+' "$REGISTRY")
+    while read -r name port access cidrs; do
+      [[ -n "$name" ]] || continue
+      [[ "$access" != public ]] || continue
+      holder=$(ss -H -ltnp "sport = :$port") || return 1
+      if [[ -n "$holder" ]]; then
+        pid=$(systemctl show -p MainPID --value "psi-tunnel@$name.service") || return 1
+        if [[ "$pid" == 0 || -z "$pid" ]] || grep -vqF "pid=$pid," <<<"$holder"; then
+          echo "RegionHop: port $port held by another process; leaving its firewall unchanged." >&2
+          continue
+        fi
+      fi
+      echo "-A $CHAIN -i lo -p tcp --dport $port -j RETURN"
+      if [[ "$access" == allowlist ]]; then
+        IFS=',' read -ra prefixes <<<"$cidrs"
+        for prefix in "${prefixes[@]}"; do
+          case "$family:$prefix" in
+            4:*:*) continue ;;
+            6:*.*) continue ;;
+          esac
+          echo "-A $CHAIN -p tcp --dport $port -s $prefix -j RETURN"
+        done
+      fi
+      echo "-A $CHAIN -p tcp --dport $port -j DROP"
+    done <<<"$plan"
+    echo COMMIT
+  } > "$work"
+  "$restore" --wait --noflush < "$work"
+}
+render_family iptables iptables-restore 4
+if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 && "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == 0 ]]; then
+  command -v ip6tables >/dev/null && command -v ip6tables-restore >/dev/null
+  render_family ip6tables ip6tables-restore 6
 fi
-iptables -C INPUT -j "$CHAIN" 2>/dev/null || iptables -I INPUT 1 -j "$CHAIN"
 EOF
-  sed -i -e "s#__REGISTRY__#$REGISTRY#" "$ADMIN_DIR/sync-firewall.sh"
+  sed -i -e "s#__REGISTRY__#$REGISTRY#" -e "s#__PANEL__#$PREFIX/panel/psi-panel#" "$ADMIN_DIR/sync-firewall.sh"
   chown root:root "$ADMIN_DIR/sync-firewall.sh"
   chmod 0700 "$ADMIN_DIR/sync-firewall.sh"
   "$ADMIN_DIR/sync-firewall.sh"
@@ -757,7 +775,7 @@ EOF
 
   cat > /etc/systemd/system/regionhop-firewall.service <<EOF
 [Unit]
-Description=Reapply regionhop's per-location SOCKS port firewall rules (not persisted across reboots otherwise)
+Description=Apply RegionHop managed proxy access rules
 After=network.target
 
 [Service]
@@ -995,11 +1013,27 @@ install_psictl() {
   cat > "$tmp" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-usage() { echo "usage: psictl {list|start|stop|restart|logs} <name> | panel-url | panel-logs | panel-restart | update | check-update" >&2; }
+usage() {
+  echo "usage: psictl list | locations | show <id> | add < location.json | edit <id> < location.json | {start|stop|restart|remove|logs} <id> | panel-url | panel-logs | panel-restart | update | check-update" >&2
+  echo "add/edit JSON: {\"location\":{\"name\":\"de-1\",\"region\":\"DE\",\"protocols\":[\"socks5\",\"http\"],\"socks_port\":0,\"http_port\":0,\"network_access\":\"local\"}}" >&2
+}
+control() (
+  # Compatible with curl versions predating --fail-with-body.
+  local response status
+  response=$(mktemp)
+  trap 'rm -f -- "$response"' EXIT
+  status=$(curl -sS --unix-socket /run/regionhop/control.sock --noproxy '*' -o "$response" -w '%{http_code}' "$@") || return
+  if [[ "$status" == 2?? ]]; then
+    cat "$response"
+  else
+    cat "$response" >&2
+    return 1
+  fi
+)
 cmd="${1:-}"
 case "$cmd" in
-  start|stop|restart|logs)
-    if [ -z "${2:-}" ]; then
+  start|stop|restart|remove|logs|edit|show)
+    if [[ ! "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]]; then
       echo "psictl $cmd: missing <name>" >&2
       usage
       exit 1
@@ -1008,9 +1042,23 @@ case "$cmd" in
 esac
 case "$cmd" in
   list) systemctl list-units 'psi-tunnel@*' --no-pager ;;
-  start) systemctl enable --now "psi-tunnel@$2" ;;
-  stop) systemctl disable --now "psi-tunnel@$2" ;;
-  restart) systemctl restart "psi-tunnel@$2" ;;
+  locations) control http://localhost/locations ;;
+  show) control "http://localhost/locations/$2" ;;
+  add) control -X POST -H 'Content-Type: application/json' --data-binary @- http://localhost/locations/add ;;
+  edit) control -X POST -H 'Content-Type: application/json' --data-binary @- "http://localhost/locations/$2/edit" ;;
+  start|stop|restart)
+    if [[ -S /run/regionhop/control.sock ]]; then
+      control -X POST "http://localhost/locations/$2/$cmd"
+    else
+      # Preserve the original SSH recovery workflow when the web panel is
+      # stopped, without replaying an uncertain HTTP mutation.
+      [[ $EUID -eq 0 ]] || { echo "Run as root for offline control." >&2; exit 1; }
+      exec 9>>/opt/regionhop-admin/update.lock
+      flock -n 9 || { echo "RegionHop update in progress." >&2; exit 1; }
+      /opt/psi-panel/panel/psi-panel -offline-action "$2" "$cmd"
+    fi
+    ;;
+  remove) control -X POST "http://localhost/locations/$2/remove" ;;
   logs) journalctl -u "psi-tunnel@$2" -n 200 --no-pager ;;
   panel-url)
     envf=/opt/psi-panel/panel/panel.env
@@ -1185,6 +1233,7 @@ apply_release() {
     install_release_files "$stage"
     install_units upgrade
     setup_firewall
+    setup_sudo_control
     if [[ -e /usr/local/bin/psictl ]]; then install_psictl; fi
     if [[ "$upstream_active" == 1 ]]; then
       systemctl restart regionhop-upstream.service
@@ -1255,6 +1304,11 @@ uninstall_all() {
     iptables -F REGIONHOP-SOCKS 2>/dev/null || true
     iptables -X REGIONHOP-SOCKS 2>/dev/null || true
   fi
+  if command -v ip6tables &>/dev/null; then
+    while ip6tables -D INPUT -j REGIONHOP-SOCKS 2>/dev/null; do :; done
+    ip6tables -F REGIONHOP-SOCKS 2>/dev/null || true
+    ip6tables -X REGIONHOP-SOCKS 2>/dev/null || true
+  fi
   rm -f /etc/sudoers.d/regionhop-psipanel /etc/polkit-1/rules.d/49-regionhop.rules
   rm -rf "$PREFIX" "$ADMIN_DIR" /usr/local/bin/psictl
   userdel "$SERVICE_USER" 2>/dev/null || true
@@ -1281,13 +1335,13 @@ menu() {
     case $REPLY in
       1)
         install_packages; ensure_user; ensure_dirs
-        install_release; install_units; setup_firewall
+        install_release; install_units; setup_firewall; setup_sudo_control
         first_time_panel_setup; start_panel; install_psictl; mark_installed_version
         ;;
-      2) ensure_user; install_release; systemctl restart psi-panel; systemctl is-active --quiet psi-panel; mark_installed_version ;;
+      2) ensure_user; install_release; install_units; setup_firewall; setup_sudo_control; systemctl restart psi-panel; systemctl is-active --quiet psi-panel; mark_installed_version ;;
       3) set_psiphon_ids ;;
       4) set_panel_password; systemctl restart psi-panel 2>/dev/null || true ;;
-      5) install_units; start_panel ;;
+      5) install_units; setup_firewall; setup_sudo_control; start_panel ;;
       6) install_psictl ;;
       7) status_all ;;
       8) check_update || true ;;

@@ -1,0 +1,297 @@
+diff --git a/psiphon/config.go b/psiphon/config.go
+index 496b8c1..fc6a745 100644
+--- a/psiphon/config.go
++++ b/psiphon/config.go
+@@ -204,6 +204,8 @@ type Config struct {
+ 	RegionHopSocksAccess          string   `json:",omitempty"`
+ 	RegionHopSocksListenInterface string   `json:",omitempty"`
+ 	RegionHopSocksAllowedCIDRs    []string `json:",omitempty"`
++	// RegionHopHTTPManaged enables forward-only HTTP proxy policy.
++	RegionHopHTTPManaged bool `json:",omitempty"`
+ 
+ 	// LocalHttpProxyPort specifies a port number for the local HTTP proxy
+ 	// running at 127.0.0.1. For the default value, 0, the system selects a
+diff --git a/psiphon/httpProxy.go b/psiphon/httpProxy.go
+index bc343a3..0503b71 100644
+--- a/psiphon/httpProxy.go
++++ b/psiphon/httpProxy.go
+@@ -20,9 +20,13 @@
+ package psiphon
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"compress/gzip"
++	"crypto/sha256"
++	"crypto/subtle"
+ 	"crypto/tls"
++	"encoding/base64"
+ 	std_errors "errors"
+ 	"fmt"
+ 	"io"
+@@ -89,6 +93,7 @@ type HttpProxy struct {
+ 	stopListeningBroadcast chan struct{}
+ 	listenIP               string
+ 	listenPort             int
++	regionHopHTTPAuth      func(string) bool
+ }
+ 
+ var _HTTP_PROXY_TYPE = "HTTP"
+@@ -99,6 +104,36 @@ func NewHttpProxy(
+ 	tunneler Tunneler,
+ 	listenIP string) (proxy *HttpProxy, err error) {
+ 
++	var allowed func(net.Conn) bool
++	var auth func(string) bool
++	if config.RegionHopHTTPManaged {
++		if config.RegionHopSocksAccess == "" {
++			return nil, fmt.Errorf("managed HTTP proxy requires an access policy")
++		}
++		listenIP, allowed, err = regionHopSocksPolicy(config, listenIP)
++		if err != nil {
++			return nil, errors.Trace(err)
++		}
++		u, p := config.RegionHopSocksUsername, config.RegionHopSocksPassword
++		if (u == "") != (p == "") || strings.Contains(u, ":") {
++			return nil, fmt.Errorf("invalid managed HTTP proxy credentials")
++		}
++		if u != "" {
++			want := sha256.Sum256([]byte(u + ":" + p))
++			auth = func(header string) bool {
++				scheme, payload, ok := strings.Cut(header, " ")
++				if !ok || !strings.EqualFold(scheme, "Basic") {
++					return false
++				}
++				raw, err := base64.StdEncoding.DecodeString(payload)
++				if err != nil {
++					return false
++				}
++				got := sha256.Sum256(raw)
++				return subtle.ConstantTimeCompare(want[:], got[:]) == 1
++			}
++		}
++	}
+ 	var listener net.Listener
+ 	if config.UseUnixDomainSockets {
+ 		listener, err = makeLocalProxyUnixListener(config.LocalHttpProxyUnixPath)
+@@ -117,6 +152,10 @@ func NewHttpProxy(
+ 		}
+ 	}
+ 
++	if allowed != nil {
++		listener = &regionHopPolicyListener{Listener: listener, allow: allowed}
++	}
++
+ 	tunneledDialer := func(_, addr string) (conn net.Conn, err error) {
+ 		// downstreamConn is not set in this case, as there is not a fixed
+ 		// association between a downstream client connection and a particular
+@@ -193,6 +232,7 @@ func NewHttpProxy(
+ 		stopListeningBroadcast: make(chan struct{}),
+ 		listenIP:               proxyIP,
+ 		listenPort:             proxyPort,
++		regionHopHTTPAuth:      auth,
+ 	}
+ 	proxy.serveWaitGroup.Add(1)
+ 	go proxy.serve()
+@@ -247,8 +287,34 @@ func (proxy *HttpProxy) Close() {
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ func (proxy *HttpProxy) ServeHTTP(responseWriter http.ResponseWriter, request *http.Request) {
++	if proxy.config.RegionHopHTTPManaged {
++		if proxy.regionHopHTTPAuth != nil && !proxy.regionHopHTTPAuth(request.Header.Get("Proxy-Authorization")) {
++			responseWriter.Header().Set("Proxy-Authenticate", `Basic realm="RegionHop"`)
++			http.Error(responseWriter, "Proxy authentication required", http.StatusProxyAuthRequired)
++			return
++		}
++		request.Header.Del("Proxy-Authorization")
++		// This is a standard forward proxy only. The upstream URL relay
++		// includes a direct (untunneled) mode and must not be reachable.
++		if request.Method != http.MethodConnect && (!request.URL.IsAbs() || request.URL.Scheme != "http" || request.URL.User != nil) {
++			http.Error(responseWriter, "Expected an absolute HTTP URL or CONNECT", http.StatusBadRequest)
++			return
++		}
++	}
++
+ 	if request.Method == "CONNECT" {
+-		conn := hijack(responseWriter)
++		var conn net.Conn
++		if proxy.config.RegionHopHTTPManaged {
++			h, ok := responseWriter.(http.Hijacker)
++			if ok {
++				raw, rw, err := h.Hijack()
++				if err == nil {
++					conn = &regionHopHTTPBufferedConn{Conn: raw, reader: rw.Reader}
++				}
++			}
++		} else {
++			conn = hijack(responseWriter)
++		}
+ 		if conn == nil {
+ 			// hijack emits an alert notice
+ 			http.Error(responseWriter, "", http.StatusInternalServerError)
+@@ -677,6 +743,9 @@ func (proxy *HttpProxy) serve() {
+ 		Handler:   proxy,
+ 		ConnState: proxy.httpConnStateCallback,
+ 	}
++	if proxy.config.RegionHopHTTPManaged {
++		httpServer.ReadHeaderTimeout = 15 * time.Second
++	}
+ 	// Note: will be interrupted by listener.Close() call made by proxy.Close()
+ 	err := httpServer.Serve(proxy.listener)
+ 	// Can't check for the exact error that Close() will cause in Accept(),
+@@ -868,3 +937,11 @@ func rewriteM3U8(useUnixDomainSockets bool, localHTTPProxyIP string, localHTTPPr
+ 
+ 	return nil
+ }
++
++// Hijacking may leave the first tunneled bytes in net/http's reader.
++type regionHopHTTPBufferedConn struct {
++	net.Conn
++	reader *bufio.Reader
++}
++
++func (c *regionHopHTTPBufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+diff --git a/psiphon/regionhop_http_proxy_test.go b/psiphon/regionhop_http_proxy_test.go
+new file mode 100644
+index 0000000..ee75e43
+--- /dev/null
++++ b/psiphon/regionhop_http_proxy_test.go
+@@ -0,0 +1,110 @@
++//go:build linux || darwin || android
++
++package psiphon
++
++import (
++	"bufio"
++	"encoding/base64"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type regionHopHTTPTestTunneler struct {
++	directTunneler
++	directCalls atomic.Int32
++}
++
++func (t *regionHopHTTPTestTunneler) DirectDial(addr string) (net.Conn, error) {
++	t.directCalls.Add(1)
++	return nil, fmt.Errorf("direct dialing is forbidden in this test")
++}
++
++func TestRegionHopHTTPProxy(t *testing.T) {
++	for _, requireAuth := range []bool{false, true} {
++		t.Run(fmt.Sprint(requireAuth), func(t *testing.T) {
++			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Header.Get("Proxy-Authorization") != "" {
++					t.Error("proxy credential leaked to origin")
++				}
++				io.WriteString(w, "regionhop-http-fixture")
++			}))
++			defer origin.Close()
++			cfg := newCommittedUnixProxyConfig(t, "", "")
++			cfg.UseUnixDomainSockets = false
++			cfg.RegionHopHTTPManaged = true
++			cfg.RegionHopSocksAccess = "local"
++			if requireAuth {
++				cfg.RegionHopSocksUsername = "fixture-user"
++				cfg.RegionHopSocksPassword = "fixture-pass"
++			}
++			tunneler := &regionHopHTTPTestTunneler{}
++			proxy, err := NewHttpProxy(cfg, tunneler, "127.0.0.1")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer proxy.Close()
++			cred := "Basic " + base64.StdEncoding.EncodeToString([]byte("fixture-user:fixture-pass"))
++			request := func(method, target, authorization string, want int) {
++				t.Helper()
++				conn, err := net.DialTimeout("tcp", proxy.listener.Addr().String(), time.Second)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer conn.Close()
++				conn.SetDeadline(time.Now().Add(3 * time.Second))
++				fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n", method, target)
++				if authorization != "" {
++					fmt.Fprintf(conn, "Proxy-Authorization: %s\r\n", authorization)
++				}
++				fmt.Fprint(conn, "\r\n")
++				reader := bufio.NewReader(conn)
++				resp, err := http.ReadResponse(reader, &http.Request{Method: method})
++				if err != nil {
++					t.Fatal(err)
++				}
++				if resp.StatusCode != want {
++					t.Fatalf("status %d, want %d", resp.StatusCode, want)
++				}
++				if want == 200 && method == "CONNECT" {
++					fmt.Fprint(conn, "echo")
++					b := make([]byte, 4)
++					if _, err := io.ReadFull(reader, b); err != nil || string(b) != "echo" {
++						t.Fatal("CONNECT relay failed", err)
++					}
++					return
++				}
++				defer resp.Body.Close()
++				body, err := io.ReadAll(resp.Body)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if want == 200 && !strings.Contains(string(body), "regionhop-http-fixture") {
++					t.Fatal("HTTP forward failed")
++				}
++				if want == 407 && resp.Header.Get("Proxy-Authenticate") == "" {
++					t.Fatal("missing auth challenge")
++				}
++			}
++			if requireAuth {
++				request("GET", origin.URL, "", 407)
++				request("GET", origin.URL, "Basic Zm9vOmJhcg==", 407)
++				request("CONNECT", strings.TrimPrefix(origin.URL, "http://"), "", 407)
++			}
++			request("GET", origin.URL, cred, 200)
++			request("GET", "/direct/"+url.QueryEscape(origin.URL), cred, 400)
++			request("GET", "/tunneled/"+url.QueryEscape(origin.URL), cred, 400)
++			request("CONNECT", startEchoOrigin(t), cred, 200)
++			if tunneler.directCalls.Load() != 0 {
++				t.Fatal("direct relay invoked")
++			}
++		})
++	}
++}
+diff --git a/psiphon/regionhop_socks_policy.go b/psiphon/regionhop_socks_policy.go
+index 03bd8ac..ec2f60b 100644
+--- a/psiphon/regionhop_socks_policy.go
++++ b/psiphon/regionhop_socks_policy.go
+@@ -96,3 +96,23 @@ func regionHopAllowedPeer(ip net.IP, local *net.TCPAddr, prefixes []netip.Prefix
+ 	}
+ 	return false
+ }
++
++// The HTTP listener applies the same peer policy before accepting an HTTP
++// connection. Denied sockets never reach HTTP parsing or origin dialing.
++type regionHopPolicyListener struct {
++	net.Listener
++	allow func(net.Conn) bool
++}
++
++func (l *regionHopPolicyListener) Accept() (net.Conn, error) {
++	for {
++		c, err := l.Listener.Accept()
++		if err != nil {
++			return nil, err
++		}
++		if l.allow(c) {
++			return c, nil
++		}
++		c.Close()
++	}
++}

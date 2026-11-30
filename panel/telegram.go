@@ -469,19 +469,19 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 	case "d":
 		a.showDetail(c, name, "")
 	case "r":
-		if err := restartTunnel(name); err != nil {
+		if err := a.locationAction(name, "restart"); err != nil {
 			a.showDetail(c, name, "❌ "+html.EscapeString(err.Error()))
 			return
 		}
 		a.showDetail(c, name, "🔄 Restarting for a new IP. It reconnects in a few seconds: press Refresh.")
 	case "o":
-		if err := startTunnel(name); err != nil {
+		if err := a.locationAction(name, "start"); err != nil {
 			a.showDetail(c, name, "❌ "+html.EscapeString(err.Error()))
 			return
 		}
 		a.showDetail(c, name, "▶ Started.")
 	case "s":
-		if err := stopTunnel(name); err != nil {
+		if err := a.locationAction(name, "stop"); err != nil {
 			a.showDetail(c, name, "❌ "+html.EscapeString(err.Error()))
 			return
 		}
@@ -498,7 +498,10 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 		c.show("🗑 <b>Remove "+tgFlag(t.Region)+" "+html.EscapeString(name)+"?</b>\nThis stops it and deletes the location.",
 			tgKB([]tgBtn{{"🗑 Yes, remove", "X:" + name}, {"✖ Cancel", "d:" + name}}))
 	case "X":
-		a.removeLocation(name)
+		if err := a.locationAction(name, "remove"); err != nil {
+			a.showDetail(c, name, "❌ "+html.EscapeString(err.Error()))
+			return
+		}
 		c.show("🗑 Removed <b>"+html.EscapeString(name)+"</b>.", tgKB([]tgBtn{{"📋 Locations", "l"}, {"⬅ Menu", "m"}}))
 	}
 }
@@ -530,8 +533,10 @@ func probeNote(mode, name string) string {
 
 // ---- screens ----
 
-func locationInfo(name string) (Tunnel, bool) {
-	list, err := loadRegistry(registryPath)
+func locationInfo(name string) (Tunnel, bool) { return locationInfoAt(registryPath, name) }
+
+func locationInfoAt(path, name string) (Tunnel, bool) {
+	list, err := loadRegistry(path)
 	if err != nil {
 		return Tunnel{}, false
 	}
@@ -611,11 +616,11 @@ func (a *app) showList(c *tgCtx) {
 	var pair []tgBtn
 	for _, r := range rows {
 		t, _ := locationInfo(r.Name)
-		fmt.Fprintf(&sb, "\n%s %s <b>%s</b> · %s", statusIcon(r.StatusClass), tgFlag(t.Region), html.EscapeString(r.Name), html.EscapeString(r.Status))
+		fmt.Fprintf(&sb, "\n%s %s <b>%s</b> · %s", statusIcon(r.StatusClass), tgFlag(t.Region), html.EscapeString(t.label()), html.EscapeString(r.Status))
 		if r.ExitRegion != "" {
 			fmt.Fprintf(&sb, " · exit %s", html.EscapeString(r.ExitRegion))
 		}
-		pair = append(pair, tgBtn{statusIcon(r.StatusClass) + " " + tgFlag(t.Region) + " " + r.Name, "d:" + r.Name})
+		pair = append(pair, tgBtn{statusIcon(r.StatusClass) + " " + tgFlag(t.Region) + " " + t.label(), "d:" + r.Name})
 		if len(pair) == 2 {
 			kb = append(kb, pair)
 			pair = nil
@@ -647,12 +652,12 @@ func (a *app) showDetail(c *tgCtx, name, note string) {
 		label = regionLabel(t.Region)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s <b>%s</b> · %s\n", tgFlag(t.Region), html.EscapeString(name), html.EscapeString(label))
+	fmt.Fprintf(&sb, "%s <b>%s</b> · %s\n", tgFlag(t.Region), html.EscapeString(t.label()), html.EscapeString(label))
 	fmt.Fprintf(&sb, "%s %s", statusIcon(cur.StatusClass), html.EscapeString(capFirst(cur.Status)))
 	if cur.ExitRegion != "" {
 		fmt.Fprintf(&sb, " · exit %s", html.EscapeString(cur.ExitRegion))
 	}
-	fmt.Fprintf(&sb, "\n🔌 SOCKS <code>127.0.0.1:%d</code>", t.SocksPort)
+	fmt.Fprintf(&sb, "\n🔌 <code>%s</code>", html.EscapeString(t.bindingLabel()))
 	if note != "" {
 		sb.WriteString("\n\n" + note)
 	}
@@ -761,7 +766,7 @@ func (a *app) doRestartAll(c *tgCtx) {
 	go func() {
 		failed := 0
 		for i, r := range rows {
-			if err := restartTunnel(r.Name); err != nil {
+			if err := a.locationAction(r.Name, "restart"); err != nil {
 				failed++
 			}
 			if i < len(rows)-1 {
@@ -797,7 +802,7 @@ func (c *tgCtx) sendBackup() {
 		c.show("❌ "+html.EscapeString(err.Error()), nil)
 		return
 	}
-	if err := tgSendFile(c.token, c.chat, name, body, "💾 regionhop backup. It contains your Psiphon config, so keep it private."); err != nil {
+	if err := tgSendFile(c.token, c.chat, name, body, "💾 regionhop backup. It contains your Psiphon config and proxy credentials. Keep it private."); err != nil {
 		c.show("❌ "+html.EscapeString(err.Error()), nil)
 	}
 }

@@ -147,7 +147,7 @@ func TestManagedSocksProbeAuthentication(t *testing.T) {
 				_, err := server.Write([]byte{1, status})
 				result <- err
 			}()
-			err := negotiateSocks(ctx, client, socksEndpoint{Username: "u", Password: "p"})
+			err := negotiateSocks(ctx, client, proxyEndpoint{Username: "u", Password: "p"})
 			if (err == nil) != (scenario == "success") {
 				t.Fatal("incorrect authentication result")
 			}
