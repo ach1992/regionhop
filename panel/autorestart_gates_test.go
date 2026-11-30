@@ -167,7 +167,7 @@ func TestAllGatesTogetherMustAllPass(t *testing.T) {
 func TestStopsWhenTheLocationIsStoppedOrRemoved(t *testing.T) {
 	f := &fake{delays: []int{900}, stopAfter: 2}
 	n, verdict := restartUntilGood(autoRestartSettings{MaxLatencyMs: 200, MaxTries: 10}, f.deps())
-	if n != 2 || verdict != "stopped or removed meanwhile" {
+	if n != 2 || verdict != "stopped, removed or changed meanwhile" {
 		t.Fatalf("n=%d verdict=%q", n, verdict)
 	}
 }

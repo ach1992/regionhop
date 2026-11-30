@@ -196,7 +196,7 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 	log.Printf("auto-restart: restarted %d of %d covered locations", restarted, covered)
 }
 
-func (a *app) restartIfRunning(name string) bool {
+func (a *app) restartIfRunning(name string, expected proxyEndpoint) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, err := loadRegistry(registryPath)
@@ -206,7 +206,8 @@ func (a *app) restartIfRunning(name string) bool {
 	still := false
 	for _, t := range current {
 		if t.Name == name {
-			still = true
+			endpoint, err := t.endpoint()
+			still = err == nil && endpoint == expected
 			break
 		}
 	}
@@ -216,7 +217,7 @@ func (a *app) restartIfRunning(name string) bool {
 	if st := tunnelStatus(name); st != "active" && st != "activating" {
 		return false
 	}
-	if err := restartTunnel(name); err != nil {
+	if err := a.locations().action(name, "restart"); err != nil {
 		log.Printf("auto-restart: %s: %v", name, err)
 		return false
 	}

@@ -523,7 +523,10 @@ fetch_exact_source() {
 
 build_release_from_source() (
   local stage="$1"
+  # A systemd-launched root updater may have no HOME or GOPATH.
+  # Keep build state inside the private release stage, not the host's cache.
   export GOTOOLCHAIN=local CGO_ENABLED=0
+  export GOPATH="$stage/gopath" GOCACHE="$stage/gocache"
   ensure_go "$stage" || return 1
   fetch_exact_source https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "$PSIPHON_COMMIT" "$stage/psiphon" &&
     fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" || return 1
@@ -680,11 +683,9 @@ remove_healthcheck() {
   rm -f "$PREFIX/healthcheck.sh" "$PREFIX/data/health.json"
 }
 
-# Tells the admin about any location whose saved SOCKS port is also being
-# used by a different program (a 3x-ui panel/inbound, say). Existing
-# locations keep their ports -- other configs may point at them -- so this
-# only reports; the fix is to remove and re-add that location, which picks
-# a port nothing else is using.
+# Report managed port collisions with other processes without changing
+# their listeners or firewall rules. Existing ports stay assigned; the
+# operator can edit the location to choose another free port.
 warn_port_conflicts() {
   local plan name port access cidrs holder pid
   plan=$("$PREFIX/panel/psi-panel" -registry-plan "$REGISTRY") || return 1
@@ -798,7 +799,7 @@ ask_port_range() {
   [[ -t 0 ]] || return 0
   local ans lo hi
   echo
-  echo "SOCKS port range: each location gets one local port from this range."
+  echo "Automatic proxy port range: used for each enabled protocol with an automatic port."
   echo "Press Enter to use the default (19000-19999), or type your own, e.g. 30000-30999."
   while true; do
     read -rp "Port range [19000-19999]: " ans
@@ -1190,9 +1191,20 @@ wait_panel_ready() {
   return 1
 }
 
+remove_new_firewall_chain() {
+  local command="$1"
+  command -v "$command" >/dev/null || return 0
+  "$command" -w -S REGIONHOP-SOCKS >/dev/null 2>&1 || return 0
+  while "$command" -w -C INPUT -j REGIONHOP-SOCKS >/dev/null 2>&1; do
+    "$command" -w -D INPUT -j REGIONHOP-SOCKS || return 1
+  done
+  "$command" -w -F REGIONHOP-SOCKS && "$command" -w -X REGIONHOP-SOCKS
+}
+
 apply_release() {
   lock_update || return 1
   local tag="$1" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
+  local firewall4_present=0 firewall6_present=0
   local -a destinations
   SRC_DIR="$CHECKOUT_DIR"
   if [[ "v$(repo_version)" != "$tag" ]]; then
@@ -1212,6 +1224,8 @@ apply_release() {
   systemctl is-active --quiet psi-panel && panel_active=1
   systemctl is-active --quiet regionhop-upstream.service && upstream_active=1
   systemctl is-enabled --quiet regionhop-firewall.service && firewall_enabled=1
+  if command -v iptables >/dev/null && iptables -w -S REGIONHOP-SOCKS >/dev/null 2>&1; then firewall4_present=1; fi
+  if command -v ip6tables >/dev/null && ip6tables -w -S REGIONHOP-SOCKS >/dev/null 2>&1; then firewall6_present=1; fi
   if [[ "$panel_active" == 1 ]] && ! systemctl stop psi-panel; then
     rm -rf -- "$stage"
     return 1
@@ -1258,6 +1272,10 @@ apply_release() {
       if [[ -x "$ADMIN_DIR/sync-firewall.sh" ]]; then
         "$ADMIN_DIR/sync-firewall.sh" || recovery_failed=1
       fi
+      # Older installations did not own an IPv6 chain. Remove only chains
+      # created by this failed upgrade, without flushing other firewall rules.
+      if [[ "$firewall4_present" == 0 ]]; then remove_new_firewall_chain iptables || recovery_failed=1; fi
+      if [[ "$firewall6_present" == 0 ]]; then remove_new_firewall_chain ip6tables || recovery_failed=1; fi
       if [[ "$upstream_active" == 1 ]]; then
         systemctl restart regionhop-upstream.service || recovery_failed=1
       else

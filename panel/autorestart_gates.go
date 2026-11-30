@@ -61,7 +61,7 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 	}
 	for try := 1; try <= s.Tries(); try++ {
 		if !d.restart() {
-			return restarts, "stopped or removed meanwhile"
+			return restarts, "stopped, removed or changed meanwhile"
 		}
 		restarts++
 		if !s.hasGates() {
@@ -114,7 +114,7 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 
 func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
-		restart:   func() bool { return a.restartIfRunning(name) },
+		restart:   func() bool { return a.restartIfRunning(name, endpoint) },
 		connected: func() bool { return waitSocksUp(endpoint, reconnectTimeout) },
 		latency:   func() probeResult { return bestRealDelay(endpoint, s.MaxLatencyMs) },
 		exitIP:    func() string { return fetchExitIP(endpoint) },

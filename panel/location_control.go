@@ -27,7 +27,9 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
+		a.mu.Lock()
 		list, err := loadRegistry(a.locations().registry)
+		a.mu.Unlock()
 		if err != nil {
 			http.Error(w, "failed reading registry", 500)
 			return
