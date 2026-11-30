@@ -10,6 +10,11 @@ are produced from that patched tree.
   bypasses. Empty credentials retain upstream behavior. The focused Core
   tests use a loopback echo origin, not an actual Psiphon provider.
 
+- `0002-native-socks-access.patch`: independent native SOCKS binding and
+  peer IP access policy, without changing the upstream HTTP listener. Wildcard
+  binding tests run only inside an isolated network namespace. Panel and
+  firewall lifecycle acceptance must still be verified as a whole.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the

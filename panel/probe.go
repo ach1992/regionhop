@@ -33,14 +33,14 @@ const probeTargetHost = "example.com"
 
 const probeTimeout = 10 * time.Second
 
-// socks5Connect performs a minimal SOCKS5 CONNECT handshake (no auth, the
-// only mode Psiphon's local proxy speaks) through the proxy at socksAddr to
+// socks5Connect performs SOCKS5 CONNECT with the configured authentication
+// policy through the local endpoint to
 // host:port, returning the established connection. Written by hand instead
 // of pulling in a SOCKS client library — the CONNECT handshake is small
 // enough that a dependency isn't worth it for three read-only probe modes.
-func socks5Connect(ctx context.Context, socksAddr, host string, port int) (net.Conn, error) {
+func socks5Connect(ctx context.Context, endpoint socksEndpoint, host string, port int) (net.Conn, error) {
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", socksAddr)
+	conn, err := d.DialContext(ctx, "tcp", endpoint.Address)
 	if err != nil {
 		return nil, err
 	}
@@ -48,18 +48,9 @@ func socks5Connect(ctx context.Context, socksAddr, host string, port int) (net.C
 		conn.SetDeadline(dl)
 	}
 
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+	if err := negotiateSocks(ctx, conn, endpoint); err != nil {
 		conn.Close()
 		return nil, err
-	}
-	greetResp := make([]byte, 2)
-	if _, err := io.ReadFull(conn, greetResp); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if greetResp[0] != 0x05 || greetResp[1] != 0x00 {
-		conn.Close()
-		return nil, fmt.Errorf("SOCKS5 proxy rejected the no-auth handshake")
 	}
 
 	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
@@ -74,6 +65,10 @@ func socks5Connect(ctx context.Context, socksAddr, host string, port int) (net.C
 	if _, err := io.ReadFull(conn, head); err != nil {
 		conn.Close()
 		return nil, err
+	}
+	if head[0] != 5 || head[2] != 0 {
+		conn.Close()
+		return nil, fmt.Errorf("invalid SOCKS5 response")
 	}
 	if head[1] != 0x00 {
 		conn.Close()
@@ -103,14 +98,57 @@ func socks5Connect(ctx context.Context, socksAddr, host string, port int) (net.C
 	return conn, nil
 }
 
+// negotiateSocks also checks local listener authentication without needing
+// an active provider connection. Never silently downgrade authentication.
+func negotiateSocks(ctx context.Context, conn net.Conn, endpoint socksEndpoint) error {
+	if dl, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(dl); err != nil {
+			return err
+		}
+	}
+	method := byte(0)
+	if endpoint.Username != "" || endpoint.Password != "" {
+		if len(endpoint.Username) < 1 || len(endpoint.Username) > 255 || len(endpoint.Password) < 1 || len(endpoint.Password) > 255 {
+			return fmt.Errorf("invalid SOCKS5 credentials")
+		}
+		method = 2
+	}
+	if _, err := conn.Write([]byte{5, 1, method}); err != nil {
+		return err
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return err
+	}
+	if reply != [2]byte{5, method} {
+		return fmt.Errorf("SOCKS5 proxy rejected the configured authentication method")
+	}
+	if method == 2 {
+		req := []byte{1, byte(len(endpoint.Username))}
+		req = append(req, endpoint.Username...)
+		req = append(req, byte(len(endpoint.Password)))
+		req = append(req, endpoint.Password...)
+		if _, err := conn.Write(req); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, reply[:]); err != nil {
+			return err
+		}
+		if reply != [2]byte{1, 0} {
+			return fmt.Errorf("SOCKS5 authentication failed")
+		}
+	}
+	return nil
+}
+
 // probeTCP measures only the time to open a TCP connection through the
 // tunnel to the probe target — the cheapest, fastest check, good for a
 // quick "is this location's proxy alive at all" read.
-func probeTCP(socksAddr string) probeResult {
+func probeTCP(endpoint socksEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, socksAddr, probeTargetHost, 443)
+	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 443)
 	elapsed := time.Since(start)
 	if err != nil {
 		return probeResult{Error: err.Error()}
@@ -122,11 +160,11 @@ func probeTCP(socksAddr string) probeResult {
 // probeHTTP sends a real plain-HTTP GET through the tunnel and waits for a
 // response, measuring the full request/response round trip (not just the
 // connection setup).
-func probeHTTP(socksAddr string) probeResult {
+func probeHTTP(endpoint socksEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, socksAddr, probeTargetHost, 80)
+	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 80)
 	if err != nil {
 		return probeResult{Error: err.Error()}
 	}
@@ -149,11 +187,11 @@ func probeHTTP(socksAddr string) probeResult {
 // HTTPS through the tunnel — SOCKS handshake, TCP connect, and TLS
 // handshake together — the closest of the three modes to what a real user
 // would experience opening a page.
-func probeReal(socksAddr string) probeResult {
+func probeReal(endpoint socksEndpoint) probeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := socks5Connect(ctx, socksAddr, probeTargetHost, 443)
+	conn, err := socks5Connect(ctx, endpoint, probeTargetHost, 443)
 	if err != nil {
 		return probeResult{Error: err.Error()}
 	}
@@ -176,24 +214,24 @@ func probeReal(socksAddr string) probeResult {
 	return probeResult{OK: true, LatencyMs: int(elapsed.Milliseconds())}
 }
 
-func runProbe(mode, socksAddr string) probeResult {
+func runProbe(mode string, endpoint socksEndpoint) probeResult {
 	var r probeResult
 	switch mode {
 	case "tcp":
-		r = probeTCP(socksAddr)
+		r = probeTCP(endpoint)
 	case "http":
-		r = probeHTTP(socksAddr)
+		r = probeHTTP(endpoint)
 	case "real":
-		r = probeReal(socksAddr)
+		r = probeReal(endpoint)
 	case "google":
-		r = probeGoogle(socksAddr)
+		r = probeGoogle(endpoint)
 	default:
 		return probeResult{Error: "unknown probe mode"}
 	}
 	// Only after the latency has been measured, and never part of it: the
 	// lookup is an extra request, so it must not inflate the number above.
 	if r.OK {
-		r.IP = fetchExitIP(socksAddr)
+		r.IP = fetchExitIP(endpoint)
 	}
 	return r
 }
@@ -221,19 +259,19 @@ const ipLookupTimeout = 8 * time.Second
 // Returns "" if every service fails; the latency result stands without it.
 // Only a successfully parsed IP address is ever returned, because the text
 // comes from a third party and ends up on the dashboard.
-func fetchExitIP(socksAddr string) string {
+func fetchExitIP(endpoint socksEndpoint) string {
 	for _, t := range ipLookupTargets {
-		if ip := fetchExitIPFrom(socksAddr, t); ip != "" {
+		if ip := fetchExitIPFrom(endpoint, t); ip != "" {
 			return ip
 		}
 	}
 	return ""
 }
 
-func fetchExitIPFrom(socksAddr string, t ipLookupTarget) string {
+func fetchExitIPFrom(endpoint socksEndpoint, t ipLookupTarget) string {
 	ctx, cancel := context.WithTimeout(context.Background(), ipLookupTimeout)
 	defer cancel()
-	conn, err := socks5Connect(ctx, socksAddr, t.host, t.port)
+	conn, err := socks5Connect(ctx, endpoint, t.host, t.port)
 	if err != nil {
 		return ""
 	}
@@ -303,7 +341,7 @@ type geminiResult struct {
 // Only the first 64 KB is read (the real page is ~800 KB; a block page is a
 // few KB), and redirects are followed only within the same host, so nothing a
 // remote server says can make the panel dial somewhere else.
-func checkGemini(socksAddr string) geminiResult {
+func checkGemini(endpoint socksEndpoint) geminiResult {
 	ctx, cancel := context.WithTimeout(context.Background(), geminiTimeout)
 	defer cancel()
 	tr := &http.Transport{
@@ -316,7 +354,7 @@ func checkGemini(socksAddr string) geminiResult {
 			if err != nil {
 				return nil, err
 			}
-			return socks5Connect(ctx, socksAddr, host, port)
+			return socks5Connect(ctx, endpoint, host, port)
 		},
 		DisableKeepAlives: true,
 	}
@@ -422,8 +460,8 @@ func classifyGemini(status int, u *url.URL, location, csp, body string) (bool, s
 // probeGoogle is the dashboard's "Google" test: OK means the request got an
 // answer (so the exit IP can be looked up), Google says whether Gemini is
 // being served to that IP.
-func probeGoogle(socksAddr string) probeResult {
-	g := checkGemini(socksAddr)
+func probeGoogle(endpoint socksEndpoint) probeResult {
+	g := checkGemini(endpoint)
 	if !g.Reached {
 		return probeResult{Error: g.Reason, Google: "blocked", Detail: g.Reason}
 	}

@@ -23,7 +23,7 @@ const extraConfigPath = "/opt/psi-panel/data/extra-config.json"
 // have) — regionhop doesn't supply, validate the authenticity of, or know
 // the meaning of any of it. It's merged into the generated config, but
 // protected fields in writeTunnelConfig are applied after the merge and
-// always win: no pasted JSON can move a SOCKS port off loopback or off the
+// always win: no pasted JSON can override the managed access policy or the
 // port allocator's assignment.
 type psiphonCreds struct {
 	ConfigJSON       string
@@ -88,16 +88,27 @@ func validateExtraConfigJSON(s string) error {
 	if err := json.Unmarshal([]byte(s), &v); err != nil {
 		return fmt.Errorf("must be a JSON object: %w", err)
 	}
+	if v == nil {
+		return fmt.Errorf("must be a JSON object, not null")
+	}
 	return nil
 }
 
 // writeTunnelConfig renders the Psiphon JSON config for one tunnel instance:
 // the user's pasted config JSON merged with regionhop's own required and
 // protected fields. Protected fields are applied last and always win, so
-// pasted JSON can never move a SOCKS port off 127.0.0.1 or override the
+// pasted JSON can never change a managed SOCKS access policy or override the
 // port allocator's assignment — that guarantee doesn't depend on the
 // content of ConfigJSON at all.
 func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds) error {
+	if t.SocksPort < 1 || t.SocksPort > 65535 {
+		return fmt.Errorf("invalid assigned SOCKS port")
+	}
+	var err error
+	t, err = normalizeLocation(t, nil)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Join(dataDir, t.Name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -107,6 +118,9 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 	if strings.TrimSpace(creds.ConfigJSON) != "" {
 		if err := json.Unmarshal([]byte(creds.ConfigJSON), &cfg); err != nil {
 			return fmt.Errorf("invalid config JSON: %w", err)
+		}
+		if cfg == nil {
+			return fmt.Errorf("invalid config JSON: expected an object, not null")
 		}
 	}
 
@@ -133,10 +147,13 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		"ListenInterface":        "lo",
 		"DisableLocalSocksProxy": false,
 		"DataRootDirectory":      dir,
-		// Native authentication will be configured only by Location settings.
-		"RegionHopSocksUsername": "",
-		"RegionHopSocksPassword": "",
-		"UseUnixDomainSockets":   false,
+		// SOCKS authentication and network access are managed by Location settings.
+		"RegionHopSocksUsername":        t.SocksUsername,
+		"RegionHopSocksPassword":        t.SocksPassword,
+		"RegionHopSocksAccess":          t.Access,
+		"RegionHopSocksListenInterface": t.ListenInterface,
+		"RegionHopSocksAllowedCIDRs":    t.AllowedCIDRs,
+		"UseUnixDomainSockets":          false,
 	}
 	for key := range cfg {
 		for protectedKey := range protected {
@@ -155,7 +172,7 @@ func writeTunnelConfig(configsDir, dataDir string, t Tunnel, creds psiphonCreds)
 		return err
 	}
 	path := filepath.Join(configsDir, t.Name+".json")
-	return os.WriteFile(path, body, 0o600)
+	return writePrivateFile(path, body)
 }
 
 func setDefault(m map[string]any, key string, val any) {

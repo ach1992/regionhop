@@ -112,21 +112,21 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 	return true, ""
 }
 
-func (a *app) realGateDeps(name, socksAddr string, s autoRestartSettings) gateDeps {
+func (a *app) realGateDeps(name string, endpoint socksEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
 		restart:   func() bool { return a.restartIfRunning(name) },
-		connected: func() bool { return waitSocksUp(socksAddr, reconnectTimeout) },
-		latency:   func() probeResult { return bestRealDelay(socksAddr, s.MaxLatencyMs) },
-		exitIP:    func() string { return fetchExitIP(socksAddr) },
-		gemini:    func() geminiResult { return checkGemini(socksAddr) },
+		connected: func() bool { return waitSocksUp(endpoint, reconnectTimeout) },
+		latency:   func() probeResult { return bestRealDelay(endpoint, s.MaxLatencyMs) },
+		exitIP:    func() string { return fetchExitIP(endpoint) },
+		gemini:    func() geminiResult { return checkGemini(endpoint) },
 	}
 }
 
 // waitSocksUp polls until a connection through the location's proxy works.
-func waitSocksUp(socksAddr string, max time.Duration) bool {
+func waitSocksUp(endpoint socksEndpoint, max time.Duration) bool {
 	deadline := time.Now().Add(max)
 	for time.Now().Before(deadline) {
-		if probeTCP(socksAddr).OK {
+		if probeTCP(endpoint).OK {
 			return true
 		}
 		time.Sleep(3 * time.Second)
@@ -137,12 +137,12 @@ func waitSocksUp(socksAddr string, max time.Duration) bool {
 // bestRealDelay measures the real delay (with the exit IP), and measures once
 // more if the first sample failed or was over the limit, keeping the better
 // one: a single slow sample right after a reconnect shouldn't cost a restart.
-func bestRealDelay(socksAddr string, maxMs int) probeResult {
-	r := runProbe("real", socksAddr)
+func bestRealDelay(endpoint socksEndpoint, maxMs int) probeResult {
+	r := runProbe("real", endpoint)
 	if r.OK && r.LatencyMs <= maxMs {
 		return r
 	}
-	if r2 := runProbe("real", socksAddr); r2.OK && (!r.OK || r2.LatencyMs < r.LatencyMs) {
+	if r2 := runProbe("real", endpoint); r2.OK && (!r.OK || r2.LatencyMs < r.LatencyMs) {
 		return r2
 	}
 	return r

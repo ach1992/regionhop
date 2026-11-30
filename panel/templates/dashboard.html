@@ -38,7 +38,7 @@
         <div class="inline-form">
           <div class="field">
             <label for="name">{{t .Lang "add.name"}}</label>
-            <input id="name" type="text" name="name" placeholder="{{t .Lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9-]{1,30}">
+            <input id="name" type="text" name="name" placeholder="{{t .Lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9-]{0,61}">
           </div>
           <div class="field">
             <label for="region">{{t .Lang "add.region"}}</label>

@@ -5,24 +5,31 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 )
 
 // Tunnel is one location/region entry managed by the panel.
 type Tunnel struct {
-	Name      string `json:"name"`
-	Region    string `json:"region"`
-	SocksPort int    `json:"socks_port"`
+	Name            string   `json:"name"`
+	Region          string   `json:"region"`
+	SocksPort       int      `json:"socks_port"`
+	Access          string   `json:"network_access,omitempty"`
+	ListenInterface string   `json:"listen_interface,omitempty"`
+	AllowedCIDRs    []string `json:"allowed_cidrs,omitempty"`
+	AuthRequired    bool     `json:"auth_required,omitempty"`
+	SocksUsername   string   `json:"socks_username,omitempty"`
+	SocksPassword   string   `json:"socks_password,omitempty"`
 }
 
-var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,30}$`)
+// Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.
+var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,61}$`)
 
 func validName(name string) bool {
 	return namePattern.MatchString(name)
 }
 
-// regionCodes are the ISO-3166-1 alpha-2 codes Psiphon accepts as EgressRegion.
-// Keep this allowlist so arbitrary strings can't be injected into the config.
+// regionCodes are common choices, not a provider capability allowlist.
 var regionCodes = map[string]string{
 	"":   "Any (no preference)",
 	"AT": "Austria",
@@ -90,11 +97,24 @@ func saveRegistry(path string, list []Tunnel) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	return writePrivateFile(path, b)
+}
+
+// Write atomically with a private mode even when replacing an older file.
+func writePrivateFile(path string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".regionhop-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err = f.Write(body); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func findFreePort(existing []Tunnel, base, max int) (int, error) {

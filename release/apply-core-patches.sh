@@ -6,6 +6,7 @@ source "$release_dir/dependencies.env"
 core=${1:?usage: apply-core-patches.sh CORE_CHECKOUT}
 test "$(git -C "$core" rev-parse HEAD)" = "$PSIPHON_COMMIT"
 test -z "$(git -C "$core" status --porcelain)"
-patch="$release_dir/core-patches/0001-native-socks-auth.patch"
-git -C "$core" apply --check "$patch"
-git -C "$core" apply --index "$patch"
+for patch in "$release_dir"/core-patches/*.patch; do
+  git -C "$core" apply --check "$patch"
+  git -C "$core" apply --index "$patch"
+done

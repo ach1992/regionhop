@@ -181,7 +181,12 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 			continue
 		}
 		covered++
-		n, verdict := restartUntilGood(s, a.realGateDeps(t.Name, fmt.Sprintf("127.0.0.1:%d", t.SocksPort), s))
+		endpoint, err := t.endpoint()
+		if err != nil {
+			log.Printf("auto-restart: %s: %v", t.Name, err)
+			continue
+		}
+		n, verdict := restartUntilGood(s, a.realGateDeps(t.Name, endpoint, s))
 		logGateOutcome(t.Name, n, verdict)
 		if n > 0 {
 			restarted++

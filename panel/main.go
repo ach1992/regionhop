@@ -447,6 +447,9 @@ func regionLabel(code string) string {
 	if l, ok := regionCodes[code]; ok && code != "" {
 		return code + " - " + l
 	}
+	if code != "" {
+		return code
+	}
 	return "Any"
 }
 
@@ -470,10 +473,11 @@ func (a *app) handleAdd(w http.ResponseWriter, r *http.Request) {
 // and the Telegram bot.
 func (a *app) addLocation(name, region string) (int, error) {
 	if !validName(name) {
-		return 400, fmt.Errorf("invalid name: use lowercase letters, digits, hyphens (2-31 chars)")
+		return 400, fmt.Errorf("invalid name: use lowercase letters, digits, hyphens (1-62 chars)")
 	}
-	if _, ok := regionCodes[region]; !ok {
-		return 400, fmt.Errorf("invalid region")
+	region = strings.ToUpper(strings.TrimSpace(region))
+	if !validRegion(region) {
+		return 400, fmt.Errorf("region must be Any or a two-letter region code")
 	}
 
 	a.mu.Lock()
@@ -626,11 +630,15 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		var port int
+		var endpoint socksEndpoint
 		found := false
 		for _, t := range list {
 			if t.Name == name {
-				port = t.SocksPort
+				endpoint, err = t.endpoint()
+				if err != nil {
+					http.Error(w, err.Error(), 400)
+					return
+				}
 				found = true
 				break
 			}
@@ -639,7 +647,7 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		result := runProbe(mode, fmt.Sprintf("127.0.0.1:%d", port))
+		result := runProbe(mode, endpoint)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 		return

@@ -508,7 +508,11 @@ func probeNote(mode, name string) string {
 	if !ok {
 		return ""
 	}
-	r := runProbe(mode, fmt.Sprintf("127.0.0.1:%d", t.SocksPort))
+	endpoint, err := t.endpoint()
+	if err != nil {
+		return html.EscapeString(err.Error())
+	}
+	r := runProbe(mode, endpoint)
 	ip := ""
 	if r.IP != "" {
 		ip = " · exit IP <code>" + html.EscapeString(r.IP) + "</code>"
@@ -640,7 +644,7 @@ func (a *app) showDetail(c *tgCtx, name, note string) {
 	}
 	label := "Any region"
 	if t.Region != "" {
-		label = regionCodes[t.Region]
+		label = regionLabel(t.Region)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s <b>%s</b> · %s\n", tgFlag(t.Region), html.EscapeString(name), html.EscapeString(label))
@@ -696,21 +700,20 @@ func autoName(code string) string {
 		base = "any"
 	}
 	name := base
-	for i := 2; i < 100; i++ {
+	for i := 2; ; i++ {
 		if _, taken := locationInfo(name); !taken {
 			return name
 		}
 		name = fmt.Sprintf("%s-%d", base, i)
 	}
-	return name
 }
 
 func regionOf(arg string) (code string, ok bool) {
 	if arg == "ANY" {
 		return "", true
 	}
-	_, ok = regionCodes[arg]
-	return arg, ok && arg != ""
+	arg = strings.ToUpper(strings.TrimSpace(arg))
+	return arg, validRegion(arg) && arg != ""
 }
 
 func (a *app) showAddConfirm(c *tgCtx, arg string) {
@@ -721,7 +724,7 @@ func (a *app) showAddConfirm(c *tgCtx, arg string) {
 	}
 	label := "Any region"
 	if code != "" {
-		label = regionCodes[code]
+		label = regionLabel(code)
 	}
 	c.show(fmt.Sprintf("➕ <b>Add a location</b>\n%s <b>%s</b>\nName: <code>%s</code>\n\n<i>Want another name? Use /add name %s</i>",
 		tgFlag(code), html.EscapeString(label), autoName(arg), html.EscapeString(arg)),

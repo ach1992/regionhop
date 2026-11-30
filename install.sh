@@ -209,7 +209,7 @@ SUDOERS_FILE=/etc/sudoers.d/regionhop-psipanel
 
 names=()
 if [[ -f "$REGISTRY" ]]; then
-  while IFS= read -r n; do names+=("$n"); done < <(grep -oP '"name"\s*:\s*"\K[a-z0-9][a-z0-9-]{1,30}(?=")' "$REGISTRY")
+  while IFS= read -r n; do names+=("$n"); done < <(grep -oP '"name"\s*:\s*"\K[a-z0-9][a-z0-9-]{0,61}(?=")' "$REGISTRY")
 fi
 # sudoers doesn't allow an empty Cmnd_Alias; "_none_" contains characters
 # validName() never allows in a real location name, so it can never

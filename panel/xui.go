@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -186,32 +187,41 @@ func xuiGetConfig(s *xuiSettings) (map[string]json.RawMessage, string, error) {
 
 func xuiTag(name string) string { return xuiTagPrefix + name }
 
-func xuiOutbound(name string, port int) json.RawMessage {
+// Build the same SOCKS endpoint used by probes, including credentials when
+// required. The current Xray flat SOCKS client schema supports user/pass.
+func xuiOutbound(name string, endpoint socksEndpoint) json.RawMessage {
+	host, portStr, _ := net.SplitHostPort(endpoint.Address)
+	port, _ := strconv.Atoi(portStr)
+	settings := map[string]any{"address": host, "port": port}
+	if endpoint.Username != "" {
+		settings["user"], settings["pass"] = endpoint.Username, endpoint.Password
+	}
 	b, _ := json.Marshal(map[string]any{
-		"tag":      xuiTag(name),
-		"protocol": "socks",
-		"settings": map[string]any{"address": "127.0.0.1", "port": port},
+		"tag": xuiTag(name), "protocol": "socks", "settings": settings,
 	})
 	return b
 }
 
-func outboundMatches(raw json.RawMessage, port int) bool {
+func outboundMatches(raw json.RawMessage, endpoint socksEndpoint) bool {
 	var o struct {
 		Protocol string `json:"protocol"`
 		Settings struct {
 			Address string `json:"address"`
 			Port    int    `json:"port"`
+			User    string `json:"user"`
+			Pass    string `json:"pass"`
 		} `json:"settings"`
 	}
 	return json.Unmarshal(raw, &o) == nil && o.Protocol == "socks" &&
-		o.Settings.Address == "127.0.0.1" && o.Settings.Port == port
+		net.JoinHostPort(o.Settings.Address, strconv.Itoa(o.Settings.Port)) == endpoint.Address &&
+		o.Settings.User == endpoint.Username && o.Settings.Pass == endpoint.Password
 }
 
 // mergeOutbounds returns outbounds with exactly one "regionhop-*" entry per
-// wanted location (name -> port): missing ones are appended (never inserted
+// wanted location (name -> local endpoint): missing ones are appended (never inserted
 // first, since the first outbound is Xray's default route), wrong ones
 // replaced, stale ones dropped. Everything else is kept untouched.
-func mergeOutbounds(existing []json.RawMessage, want map[string]int) ([]json.RawMessage, bool) {
+func mergeOutbounds(existing []json.RawMessage, want map[string]socksEndpoint) ([]json.RawMessage, bool) {
 	out := make([]json.RawMessage, 0, len(existing)+len(want))
 	have := map[string]bool{}
 	changed := false
@@ -225,22 +235,22 @@ func mergeOutbounds(existing []json.RawMessage, want map[string]int) ([]json.Raw
 			continue
 		}
 		name := strings.TrimPrefix(o.Tag, xuiTagPrefix)
-		port, ok := want[name]
+		endpoint, ok := want[name]
 		switch {
 		case !ok || have[name]:
 			changed = true // stale or duplicate
-		case outboundMatches(raw, port):
+		case outboundMatches(raw, endpoint):
 			have[name] = true
 			out = append(out, raw)
 		default:
 			have[name] = true
-			out = append(out, xuiOutbound(name, port))
+			out = append(out, xuiOutbound(name, endpoint))
 			changed = true
 		}
 	}
-	for name, port := range want {
+	for name, endpoint := range want {
 		if !have[name] {
-			out = append(out, xuiOutbound(name, port))
+			out = append(out, xuiOutbound(name, endpoint))
 			changed = true
 		}
 	}
@@ -249,7 +259,7 @@ func mergeOutbounds(existing []json.RawMessage, want map[string]int) ([]json.Raw
 
 // xuiApply makes 3x-ui's outbounds match want. It writes only when something
 // differs, because saving restarts 3x-ui's Xray.
-func xuiApply(s *xuiSettings, want map[string]int) (bool, error) {
+func xuiApply(s *xuiSettings, want map[string]socksEndpoint) (bool, error) {
 	cfg, testURL, err := xuiGetConfig(s)
 	if err != nil {
 		return false, err
@@ -276,7 +286,16 @@ func xuiApply(s *xuiSettings, want map[string]int) (bool, error) {
 		form.Set("outboundTestUrl", testURL)
 	}
 	if _, err := xuiCall(s, "/panel/api/xray/update", form); err != nil {
-		return false, err
+		msg := err.Error()
+		for _, endpoint := range want {
+			if endpoint.Password == "" {
+				continue
+			}
+			msg = strings.ReplaceAll(msg, endpoint.Password, "[redacted]")
+			encoded, _ := json.Marshal(endpoint.Password)
+			msg = strings.ReplaceAll(msg, string(encoded[1:len(encoded)-1]), "[redacted]")
+		}
+		return false, fmt.Errorf("%s", msg)
 	}
 	return true, nil
 }
@@ -302,9 +321,13 @@ func xuiSync() (changed bool, err error) {
 	if lerr != nil {
 		return false, lerr
 	}
-	want := make(map[string]int, len(list))
+	want := make(map[string]socksEndpoint, len(list))
 	for _, t := range list {
-		want[t.Name] = t.SocksPort
+		endpoint, endpointErr := t.endpoint()
+		if endpointErr != nil {
+			return false, fmt.Errorf("location %s: %w", t.Name, endpointErr)
+		}
+		want[t.Name] = endpoint
 	}
 	return xuiApply(&s, want)
 }
