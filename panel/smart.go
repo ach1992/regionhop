@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,14 +27,10 @@ type smartDue struct {
 }
 
 func (a *app) smartTick(now time.Time) {
-	if !a.throughputMu.TryLock() {
-		return
-	}
 	a.mu.Lock()
 	list, err := loadRegistry(a.locations().registry)
 	if err != nil {
 		a.mu.Unlock()
-		a.throughputMu.Unlock()
 		log.Printf("smart optimization: cannot read registry")
 		return
 	}
@@ -54,7 +51,7 @@ func (a *app) smartTick(now time.Time) {
 			entry = smartDue{*t.Smart, now.Add(t.Smart.Interval())}
 			a.smartSchedule[t.Name] = entry
 		}
-		if !entry.at.After(now) && (name == "" || entry.at.Before(earliest) || (entry.at.Equal(earliest) && t.Name < name)) {
+		if a.smartActive[t.Name] == nil && !entry.at.After(now) && (name == "" || entry.at.Before(earliest) || (entry.at.Equal(earliest) && t.Name < name)) {
 			name, earliest = t.Name, entry.at
 		}
 	}
@@ -65,44 +62,60 @@ func (a *app) smartTick(now time.Time) {
 	}
 	if name == "" {
 		a.mu.Unlock()
-		a.throughputMu.Unlock()
 		return
 	}
 	entry := a.smartSchedule[name]
+	due := entry
 	entry.at = now.Add(entry.settings.Interval())
 	a.smartSchedule[name] = entry
 	e, err := a.diagnosticEndpointLocked(name)
 	path := filepath.Join(a.locations().data, name, "quality.sock")
-	if err != nil || !e.guard.expected.tunnelOnly {
+	if err != nil || !e.guard.expected.tunnelOnly || e.guard.expected.leaseDir == "" {
 		a.mu.Unlock()
-		a.throughputMu.Unlock()
 		if err == nil {
-			log.Printf("smart optimization %s: native tunnel-only route not verified", name)
+			log.Printf("smart optimization %s: native tunnel-only route or diagnostic ownership directory not verified", name)
 		}
 		return
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		a.mu.Unlock()
-		a.throughputMu.Unlock()
 		log.Printf("smart optimization %s: cannot generate check identity", name)
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	budget := e.guard.expected.budget
+	if err := budget.Validate(); err != nil {
+		a.mu.Unlock()
+		log.Printf("smart optimization %s: invalid installed diagnostic budget", name)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget.CheckTimeout())
 	op := &smartOperation{id: hex.EncodeToString(nonce[:]), name: name, path: path, guard: e.guard, ctx: ctx, cancel: cancel}
-	a.smartActive = op
+	if a.smartActive == nil {
+		a.smartActive = map[string]*smartOperation{}
+	}
+	a.smartActive[name] = op
 	a.mu.Unlock()
 	go func() {
 		defer func() {
 			cancel()
 			a.mu.Lock()
-			if a.smartActive == op {
-				a.smartActive = nil
+			if a.smartActive[name] == op {
+				delete(a.smartActive, name)
 			}
 			a.mu.Unlock()
-			a.throughputMu.Unlock()
 		}()
 		report, err := a.requestSmartCheck(op)
+		if errors.Is(err, quality.ErrDiagnosticCapacity) {
+			// Keep a due location due when native capacity is occupied.
+			// The ordinary scheduler tick retries, without an idle polling loop.
+			a.mu.Lock()
+			if a.smartSchedule[name] == entry {
+				a.smartSchedule[name] = due
+			}
+			a.mu.Unlock()
+			return
+		}
 		if err != nil {
 			log.Printf("smart optimization %s: %v", name, err)
 			return
@@ -189,8 +202,8 @@ func exchangeSmart(ctx context.Context, c net.Conn, id, method, action string) (
 	return resp.StatusCode, body, nil
 }
 
-// The normal operation budget is enforced in Core. Wait for its actual
-// completion response; an interrupted HTTP exchange is NOT an idle proof.
+// Both peers enforce the installed operation budget. The native service,
+// not the panel HTTP wait, owns bulk and cleanup leases.
 func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 	a.mu.Lock()
 	if op.ctx.Err() != nil || !op.guard.currentLocked() {
@@ -210,8 +223,11 @@ func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 	}
 	status, body, err := exchangeSmart(op.ctx, c, op.id, http.MethodPost, "check")
 	if err != nil || status != http.StatusOK || !json.Valid(body) {
-		a.awaitSmartIdle(op)
-		return "", fmt.Errorf("native quality check interrupted or failed (HTTP %d)", status)
+		a.cancelSmartInstance(op)
+		if err := op.ctx.Err(); err != nil {
+			return "", fmt.Errorf("native quality check interrupted: %w", err)
+		}
+		return "", fmt.Errorf("native quality check failed (HTTP %d)", status)
 	}
 	var report struct {
 		Outcome            string `json:"outcome"`
@@ -222,13 +238,11 @@ func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 		Unmet              []quality.Direction `json:"unmet_targets,omitempty"`
 	}
 	if json.Unmarshal(body, &report) != nil || report.Outcome == "" {
-		a.awaitSmartIdle(op)
+		a.cancelSmartInstance(op)
 		return "", fmt.Errorf("invalid native quality report")
 	}
-	// A previous panel incarnation may have submitted an operation.
-	// Do not release the slot on an ambiguous busy result.
-	if report.Outcome == "busy or canceled" {
-		a.awaitSmartIdle(op)
+	if report.Outcome == "diagnostic capacity busy" {
+		return "", quality.ErrDiagnosticCapacity
 	}
 	safe, err := json.Marshal(report)
 	return string(safe), err
@@ -238,8 +252,8 @@ func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 // serializes with the promotion commit; then the normal service lifecycle
 // may proceed without waiting on an uninterruptible SSH open.
 func (a *app) cancelSmartLocked(name string) {
-	op := a.smartActive
-	if op == nil || op.name != name {
+	op := a.smartActive[name]
+	if op == nil {
 		return
 	}
 	op.cancel()
@@ -257,7 +271,7 @@ func (a *app) cancelSmartLocked(name string) {
 		}
 	}
 	if err != nil {
-		log.Printf("smart optimization %s: native cancel not acknowledged; reconciling original service", name)
+		log.Printf("smart optimization %s: native cancel not acknowledged; native service retains diagnostic ownership", name)
 	}
 }
 
@@ -284,38 +298,27 @@ func (a *app) dialSmartInstanceLocked(ctx context.Context, op *smartOperation) (
 	return c, nil
 }
 
-func (a *app) awaitSmartIdle(op *smartOperation) {
-	// Keep the shared diagnostic slot until the exact old process is gone
-	// or has acknowledged cancellation and actual cleanup. No user proxy
-	// traffic is restricted while waiting.
-	log.Printf("smart optimization %s: awaiting native operation cleanup", op.name)
-	for {
-		a.mu.Lock()
-		same, known := a.smartInstanceLocked(op)
-		if known && !same {
-			a.mu.Unlock()
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if same {
-			c, err := a.dialSmartInstanceLocked(ctx, op)
-			if err == nil {
-				status, _, err := exchangeSmart(ctx, c, op.id, http.MethodPost, "cancel")
-				if err == nil && status == http.StatusNoContent {
-					c, err = a.dialSmartInstanceLocked(ctx, op)
-					if err == nil {
-						status, _, err = exchangeSmart(ctx, c, op.id, http.MethodGet, "idle")
-						if err == nil && status == http.StatusNoContent {
-							cancel()
-							a.mu.Unlock()
-							return
-						}
-					}
-				}
-			}
-		}
-		cancel()
+// An interrupted exchange warrants one bounded, identity-specific cancel.
+// Native ownership is not inferred from an HTTP response or a panel restart.
+func (a *app) cancelSmartInstance(op *smartOperation) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	a.mu.Lock()
+	same, known := a.smartInstanceLocked(op)
+	if !known || !same {
 		a.mu.Unlock()
-		time.Sleep(time.Second)
+		return
+	}
+	c, err := a.dialSmartInstanceLocked(ctx, op)
+	a.mu.Unlock()
+	if err == nil {
+		var status int
+		status, _, err = exchangeSmart(ctx, c, op.id, http.MethodPost, "cancel")
+		if err == nil && status != http.StatusNoContent {
+			err = fmt.Errorf("cancel HTTP %d", status)
+		}
+	}
+	if err != nil {
+		log.Printf("smart optimization %s: cancellation not acknowledged; native service retains diagnostic ownership", op.name)
 	}
 }

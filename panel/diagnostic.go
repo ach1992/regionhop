@@ -134,6 +134,8 @@ type diagnosticSnapshot struct {
 	spec       [32]byte
 	runtime    serviceRuntime
 	tunnelOnly bool
+	budget     quality.Budget
+	leaseDir   string
 }
 
 type diagnosticGuard struct {
@@ -173,7 +175,8 @@ func (a *app) diagnosticSnapshotLocked(name string) (proxyEndpoint, diagnosticSn
 	// A registry/config mismatch must never turn the stored password
 	// into a probe of some other protocol or endpoint.
 	var cfg struct {
-		EgressRegion                                                                     string
+		EgressRegion, DataRootDirectory                                                  string
+		RegionHopQualityBudget                                                           *quality.Budget
 		SplitTunnelOwnRegion, EnableLightProxyFallback, EnableLightProxy, DisableTunnels bool
 		SplitTunnelRegions                                                               []string
 		LocalSocksProxyPort, LocalHttpProxyPort                                          int
@@ -198,7 +201,15 @@ func (a *app) diagnosticSnapshotLocked(name string) (proxyEndpoint, diagnosticSn
 	if !state.live() {
 		return e, empty, fmt.Errorf("location service is not running")
 	}
-	return e, diagnosticSnapshot{spec: digest, runtime: state, tunnelOnly: !cfg.SplitTunnelOwnRegion && len(cfg.SplitTunnelRegions) == 0 && !cfg.EnableLightProxyFallback && !cfg.EnableLightProxy && !cfg.DisableTunnels}, nil
+	budget := quality.DefaultBudget()
+	if cfg.RegionHopQualityBudget != nil {
+		budget = *cfg.RegionHopQualityBudget
+	}
+	leaseDir := ""
+	if filepath.Clean(cfg.DataRootDirectory) == filepath.Join(m.data, name) {
+		leaseDir = filepath.Join(m.data, name)
+	}
+	return e, diagnosticSnapshot{spec: digest, runtime: state, budget: budget, leaseDir: leaseDir, tunnelOnly: !cfg.SplitTunnelOwnRegion && len(cfg.SplitTunnelRegions) == 0 && !cfg.EnableLightProxyFallback && !cfg.EnableLightProxy && !cfg.DisableTunnels}, nil
 }
 func (a *app) diagnosticEndpoint(name string) (proxyEndpoint, error) {
 	a.mu.Lock()

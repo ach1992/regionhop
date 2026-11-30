@@ -89,9 +89,8 @@ func coreVersion() string {
 
 type app struct {
 	mu                sync.Mutex
-	throughputMu      sync.Mutex
 	smartSchedule     map[string]smartDue
-	smartActive       *smartOperation
+	smartActive       map[string]*smartOperation
 	sessions          *sessionStore
 	adminHash         string
 	creds             psiphonCreds

@@ -144,10 +144,10 @@ index 3aa858e..1416ef1 100644
  		// See comment in RecordClientEvent.
 diff --git a/psiphon/regionhop_smart.go b/psiphon/regionhop_smart.go
 new file mode 100644
-index 0000000..910aad5
+index 0000000..2a34bcb
 --- /dev/null
 +++ b/psiphon/regionhop_smart.go
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,792 @@
 +// RegionHop quality optimization uses the native establishment pipeline and
 +// exact authenticated tunnel channels. It never introduces another listener
 +// for user traffic, another profile, or an untunneled fallback.
@@ -165,6 +165,7 @@ index 0000000..910aad5
 +	"path/filepath"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
 +	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
@@ -180,14 +181,56 @@ index 0000000..910aad5
 +	cancel context.CancelFunc
 +	// Explicit operator cancellation and promotion serialize on this
 +	// lock. The request identity is never reused across operations.
-+	mu    sync.Mutex
-+	reply chan regionHopQualityReport
++	mu             sync.Mutex
++	reply          chan regionHopQualityReport
++	lease          *quality.DiagnosticLease
++	cleanupPending atomic.Bool
 +}
 +
 +func (r *regionHopCheck) stop() {
 +	r.mu.Lock()
 +	r.cancel()
 +	r.mu.Unlock()
++}
++
++// Track the actual SSH opens independently from the payload callers.
++// A canceled open may remain on a healthy multiplexed connection until
++// its peer replies or the connection naturally closes.
++type regionHopPendingOpens struct {
++	sync.WaitGroup
++	count     atomic.Int32
++	abandoned atomic.Bool
++}
++
++func (p *regionHopPendingOpens) begin() {
++	p.Add(1)
++	p.count.Add(1)
++}
++func (p *regionHopPendingOpens) end() {
++	p.count.Add(-1)
++	p.Done()
++}
++
++// Called only after the measurement has returned and its admitted dials
++// and payload connections have been closed. Cancel the request before
++// releasing bulk capacity; no later measurement/promotion can use it.
++// The actual open(s) still own the affected location until late disposal.
++func (p *regionHopPendingOpens) unresolved() bool {
++	return p.abandoned.Load() && p.count.Load() > 0
++}
++
++func (r *regionHopCheck) waitOpens(p *regionHopPendingOpens) {
++	if p.unresolved() {
++		r.stop()
++		r.cleanupPending.Store(true)
++		r.lease.ReleaseBulk()
++		NoticeWarning("RegionHop quality: payload stopped; native channel cleanup pending (working route retained)")
++		p.Wait()
++		r.cleanupPending.Store(false)
++		NoticeInfo("RegionHop quality: pending native channel cleanup completed")
++		return
++	}
++	p.Wait()
 +}
 +
 +type regionHopQualityReport struct {
@@ -302,9 +345,9 @@ index 0000000..910aad5
 +	}
 +}
 +
-+// The panel holds its diagnostic slot until a result or a confirmed idle
-+// response from the same service incarnation. Cancel is idempotent and
-+// prevents a late-arriving request with the same identity from being armed.
++// The actual native operation owns kernel-backed bulk and location leases.
++// HTTP cancellation and panel restart cannot release either prematurely.
++// Cancel is idempotent and prevents a late request with the same identity.
 +func (s *regionHopSmart) control(w http.ResponseWriter, r *http.Request) {
 +	if r.Method == http.MethodGet && r.URL.Path == "/idle" {
 +		s.controlMu.Lock()
@@ -338,13 +381,33 @@ index 0000000..910aad5
 +		return
 +	}
 +	if s.activeCheck != nil || s.lastCanceled == id || r.Context().Err() != nil {
++		outcome := "busy or canceled"
++		if s.activeCheck != nil && s.activeCheck.cleanupPending.Load() {
++			outcome = "native diagnostic cleanup pending; retained"
++		}
 +		s.controlMu.Unlock()
 +		w.Header().Set("Content-Type", "application/json")
-+		_ = json.NewEncoder(w).Encode(regionHopQualityReport{Outcome: "busy or canceled"})
++		_ = json.NewEncoder(w).Encode(regionHopQualityReport{Outcome: outcome})
++		return
++	}
++	lease, err := quality.TryDiagnosticLease(s.controller.config.DataRootDirectory)
++	if err != nil {
++		s.controlMu.Unlock()
++		outcome := "diagnostic ownership unavailable; retained"
++		switch {
++		case errors.Is(err, quality.ErrDiagnosticCapacity):
++			outcome = "diagnostic capacity busy"
++		case errors.Is(err, quality.ErrDiagnosticLocation):
++			outcome = "location diagnostic active or cleanup pending; retained"
++		default:
++			NoticeWarning("RegionHop quality: cannot acquire diagnostic ownership: %v", err)
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(regionHopQualityReport{Outcome: outcome})
 +		return
 +	}
 +	ctx, cancel := context.WithTimeout(r.Context(), s.budget.CheckTimeout())
-+	req := &regionHopCheck{id: id, ctx: ctx, cancel: cancel, reply: make(chan regionHopQualityReport, 1)}
++	req := &regionHopCheck{id: id, ctx: ctx, cancel: cancel, reply: make(chan regionHopQualityReport, 1), lease: lease}
 +	s.activeCheck = req
 +	s.controlMu.Unlock()
 +	defer func() {
@@ -353,6 +416,7 @@ index 0000000..910aad5
 +		if s.activeCheck == req {
 +			s.activeCheck = nil
 +		}
++		lease.Close()
 +		s.controlMu.Unlock()
 +	}()
 +	select {
@@ -411,9 +475,9 @@ index 0000000..910aad5
 +	s.launch(true)
 +}
 +
-+func (s *regionHopSmart) measure(ctx context.Context, t *Tunnel) quality.Pair {
-+	var pending sync.WaitGroup
-+	defer pending.Wait()
++func (s *regionHopSmart) measure(ctx context.Context, req *regionHopCheck, t *Tunnel) quality.Pair {
++	var pending regionHopPendingOpens
++	defer req.waitOpens(&pending)
 +	dial := func(ctx context.Context, addr string) (net.Conn, error) {
 +		if err := ctx.Err(); err != nil {
 +			return nil, err
@@ -440,12 +504,12 @@ index 0000000..910aad5
 +	latencyBudget.DownloadBytes = 1
 +	latencyBudget.AggregateFlows = 1
 +	latency := quality.Measure(ctx, latencyBudget, quality.Mode{Direction: quality.Download}, dial)
-+	if !latency.OK {
++	if !latency.OK || pending.unresolved() {
 +		return p
 +	}
 +	p.LatencyMs = latency.DurationMs
 +	p.Download = quality.Measure(ctx, b, quality.Mode{Direction: quality.Download}, dial)
-+	if !p.Download.OK {
++	if !p.Download.OK || pending.unresolved() {
 +		return p
 +	}
 +	p.Upload = quality.Measure(ctx, b, quality.Mode{Direction: quality.Upload}, dial)
@@ -460,17 +524,17 @@ index 0000000..910aad5
 +		defer s.workers.Done()
 +		r := regionHopMeasured{request: req, initial: initial}
 +		if initial {
-+			r.current = s.measure(ctx, old)
++			r.current = s.measure(ctx, req, old)
 +		} else {
 +			r.current = baseline
-+			r.candidate = s.measure(ctx, next)
-+			if s.settings.Prefer(r.current, r.candidate) {
-+				current := s.measure(ctx, old)
++			r.candidate = s.measure(ctx, req, next)
++			if ctx.Err() == nil && s.settings.Prefer(r.current, r.candidate) {
++				current := s.measure(ctx, req, old)
 +				r.repeatCurrent = &current
 +				// A healthy or invalid incumbent is already sufficient
 +				// reason to retain it. Do not spend another bulk sample.
 +				if s.settings.Below(current) && ctx.Err() == nil {
-+					candidate := s.measure(ctx, next)
++					candidate := s.measure(ctx, req, next)
 +					r.repeatCandidate = &candidate
 +				}
 +				if r.repeatCandidate != nil && s.settings.Prefer(current, *r.repeatCandidate) && ctx.Err() == nil {
@@ -481,11 +545,11 @@ index 0000000..910aad5
 +					if s.controller.config.DisableLocalSocksProxy || strings.EqualFold(strings.TrimSpace(s.controller.config.RegionHopUDPTransport), "disabled") {
 +						r.candidateUDP = true
 +					} else {
-+						var pending sync.WaitGroup
++						var pending regionHopPendingOpens
 +						if carrier, err := s.controller.regionHopOpenUDP(ctx, &pending, next); err == nil {
 +							r.candidateUDP = carrier.Close() == nil
 +						}
-+						pending.Wait()
++						req.waitOpens(&pending)
 +					}
 +				}
 +			}
@@ -878,22 +942,34 @@ index 0000000..910aad5
 +}
 diff --git a/psiphon/regionhop_smart_test.go b/psiphon/regionhop_smart_test.go
 new file mode 100644
-index 0000000..7e6cf0c
+index 0000000..32c541e
 --- /dev/null
 +++ b/psiphon/regionhop_smart_test.go
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,491 @@
 +package psiphon
 +
 +import (
 +	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/json"
 +	"errors"
++	"fmt"
++	"io"
 +	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
 +	"reflect"
++	"strings"
 +	"sync"
 +	"testing"
 +	"time"
 +
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/crypto/ssh"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/parameters"
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 +	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
 +)
@@ -1075,6 +1151,292 @@ index 0000000..7e6cf0c
 +		}
 +	})
 +}
++
++// A real SSH mux with a peer that withholds one channel-open reply while
++// ordinary channels and global keepalives continue to work. No provider,
++// external destination or user tunnel restart is involved.
++func TestRegionHopPendingNativeOpenIsolation(t *testing.T) {
++	for _, mode := range []string{"measurement-timeout", "panel-disconnect"} {
++		t.Run(mode, func(t *testing.T) {
++			s, _, old, _ := regionHopStateFixture(t)
++			s.request, s.ctx, s.incumbent, s.shadow = nil, nil, nil, nil
++			root := t.TempDir()
++			loc, other := filepath.Join(root, "affected"), filepath.Join(root, "healthy")
++			for _, dir := range []string{loc, other} {
++				if err := os.Mkdir(dir, 0700); err != nil {
++					t.Fatal(err)
++				}
++			}
++			s.controller.config.DataRootDirectory = loc
++			params, err := parameters.NewParameters(nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			s.controller.config.params = params
++			old.signalPortForwardFailure = make(chan struct{}, 8)
++
++			_, key, err := ed25519.GenerateKey(rand.Reader)
++			if err != nil {
++				t.Fatal(err)
++			}
++			signer, err := ssh.NewSignerFromKey(key)
++			if err != nil {
++				t.Fatal(err)
++			}
++			cfg := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
++				if string(p) != "fixture-only" {
++					return nil, errors.New("fixture authentication")
++				}
++				return nil, nil
++			}}
++			cfg.AddHostKey(signer)
++			l, err := net.Listen("tcp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer l.Close()
++			held := make(chan ssh.NewChannel, 1)
++			serverErr := make(chan error, 1)
++			go func() {
++				raw, err := l.Accept()
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				defer raw.Close()
++				_, channels, requests, err := ssh.NewServerConn(raw, cfg)
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				go func() {
++					for r := range requests {
++						if r.WantReply {
++							_ = r.Reply(true, nil)
++						}
++					}
++				}()
++				i := 0
++				for ch := range channels {
++					i++
++					if i == 2 {
++						// No reply at all until the test explicitly allows
++						// late completion. SSH's mux stays live.
++						held <- ch
++						continue
++					}
++					c, reqs, err := ch.Accept()
++					if err != nil {
++						serverErr <- err
++						return
++					}
++					go ssh.DiscardRequests(reqs)
++					go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
++				}
++			}()
++			client, err := ssh.Dial("tcp", l.Addr().String(), &ssh.ClientConfig{
++				User: "fixture", Auth: []ssh.AuthMethod{ssh.Password("fixture-only")},
++				HostKeyCallback: ssh.FixedHostKey(signer.PublicKey()), Timeout: 5 * time.Second,
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer client.Close()
++			old.sshClient = client
++			user, _, err := old.DialTCPChannel("127.0.0.1:12345", true, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer user.Close()
++			ping := func(c net.Conn) {
++				t.Helper()
++				if _, err := io.WriteString(c, "existing"); err != nil {
++					t.Fatal(err)
++				}
++				data := make([]byte, len("existing"))
++				if _, err := io.ReadFull(c, data); err != nil || string(data) != "existing" {
++					t.Fatalf("user echo %q: %v", data, err)
++				}
++				ok, _, err := client.SendRequest("fixture-keepalive", true, nil)
++				if !ok || err != nil {
++					t.Fatalf("live mux keepalive %v %v", ok, err)
++				}
++			}
++			ping(user)
++			s.budget = quality.DefaultBudget()
++			s.budget.Origin = "https://diagnostic.invalid"
++			s.budget.Timeout = 2 * time.Second
++			s.requests = make(chan *regionHopCheck)
++			s.results = make(chan regionHopMeasured, 1)
++			runCtx, stopRun := context.WithCancel(context.Background())
++			s.controller.runCtx = runCtx
++			srv := httptest.NewServer(http.HandlerFunc(s.control))
++			srv.Client().Timeout = 15 * time.Second
++			ctx, stopPanel := context.WithCancel(context.Background())
++			defer func() {
++				stopPanel()
++				stopRun()
++				client.Close()
++				s.workers.Wait()
++				if s.request != nil {
++					s.finish(regionHopQualityReport{Outcome: "fixture stopped"})
++					s.workerActive = false
++					s.complete()
++				}
++				srv.Close()
++			}()
++			type response struct {
++				report regionHopQualityReport
++				err    error
++			}
++			request := func(ctx context.Context, id, method, action string) response {
++				r, err := http.NewRequestWithContext(ctx, method, srv.URL+"/"+action, nil)
++				if err != nil {
++					return response{err: err}
++				}
++				r.Header.Set("X-RegionHop-Check-ID", id)
++				resp, err := srv.Client().Do(r)
++				if err != nil {
++					return response{err: err}
++				}
++				defer resp.Body.Close()
++				var report regionHopQualityReport
++				if action == "check" {
++					err = json.NewDecoder(resp.Body).Decode(&report)
++				}
++				return response{report, err}
++			}
++			id := fmt.Sprintf("%032x", 1)
++			finished := make(chan response, 1)
++			go func() { finished <- request(ctx, id, http.MethodPost, "check") }()
++			var req *regionHopCheck
++			select {
++			case req = <-s.requests:
++				s.start(req)
++			case <-time.After(5 * time.Second):
++				t.Fatal("native request not accepted")
++			}
++			var pending ssh.NewChannel
++			select {
++			case pending = <-held:
++			case err := <-serverErr:
++				t.Fatal(err)
++			case <-time.After(5 * time.Second):
++				t.Fatal("native channel open did not reach peer")
++			}
++			checkBusy := func(dir string, want error) {
++				t.Helper()
++				l, err := quality.TryDiagnosticLease(dir)
++				l.Close()
++				if !errors.Is(err, want) {
++					t.Fatalf("lease %s: %v, want %v", filepath.Base(dir), err, want)
++				}
++			}
++			checkBusy(loc, quality.ErrDiagnosticLocation)
++			checkBusy(other, quality.ErrDiagnosticCapacity)
++			ping(user)
++			if mode == "panel-disconnect" {
++				stopPanel()
++			}
++			select {
++			case <-req.ctx.Done():
++			case <-time.After(5 * time.Second):
++				t.Fatal("operation did not cancel after deadline/disconnect")
++			}
++			s.finish(regionHopQualityReport{Outcome: "check canceled; retained"})
++			// The worker must release capacity even though the actual SSH
++			// open is still pending and its caller has already canceled.
++			until := time.Now().Add(5 * time.Second)
++			for {
++				l, err := quality.TryDiagnosticLease(other)
++				if err == nil {
++					l.Close()
++					break
++				}
++				if !errors.Is(err, quality.ErrDiagnosticCapacity) || time.Now().After(until) {
++					t.Fatal("healthy location blocked:", err)
++				}
++				time.Sleep(10 * time.Millisecond)
++			}
++			checkBusy(loc, quality.ErrDiagnosticLocation)
++			if !req.cleanupPending.Load() || s.request != req || s.commitPromotion(req) != nil {
++				t.Fatal("pending request lost native ownership or could promote")
++			}
++			select {
++			case <-s.results:
++				t.Fatal("pending open falsely acknowledged cleanup")
++			default:
++			}
++			// A different panel HTTP client after restart cannot start a
++			// second native measurement on this affected generation.
++			r := request(context.Background(), fmt.Sprintf("%032x", 2), http.MethodPost, "check")
++			if r.err != nil || !strings.Contains(r.report.Outcome, "cleanup pending") {
++				t.Fatalf("restart retry: %+v", r)
++			}
++			ping(user)
++			newUser, _, err := old.DialTCPChannel("127.0.0.1:12346", true, nil)
++			if err != nil {
++				t.Fatal("ordinary admission blocked:", err)
++			}
++			ping(newUser)
++			newUser.Close()
++			// Complete the previously withheld response. The timed-out
++			// caller must never receive or use this late channel.
++			late, requests, err := pending.Accept()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer late.Close()
++			go ssh.DiscardRequests(requests)
++			lateClosed := make(chan error, 1)
++			go func() {
++				n, err := io.Copy(io.Discard, late)
++				if n != 0 {
++					err = fmt.Errorf("late diagnostic carried %d payload bytes", n)
++				}
++				lateClosed <- err
++			}()
++			select {
++			case err := <-lateClosed:
++				if err != nil {
++					t.Fatal(err)
++				}
++			case <-time.After(5 * time.Second):
++				t.Fatal("late channel leaked")
++			}
++			select {
++			case r := <-s.results:
++				s.measured(r)
++			case <-time.After(5 * time.Second):
++				t.Fatal("late cleanup never completed")
++			}
++			select {
++			case result := <-finished:
++				if mode == "measurement-timeout" && (result.err != nil || result.report.Outcome != "check canceled; retained") {
++					t.Fatalf("cleanup report %+v", result)
++				}
++			case <-time.After(5 * time.Second):
++				t.Fatal("check handler never finished")
++			}
++			until = time.Now().Add(5 * time.Second)
++			for {
++				l, err := quality.TryDiagnosticLease(loc)
++				if err == nil {
++					l.Close()
++					break
++				}
++				if time.Now().After(until) {
++					t.Fatal("location lease not reclaimed:", err)
++				}
++				time.Sleep(10 * time.Millisecond)
++			}
++			if s.request != nil || req.cleanupPending.Load() || s.controller.tunnels[0] != old {
++				t.Fatal("cleanup altered incumbent or retained stale state")
++			}
++			ping(user)
++		})
++	}
++}
 diff --git a/psiphon/regionhop_udp_proxy.go b/psiphon/regionhop_udp_proxy.go
 index 9a03425..661fce6 100644
 --- a/psiphon/regionhop_udp_proxy.go
@@ -1213,7 +1575,7 @@ index 9a03425..661fce6 100644
  
  // UDP has no remote end-of-flow acknowledgement. Use upstream's native
 diff --git a/psiphon/regionhop_udp_transport.go b/psiphon/regionhop_udp_transport.go
-index 1a3a0c7..5064d5e 100644
+index 1a3a0c7..cf8536d 100644
 --- a/psiphon/regionhop_udp_transport.go
 +++ b/psiphon/regionhop_udp_transport.go
 @@ -6,6 +6,7 @@
@@ -1224,15 +1586,7 @@ index 1a3a0c7..5064d5e 100644
  	"encoding/binary"
  	"errors"
  	"fmt"
-@@ -14,6 +15,7 @@ import (
- 	"net/netip"
- 	"strconv"
- 	"strings"
-+	"sync"
- 
- 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
- 	"github.com/google/gopacket"
-@@ -321,6 +323,50 @@ func (p *regionHopUDPPacket) readFrame(expectedTarget func(uint16) netip.AddrPor
+@@ -321,6 +322,50 @@ func (p *regionHopUDPPacket) readFrame(expectedTarget func(uint16) netip.AddrPor
  // is intentionally not used: it may select split-tunnel or light-proxy paths.
  // No assumptions about the provider's capabilities are encoded as allowlists.
  func (controller *Controller) openRegionHopUDPTransport() (regionHopUDPTransport, error) {
@@ -1276,14 +1630,14 @@ index 1a3a0c7..5064d5e 100644
 +func (controller *Controller) openRegionHopUDPTransportOnTunnel(tunnel *Tunnel) (regionHopUDPTransport, error) {
 +	return controller.regionHopOpenUDP(context.Background(), nil, tunnel)
 +}
-+func (controller *Controller) regionHopOpenUDP(ctx context.Context, pending *sync.WaitGroup, tunnel *Tunnel) (regionHopUDPTransport, error) {
++func (controller *Controller) regionHopOpenUDP(ctx context.Context, pending *regionHopPendingOpens, tunnel *Tunnel) (regionHopUDPTransport, error) {
 +	if err := ctx.Err(); err != nil {
 +		return nil, err
 +	}
  	mode := strings.ToLower(strings.TrimSpace(controller.config.RegionHopUDPTransport))
  	if mode == "" {
  		mode = "auto"
-@@ -337,49 +383,48 @@ func (controller *Controller) openRegionHopUDPTransport() (regionHopUDPTransport
+@@ -337,49 +382,53 @@ func (controller *Controller) openRegionHopUDPTransport() (regionHopUDPTransport
  	if gatewayErr != nil || host == "" || portErr != nil || n == 0 {
  		gatewayErr = fmt.Errorf("invalid configured udpgw endpoint")
  	}
@@ -1345,6 +1699,11 @@ index 1a3a0c7..5064d5e 100644
  		}
  	}
 +	if mode != "udpgw" {
++		// A timed-out diagnostic open must not be followed by another
++		// native open on the same operation before actual cleanup.
++		if pending != nil && pending.abandoned.Load() {
++			return nil, lastErr
++		}
 +		// The upstream server permits only one packet channel. Do not
 +		// replace an independently configured native TUN client's channel.
 +		if controller.config.PacketTunnelTunFileDescriptor > 0 {
@@ -1369,10 +1728,10 @@ index 1a3a0c7..5064d5e 100644
  }
 diff --git a/psiphon/server/regionhop_smart_integration_test.go b/psiphon/server/regionhop_smart_integration_test.go
 new file mode 100644
-index 0000000..e7f9aa9
+index 0000000..9209af5
 --- /dev/null
 +++ b/psiphon/server/regionhop_smart_integration_test.go
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,793 @@
 +// Exercise the real native establishment/selection path against two local
 +// Psiphon servers and an exact-receipt TLS origin in a disposable namespace.
 +package server
@@ -1384,6 +1743,7 @@ index 0000000..e7f9aa9
 +	"encoding/base64"
 +	"encoding/json"
 +	"encoding/pem"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net"
@@ -1901,6 +2261,15 @@ index 0000000..e7f9aa9
 +		case <-time.After(30 * time.Second):
 +			t.Fatal("expected diagnostic phase not reached")
 +		}
++		sibling, err := os.MkdirTemp(filepath.Dir(dir), "other-location-")
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer os.RemoveAll(sibling)
++		if lease, err := quality.TryDiagnosticLease(sibling); !errors.Is(err, quality.ErrDiagnosticCapacity) {
++			lease.Close()
++			t.Fatalf("shared active diagnostic capacity not owned: %v", err)
++		}
 +		if status, r, err := request(newID(), http.MethodPost, "check"); err != nil || status != 200 || r.Outcome != "busy or canceled" {
 +			t.Fatalf("overlap accepted: %d %+v %v", status, r, err)
 +		}
@@ -1919,6 +2288,11 @@ index 0000000..e7f9aa9
 +		if status, _, err := request(id, http.MethodGet, "idle"); err != nil || status != 204 {
 +			t.Fatalf("not idle after cleanup: %d %v", status, err)
 +		}
++		lease, err := quality.TryDiagnosticLease(sibling)
++		if err != nil {
++			t.Fatal("completed check retained bulk capacity:", err)
++		}
++		lease.Close()
 +		if r := checkID(id); r.Outcome != "busy or canceled" {
 +			t.Fatalf("canceled identity resurrected: %+v", r)
 +		}
@@ -2152,7 +2526,7 @@ index 0000000..e7f9aa9
 +	fmt.Println("REAL-QUALITY-EXACT-PROMOTION-DRAIN-ROLLBACK-PASS")
 +}
 diff --git a/psiphon/tunnel.go b/psiphon/tunnel.go
-index 3b50330..590ac2a 100644
+index 3b50330..c7c919d 100644
 --- a/psiphon/tunnel.go
 +++ b/psiphon/tunnel.go
 @@ -81,7 +81,11 @@ type Tunnel struct {
@@ -2185,7 +2559,7 @@ index 3b50330..590ac2a 100644
 +	return tunnel.regionHopDialTCPChannel(context.Background(), nil, remoteAddr, alwaysTunneled, downstreamConn)
 +}
 +
-+func (tunnel *Tunnel) regionHopDialTCPChannel(ctx context.Context, pending *sync.WaitGroup, remoteAddr string, alwaysTunneled bool, downstreamConn net.Conn) (net.Conn, bool, error) {
++func (tunnel *Tunnel) regionHopDialTCPChannel(ctx context.Context, pending *regionHopPendingOpens, remoteAddr string, alwaysTunneled bool, downstreamConn net.Conn) (net.Conn, bool, error) {
 +	if err := ctx.Err(); err != nil {
 +		return nil, false, err
 +	}
@@ -2233,7 +2607,7 @@ index 3b50330..590ac2a 100644
  func (tunnel *Tunnel) DialPacketTunnelChannel() (net.Conn, error) {
 +	return tunnel.regionHopDialPacketChannel(context.Background(), nil)
 +}
-+func (tunnel *Tunnel) regionHopDialPacketChannel(ctx context.Context, pending *sync.WaitGroup) (net.Conn, error) {
++func (tunnel *Tunnel) regionHopDialPacketChannel(ctx context.Context, pending *regionHopPendingOpens) (net.Conn, error) {
 +	if err := ctx.Err(); err != nil {
 +		return nil, err
 +	}
@@ -2272,7 +2646,7 @@ index 3b50330..590ac2a 100644
  }
  
 -func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{}, error) {
-+func (tunnel *Tunnel) dialChannel(ctx context.Context, pending *sync.WaitGroup, lease bool, channelType, remoteAddr string) (interface{}, error) {
++func (tunnel *Tunnel) dialChannel(ctx context.Context, pending *regionHopPendingOpens, lease bool, channelType, remoteAddr string) (interface{}, error) {
  
  	if !tunnel.IsActivated() {
  		return nil, errors.TraceNew("tunnel is not activated")
@@ -2309,19 +2683,19 @@ index 3b50330..590ac2a 100644
 +		tunnel.mutex.Unlock()
 +	}
 +	if pending != nil {
-+		pending.Add(1)
++		pending.begin()
 +	}
  	go func() {
 +		if lease {
 +			defer tunnel.regionHopEndChannel()
 +		}
 +		if pending != nil {
-+			defer pending.Done()
++			defer pending.end()
 +		}
  		result := new(channelDialResult)
  		switch channelType {
  
-@@ -727,10 +785,24 @@ func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{},
+@@ -727,10 +785,30 @@ func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{},
  		if result.err != nil {
  			result.err = errors.Trace(result.err)
  		}
@@ -2340,15 +2714,21 @@ index 3b50330..590ac2a 100644
 +	select {
 +	case result = <-results:
 +	case <-timer.C:
++		if pending != nil {
++			pending.abandoned.Store(true)
++		}
 +		result = &channelDialResult{nil, errors.Tracef("channel dial timeout: %s", channelType)}
 +	case <-ctx.Done():
++		if pending != nil {
++			pending.abandoned.Store(true)
++		}
 +		// A diagnostic cancel is not evidence that the user tunnel failed.
 +		return nil, ctx.Err()
 +	}
  
  	if result.err != nil {
  		if !isSplitTunnelRejectReason(result.err) {
-@@ -758,16 +830,27 @@ func isSplitTunnelRejectReason(err error) bool {
+@@ -758,16 +836,27 @@ func isSplitTunnelRejectReason(err error) bool {
  
  type bytesTransferredConn struct {
  	net.Conn
@@ -2380,7 +2760,7 @@ index 3b50330..590ac2a 100644
  }
  
  func (conn *bytesTransferredConn) Write(buffer []byte) (int, error) {
-@@ -1883,7 +1966,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+@@ -1883,7 +1972,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
  	//
  	// The statsTimer is retained, but set to practically never trigger, in
  	// the !isStatusReporter case to simplify following select statements.
@@ -2389,7 +2769,7 @@ index 3b50330..590ac2a 100644
  
  		// Schedule an almost-immediate status request to deliver any unreported
  		// persistent stats or perform a server entry prune check.
-@@ -1900,7 +1983,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+@@ -1900,7 +1989,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
  					p.Duration(parameters.PsiphonAPIStatusRequestShortPeriodMax)))
  		}
  	} else {
@@ -2398,7 +2778,7 @@ index 3b50330..590ac2a 100644
  	}
  
  	nextSshKeepAlivePeriod := func() time.Duration {
-@@ -2101,8 +2184,10 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+@@ -2101,8 +2190,10 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
  				setDialParamsSucceeded = true
  			}
  
@@ -2410,7 +2790,7 @@ index 3b50330..590ac2a 100644
  				// Instead of immediately initiating a status request, set a short timer
  				// in order to gather a potential batch. Jitter the timer to mitigate
  				// predictable scheduling that may be a traffic shape fingerprint.
-@@ -2127,7 +2212,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+@@ -2127,7 +2218,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
  			}
  
  		case <-statsTimer.C:
@@ -2419,7 +2799,7 @@ index 3b50330..590ac2a 100644
  				// This request also reports any pending client events.
  				stopClientEventsTimer()
  				select {
-@@ -2211,8 +2296,17 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+@@ -2211,8 +2302,17 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
  
  		case err = <-sshKeepAliveError:
  

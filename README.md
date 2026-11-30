@@ -197,11 +197,16 @@ tunnel, not with a configured multi-tunnel pool, split/direct routing,
 light proxy, packet TUN mode, or explicit target server. It does not
 change the provider's protocol policy, available capacity, or server
 eligibility. The existing scheduler coordinates checks across locations;
-stopped locations are not started by optimization. A canceled automatic
-check retains its diagnostic slot until the native worker and pending channel
-opens finish, or the original service instance exits. A normal stop, edit,
-restart or removal cancels the check without imposing a drain deadline on
-ordinary user connections.
+stopped locations are not started by optimization. Manual and automatic
+throughput checks share a native-owner-backed diagnostic slot, including
+across panel restarts. If a canceled check has a pending native SSH open,
+bulk capacity becomes available to other locations only after its payload
+work has stopped and no further measurement can start. The affected
+location remains diagnostically busy until the late open is disposed or
+the service exits; ordinary proxy traffic is unaffected. Native notices
+identify pending cleanup and its completion. A normal stop, edit, restart
+or removal cancels the check without imposing a drain deadline on ordinary
+user connections.
 
 Trusted host-side diagnostic settings (environment of the panel):
 `REGIONHOP_SPEED_ORIGIN` (HTTPS origin, default

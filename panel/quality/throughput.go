@@ -203,6 +203,7 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	// Every TCP socket is obtained from the caller's exact tunnel.
 	var dialMu sync.Mutex
 	var dials sync.WaitGroup
+	var conns []net.Conn
 	finished := false
 	tr := &http.Transport{
 		DisableCompression: true, DisableKeepAlives: true, TLSClientConfig: tlsConfig,
@@ -222,6 +223,11 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 			if ctx.Err() != nil && c != nil {
 				c.Close()
 				return nil, ctx.Err()
+			}
+			if c != nil {
+				dialMu.Lock()
+				conns = append(conns, c)
+				dialMu.Unlock()
 			}
 			return c, err
 		},
@@ -279,6 +285,12 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	finished = true
 	dialMu.Unlock()
 	dials.Wait()
+	// Do not release the shared diagnostic budget while a transport-owned
+	// connection can still carry measurement payload. No more dials can
+	// append after the admission barrier and wait above.
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	return result
 }
 

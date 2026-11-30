@@ -84,27 +84,37 @@ func writeProbeResult(w http.ResponseWriter, mode string, probe func() probeResu
 
 func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name string) throughputResult {
 	r := throughputResult{Direction: mode.Direction, Aggregate: mode.Aggregate}
-	// Share a single heavy-test slot across browser, CLI, Telegram and
-	// scheduled optimization. This never restricts user proxy traffic.
-	if !a.throughputMu.TryLock() {
-		r.Error = "another throughput diagnostic is running; retry after it completes"
-		return r
-	}
-	defer a.throughputMu.Unlock()
 	b, err := throughputBudget()
 	if err != nil {
 		r.Error = err.Error()
 		return r
 	}
-	e, err := a.diagnosticEndpoint(name)
+	// Acquire the same kernel-owned slot used by native optimization.
+	// Snapshot and acquisition serialize with the managed location lifecycle.
+	a.mu.Lock()
+	e, err := a.diagnosticEndpointLocked(name)
 	if err != nil {
+		a.mu.Unlock()
 		r.Error = err.Error()
 		return r
 	}
 	if !e.guard.expected.tunnelOnly {
+		a.mu.Unlock()
 		r.Error = "cannot verify a tunnel-only route for throughput diagnostics"
 		return r
 	}
+	if e.guard.expected.leaseDir == "" {
+		a.mu.Unlock()
+		r.Error = "cannot verify location diagnostic ownership directory"
+		return r
+	}
+	lease, err := quality.TryDiagnosticLease(e.guard.expected.leaseDir)
+	a.mu.Unlock()
+	if err != nil {
+		r.Error = err.Error()
+		return r
+	}
+	defer lease.Close()
 	r.ProxyProtocol = e.kind()
 	r.Result = quality.Measure(ctx, b, mode, func(ctx context.Context, addr string) (net.Conn, error) {
 		host, rawPort, err := net.SplitHostPort(addr)
