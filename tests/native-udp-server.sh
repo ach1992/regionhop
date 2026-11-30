@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Run the real pinned Psiphon server in a disposable namespace, never the
+# host's network or mount namespace. No external provider/credentials.
+set -euo pipefail
+core=$(realpath "${1:?usage: native-udp-server.sh PATCHED_CORE}")
+work=$(mktemp -d)
+cleanup() { sudo rm -rf -- "$work"; }
+trap cleanup EXIT
+mkdir "$work/tmp"
+(cd "$core" && GOTOOLCHAIN=local CGO_ENABLED=0 go test -mod=vendor -c -o "$work/server.test" ./psiphon/server)
+printf 'nameserver 192.0.2.2\n' > "$work/resolv.conf"
+parent=$(readlink /proc/self/ns/net)
+for mode in udpgw unsupported packet; do
+  sudo unshare -n -m --propagation private bash -c '
+    set -euo pipefail
+    [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
+    mount --bind "$1/resolv.conf" /etc/resolv.conf
+    ip link set lo up
+    ip addr add 192.0.2.2/32 dev lo
+    ip -6 addr add 2001:db8::2/128 dev lo nodad
+    export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2"
+    export REGIONHOP_NATIVE_TEST_DNS=1 REGIONHOP_NATIVE_UDP_SERVER="$3"
+    exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeUDPServer$" -test.timeout=120s
+  ' _ "$work" "$parent" "$mode"
+done
