@@ -19,10 +19,10 @@ index fc6a745..dc26118 100644
  
 diff --git a/psiphon/regionhop_udp_proxy.go b/psiphon/regionhop_udp_proxy.go
 new file mode 100644
-index 0000000..3a8cac5
+index 0000000..98c4dda
 --- /dev/null
 +++ b/psiphon/regionhop_udp_proxy.go
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,731 @@
 +/*
 + * Copyright (c) 2026, RegionHop contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
@@ -44,6 +44,7 @@ index 0000000..3a8cac5
 +
 +	socks "github.com/Psiphon-Labs/goptlib"
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/parameters"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
 +	"github.com/golang/groupcache/lru"
 +	"github.com/miekg/dns"
 +)
@@ -53,11 +54,12 @@ index 0000000..3a8cac5
 +// provider's gateway nor its packet tunnel permits competing channels on
 +// the same SSH session.
 +type regionHopUDPProxy struct {
-+	source  regionHopUDPSource
-+	timeout time.Duration
-+	mu      sync.Mutex
-+	closed  bool
-+	session *regionHopUDPSession
++	source      regionHopUDPSource
++	timeout     time.Duration
++	mu          sync.Mutex
++	closed      bool
++	session     *regionHopUDPSession
++	packetPorts *regionHopPacketPorts
 +}
 +
 +func newRegionHopUDPProxy(config *Config, source regionHopUDPSource) *regionHopUDPProxy {
@@ -83,7 +85,14 @@ index 0000000..3a8cac5
 +	if err != nil {
 +		return nil, err
 +	}
-+	s := newRegionHopUDPSession(t)
++	var ports *regionHopPacketPorts
++	if _, ok := t.(*regionHopUDPPacket); ok {
++		if p.packetPorts == nil {
++			p.packetPorts = &regionHopPacketPorts{}
++		}
++		ports = p.packetPorts
++	}
++	s := newRegionHopUDPSession(t, ports)
 +	if !s.add(a) {
 +		s.Close()
 +		return nil, fmt.Errorf("UDP channel closed during initialization")
@@ -103,34 +112,84 @@ index 0000000..3a8cac5
 +	}
 +}
 +
++// The native packet server retains the assigned IP and flow/NAT state
++// when an SSH packet channel is replaced. Keep virtual UDP source-port
++// allocation across channels, not just for the current channel. Like
++// ordinary UDP port reuse, retired ports become available again after
++// a quiet period. Use the upstream default packet session lease, not a
++// cumulative quota on user traffic. This is not a guarantee against
++// arbitrarily delayed UDP packets or custom server retention policies.
++type regionHopPacketPorts struct {
++	mu     sync.Mutex
++	next   uint16
++	leases map[uint16]time.Time // zero expiry means an active flow
++}
++
++var errRegionHopPacketPortsExhausted = errors.New("all packet UDP source ports are active or retiring")
++
++func (p *regionHopPacketPorts) reserve(now time.Time) (uint16, error) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.leases == nil {
++		p.leases = make(map[uint16]time.Time)
++	}
++	for range 65535 {
++		p.next++
++		if p.next == 0 {
++			p.next++
++		}
++		if expiry, ok := p.leases[p.next]; !ok || (!expiry.IsZero() && !now.Before(expiry)) {
++			p.leases[p.next] = time.Time{}
++			return p.next, nil
++		}
++	}
++	return 0, errRegionHopPacketPortsExhausted
++}
++
++func (p *regionHopPacketPorts) retire(id uint16, now time.Time) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if expiry, ok := p.leases[id]; ok && expiry.IsZero() {
++		p.leases[id] = now.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)
++	}
++}
++
 +type regionHopUDPFlow struct {
 +	owner   *regionHopUDPAssociation
 +	id      uint16
 +	target  netip.AddrPort
 +	dns     bool
 +	deliver func([]byte)
++	writing bool // protected by the session mutex
++}
++
++type regionHopUDPWrite struct {
++	flow  *regionHopUDPFlow
++	frame regionHopUDPFrame
 +}
 +
 +type regionHopUDPSession struct {
-+	transport regionHopUDPTransport
-+	mu        sync.Mutex
-+	closed    bool
-+	done      chan struct{}
-+	owners    map[*regionHopUDPAssociation]struct{}
-+	flows     map[uint16]*regionHopUDPFlow
-+	nextID    uint32
-+	out       chan regionHopUDPFrame
++	transport   regionHopUDPTransport
++	mu          sync.Mutex
++	closed      bool
++	done        chan struct{}
++	owners      map[*regionHopUDPAssociation]struct{}
++	flows       map[uint16]*regionHopUDPFlow
++	nextID      uint32
++	packetPorts *regionHopPacketPorts
++	out         chan regionHopUDPWrite
 +}
 +
-+func newRegionHopUDPSession(t regionHopUDPTransport) *regionHopUDPSession {
++func newRegionHopUDPSession(t regionHopUDPTransport, ports *regionHopPacketPorts) *regionHopUDPSession {
 +	s := &regionHopUDPSession{
-+		transport: t,
-+		done:      make(chan struct{}),
-+		owners:    make(map[*regionHopUDPAssociation]struct{}),
-+		flows:     make(map[uint16]*regionHopUDPFlow),
++		transport:   t,
++		packetPorts: ports,
++		done:        make(chan struct{}),
++		owners:      make(map[*regionHopUDPAssociation]struct{}),
++		flows:       make(map[uint16]*regionHopUDPFlow),
 +		// Backpressure is handled by the OS UDP receive buffer. Do not
 +		// build an unbounded application datagram queue.
-+		out: make(chan regionHopUDPFrame),
++		out: make(chan regionHopUDPWrite),
 +	}
 +	go s.readLoop()
 +	go s.writeLoop()
@@ -153,19 +212,26 @@ index 0000000..3a8cac5
 +		s.mu.Unlock()
 +		return nil, net.ErrClosed
 +	}
-+	// Both carriers use a 16-bit wire flow identifier. Never reuse a
-+	// retired ID within a channel: delayed replies from an old client
-+	// must not be delivered to a new authenticated association. Closing
-+	// the last association releases the channel and all its identifiers.
-+	if s.nextID == 65535 {
-+		s.mu.Unlock()
-+		// A fresh channel has a fresh wire identity space. Existing UDP
-+		// clients reconnect via ASSOCIATE; unrelated TCP keeps running.
-+		s.Close()
-+		return nil, fmt.Errorf("UDP channel wire flow space exhausted; re-associate")
++	var id uint16
++	if s.packetPorts != nil {
++		var err error
++		id, err = s.packetPorts.reserve(time.Now())
++		if err != nil {
++			s.mu.Unlock()
++			return nil, err
++		}
++	} else {
++		// The upstream udpgw handler disposes of its old UDP sockets
++		// before reusing the channel. Do not reuse an ID within a channel.
++		if s.nextID == 65535 {
++			s.mu.Unlock()
++			s.Close()
++			return nil, fmt.Errorf("udpgw wire flow space exhausted; re-associate")
++		}
++		s.nextID++
++		id = uint16(s.nextID)
 +	}
-+	s.nextID++
-+	f := &regionHopUDPFlow{owner: a, id: uint16(s.nextID), target: target, dns: internalDNS, deliver: deliver}
++	f := &regionHopUDPFlow{owner: a, id: id, target: target, dns: internalDNS, deliver: deliver}
 +	s.flows[f.id] = f
 +	s.mu.Unlock()
 +	return f, nil
@@ -177,6 +243,9 @@ index 0000000..3a8cac5
 +	for id, f := range s.flows {
 +		if f.owner == a {
 +			delete(s.flows, id)
++			if s.packetPorts != nil && !f.writing {
++				s.packetPorts.retire(id, time.Now())
++			}
 +		}
 +	}
 +	closeTransport := !s.closed && len(s.owners) == 0
@@ -200,6 +269,13 @@ index 0000000..3a8cac5
 +	close(s.done)
 +	owners := s.owners
 +	s.owners = nil
++	if s.packetPorts != nil {
++		for id, f := range s.flows {
++			if !f.writing {
++				s.packetPorts.retire(id, time.Now())
++			}
++		}
++	}
 +	s.flows = nil
 +	s.mu.Unlock()
 +	for a := range owners {
@@ -220,7 +296,7 @@ index 0000000..3a8cac5
 +		return net.ErrClosed
 +	case <-ctx.Done():
 +		return ctx.Err()
-+	case s.out <- frame:
++	case s.out <- regionHopUDPWrite{flow: f, frame: frame}:
 +		return nil
 +	}
 +}
@@ -266,19 +342,34 @@ index 0000000..3a8cac5
 +		select {
 +		case <-s.done:
 +			return
-+		case frame := <-s.out:
++		case write := <-s.out:
 +			s.mu.Lock()
-+			f := s.flows[frame.id]
++			f := s.flows[write.frame.id]
++			if f != write.flow {
++				f = nil
++			}
++			if f != nil {
++				select {
++				case <-f.owner.done:
++					f = nil
++				default:
++					f.writing = true
++				}
++			}
 +			s.mu.Unlock()
 +			if f == nil {
 +				continue
 +			}
-+			select {
-+			case <-f.owner.done:
-+				continue
-+			default:
++			err := s.transport.writeFrame(write.frame)
++			s.mu.Lock()
++			f.writing = false
++			if s.packetPorts != nil && s.flows[f.id] != f {
++				// A removed flow may have had a write in flight. Start its
++				// retirement only after that write has actually returned.
++				s.packetPorts.retire(f.id, time.Now())
 +			}
-+			if err := s.transport.writeFrame(frame); err != nil {
++			s.mu.Unlock()
++			if err != nil {
 +				NoticeInfo("RegionHop UDP send channel closed")
 +				return
 +			}
@@ -418,6 +509,10 @@ index 0000000..3a8cac5
 +				_ = a.udp.SetWriteDeadline(time.Now().Add(a.timeout))
 +				_, _ = a.udp.WriteToUDPAddrPort(regionHopEncodeSocksUDP(target, payload), recipient)
 +			})
++			if errors.Is(err, errRegionHopPacketPortsExhausted) {
++				// Physical wire-space pressure must not close existing flows.
++				continue
++			}
 +			if err != nil {
 +				return err
 +			}
@@ -661,10 +756,10 @@ index 0000000..3a8cac5
 +}
 diff --git a/psiphon/regionhop_udp_test.go b/psiphon/regionhop_udp_test.go
 new file mode 100644
-index 0000000..cca1e59
+index 0000000..6d0f553
 --- /dev/null
 +++ b/psiphon/regionhop_udp_test.go
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,658 @@
 +//go:build linux || darwin || android
 +
 +/*
@@ -1286,6 +1381,41 @@ index 0000000..cca1e59
 +		if err != nil || got.target != tc.want || string(got.payload) != "reply" {
 +			t.Fatalf("unexpected rewritten DNS frame: %v, %v", got, err)
 +		}
++	}
++}
++
++func TestRegionHopPacketPortsAcrossChannels(t *testing.T) {
++	now := time.Now()
++	pool := &regionHopPacketPorts{}
++	first, err := pool.reserve(now)
++	if err != nil || first == 0 {
++		t.Fatalf("first reservation: %d %v", first, err)
++	}
++	pool.retire(first, now)
++	// A replacement channel shares the allocator; even after wrapping
++	// the cursor, the old flow's port cannot be immediately reused.
++	pool.next = first - 1
++	second, err := pool.reserve(now)
++	if err != nil || second == first {
++		t.Fatalf("retired port reused: %d %v", second, err)
++	}
++	pool.next = first - 1
++	later := now.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)
++	reused, err := pool.reserve(later)
++	if err != nil || reused != first {
++		t.Fatalf("expired retirement imposed permanent quota: %d %v", reused, err)
++	}
++	// Exhaustion must reflect actual active/retiring wire IDs, not
++	// the total number of flows ever created.
++	for id := 1; id <= 65535; id++ {
++		pool.leases[uint16(id)] = time.Time{}
++	}
++	if _, err := pool.reserve(later); err != errRegionHopPacketPortsExhausted {
++		t.Fatalf("expected actual port exhaustion, got %v", err)
++	}
++	pool.retire(42, later)
++	if id, err := pool.reserve(later.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)); err != nil || id != 42 {
++		t.Fatalf("wire capacity did not recover: %d %v", id, err)
 +	}
 +}
 diff --git a/psiphon/regionhop_udp_transport.go b/psiphon/regionhop_udp_transport.go

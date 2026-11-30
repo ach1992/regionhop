@@ -179,7 +179,9 @@ local UDP socket or host DNS fallback. If neither channel opens, UDP ASSOCIATE
 fails without stopping the TCP listener. An accepted channel alone does not prove
 that a particular destination or UDP port is permitted or reachable. The Core
 logs the selected carrier and its first actual datagram response. A dropped
-carrier closes its UDP associations; a new association can open a fresh carrier.
+carrier closes its UDP associations; a new association can open a fresh carrier. Packet Tunnel source ports are allocated
+across channel replacements and retired briefly using the native default session
+lease, reducing stale-datagram collisions without a permanent flow quota.
 
 For deployments that need an explicit choice, the existing **Psiphon config**
 JSON accepts these optional Core settings:
