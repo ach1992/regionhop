@@ -222,7 +222,7 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 	method := http.MethodGet
 	var body *countReader
 	var reader io.Reader
-	var wrote atomic.Bool
+	var wrote chan error
 	if direction == Download {
 		u.Path = "/__down"
 		u.RawQuery = url.Values{"bytes": {strconv.FormatInt(size, 10)}}.Encode()
@@ -232,8 +232,14 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 		// the byte budget. Never upload a local file or user data.
 		body = &countReader{r: io.LimitReader(rand.Reader, size)}
 		reader = body
+		wrote = make(chan error, 1)
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			WroteRequest: func(info httptrace.WroteRequestInfo) { wrote.Store(info.Err == nil) },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				select {
+				case wrote <- info.Err:
+				default:
+				}
+			},
 		})
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
@@ -283,8 +289,19 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 	// Read a small acknowledgement to completion; an oversized/failed
 	// acknowledgement is not a completed upload.
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if err != nil || n == 64<<10 || count() != size || !wrote.Load() {
+	if err != nil || n == 64<<10 || count() != size {
 		return sample{count(), errors.New("incomplete upload or acknowledgement")}
+	}
+	// HTTP response completion and the write trace callback run in
+	// different goroutines. Wait for the actual write result rather than
+	// sampling a flag that may not have been published yet.
+	select {
+	case writeErr := <-wrote:
+		if writeErr != nil {
+			return sample{count(), errors.New("upload request write failed")}
+		}
+	case <-ctx.Done():
+		return sample{count(), errors.New("upload write confirmation timed out")}
 	}
 	if controlled && resp.Header.Get("X-RegionHop-Received-Bytes") != strconv.FormatInt(size, 10) {
 		return sample{count(), errors.New("upload receipt does not match requested bytes")}

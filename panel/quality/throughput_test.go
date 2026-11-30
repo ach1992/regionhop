@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -140,5 +142,41 @@ func TestBudgetValidation(t *testing.T) {
 	b.AggregateFlows = 0
 	if b.Validate() == nil {
 		t.Fatal("zero flows accepted")
+	}
+}
+
+type delayedTraceTransport struct{ fail bool }
+
+func (tr delayedTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	n, err := io.Copy(io.Discard, req.Body)
+	req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	trace := httptrace.ContextClientTrace(req.Context())
+	// Simulate a completed receipt before the asynchronous write callback.
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		var writeErr error
+		if tr.fail {
+			writeErr = fmt.Errorf("simulated write failure")
+		}
+		trace.WroteRequest(httptrace.WroteRequestInfo{Err: writeErr})
+	}()
+	return &http.Response{StatusCode: 204, Header: http.Header{"X-Regionhop-Received-Bytes": {strconv.FormatInt(n, 10)}}, Body: http.NoBody, Request: req}, nil
+}
+
+func TestUploadWaitsForWriteConfirmation(t *testing.T) {
+	u, err := url.Parse("https://controlled.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		got := transfer(ctx, &http.Client{Transport: delayedTraceTransport{fail}}, u, Upload, 32768, true)
+		cancel()
+		if got.n != 32768 || (got.err != nil) != fail {
+			t.Fatalf("fail=%v sample=%+v", fail, got)
+		}
 	}
 }
