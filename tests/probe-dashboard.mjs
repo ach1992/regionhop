@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import {fileURLToPath} from "node:url";
+
+const html = fs.readFileSync(fileURLToPath(new URL("../panel/templates/dashboard.html", import.meta.url)), "utf8");
+const source = html.slice(html.indexOf("// Latency testing"), html.lastIndexOf("</script>"))
+  .replace(/\{\{t \.Lang "([^"]+)"\}\}/g, (_, key) => JSON.stringify(key))
+  .replace(/\{\{url "([^"]+)"\}\}/g, (_, path) => JSON.stringify(path));
+class Element {
+  constructor(attrs = {}) {
+    this.attrs = attrs; this.events = {}; this.children = []; this.value = "";
+    this.style = {}; this.classList = {add(){}, remove(){}, toggle(){}};
+  }
+  addEventListener(type, fn) {this.events[type] = fn;}
+  getAttribute(key) {return this.attrs[key];}
+  removeAttribute(key) {delete this[key];}
+  set textContent(value) {this.value = value; this.children = [];}
+  get textContent() {return this.value + this.children.map(child => child.textContent).join("");}
+  appendChild(child) {this.children.push(child);}
+  closest() {return this;}
+}
+const modeButtons = ["real", "download", "upload"].map(mode => new Element({"data-mode": mode}));
+const rows = ["de-1", "de-2"].map(name => {
+  const tr = new Element({"data-tunnel": name});
+  const output = new Element(), button = new Element();
+  tr.querySelector = selector => selector.includes("latency") ? output : button;
+  button.closest = () => tr;
+  return {tr, output, button};
+});
+const tabs = new Element();
+tabs.querySelectorAll = () => modeButtons;
+const aggregate = new Element(), label = new Element(), title = new Element(), all = new Element();
+const ids = {"probe-mode-tabs": tabs, "probe-aggregate": aggregate, "probe-aggregate-label": label, "probe-result-title": title, "probe-test-all": all};
+const requests = [];
+vm.runInNewContext(source, {
+  document: {
+    getElementById: id => ids[id],
+    querySelectorAll: selector => selector.includes("latency") ? rows.map(r=>r.output) :
+      selector.includes("check-btn") ? rows.map(r=>r.button) : rows.map(r=>r.tr),
+    createElement: () => new Element(),
+  },
+  fetch: url => new Promise(resolve => requests.push({url, resolve: value => resolve({json: async()=>value})})),
+});
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const select = mode => tabs.events.click({target:modeButtons.find(b=>b.attrs["data-mode"]===mode)});
+const speed = (direction, extras = {}) => ({ok:true,speed:{direction,bytes:100,expectedBytes:100,mbps:10,durationMs:80,completed:1,flows:1,...extras}});
+select("upload");
+rows[0].button.events.click();
+assert.match(requests[0].url, /mode=upload$/);
+select("download"); select("upload"); // a stale response cannot repopulate even the same mode
+requests.shift().resolve(speed("upload"));
+await flush();
+assert.equal(rows[0].output.textContent, "—");
+aggregate.checked = true;
+aggregate.events.change();
+rows[0].button.events.click();
+assert.match(requests[0].url, /mode=upload-aggregate$/);
+requests.shift().resolve({ok:false,speed:{direction:"upload",bytes:0,expectedBytes:100,attemptedBytes:55,durationMs:2,completed:0,flows:3,error:"busy diagnostic"}});
+await flush();
+assert.match(rows[0].output.textContent, /busy diagnostic/);
+assert.match(rows[0].output.textContent, /probe\.accepted: 0\/100 B/);
+assert.match(rows[0].output.textContent, /probe\.attempted: 55 B/);
+assert.doesNotMatch(rows[0].output.textContent, /probe\.receipt/);
+rows[0].button.events.click();
+requests.shift().resolve(speed("upload",{confirmation:"receipt",attemptedBytes:100}));
+await flush();
+assert.match(rows[0].output.textContent, /probe\.receipt: 100\/100 B/);
+select("download");
+assert.equal(rows[0].output.textContent, "—");
+all.events.click();
+await flush();
+assert.equal(requests.length,1);
+select("real");
+requests.shift().resolve(speed("download"));
+await flush();
+assert.equal(requests.length,0);
+assert.equal(rows[0].output.textContent,"—");
+assert.equal(all.disabled,false);
+console.log("PROBE_DASHBOARD_MODE_AND_ACCOUNTING_PASS");

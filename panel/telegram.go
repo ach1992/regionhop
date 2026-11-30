@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"psi-panel/quality"
 	"sort"
 	"strconv"
 	"strings"
@@ -367,6 +368,8 @@ Use the buttons, or these commands:
 /test <i>name</i> — delay and exit IP
 /google <i>name</i> — is Google/Gemini open from its IP
 /remove <i>name</i>
+/download <i>name</i> — download throughput
+/upload <i>name</i> — upload throughput
 /regions — region codes
 /backup — send the backup file here`
 
@@ -400,7 +403,7 @@ func (a *app) tgCommand(c *tgCtx, cmd string, args []string) {
 			return
 		}
 		a.showDetail(c, args[0], "✅ Added and started. Connecting usually takes about a minute: press Refresh.")
-	case "restart", "on", "stop", "test", "google", "remove":
+	case "restart", "on", "stop", "test", "google", "remove", "download", "upload":
 		if len(args) < 1 || !validName(args[0]) {
 			c.show("Give a location name, like <code>/"+cmd+" nl</code>. See /list.", nil)
 			return
@@ -409,7 +412,7 @@ func (a *app) tgCommand(c *tgCtx, cmd string, args []string) {
 			c.show("There is no location named <code>"+html.EscapeString(args[0])+"</code>. See /list.", nil)
 			return
 		}
-		act := map[string]string{"restart": "r", "on": "o", "stop": "s", "test": "t", "google": "g", "remove": "x"}[cmd]
+		act := map[string]string{"restart": "r", "on": "o", "stop": "s", "test": "t", "google": "g", "remove": "x", "download": "download", "upload": "upload"}[cmd]
 		a.tgAction(c, act, args[0])
 	default:
 		c.show("Unknown command. See /help.", tgKB([]tgBtn{{"⬅ Menu", "m"}}))
@@ -486,10 +489,13 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 			return
 		}
 		a.showDetail(c, name, "⏹ Stopped.")
-	case "t", "g":
+	case "t", "g", "download", "upload":
 		mode, label := "real", "🧪 Testing…"
 		if act == "g" {
 			mode, label = "google", "🔎 Checking Google/Gemini…"
+		}
+		if act == "download" || act == "upload" {
+			mode, label = act, "Testing throughput…"
 		}
 		a.showDetail(c, name, label)
 		go func() { a.showDetail(c, name, a.probeNote(mode, name)) }()
@@ -513,6 +519,21 @@ func (a *app) probeNote(mode, name string) string {
 		ip = " · exit IP <code>" + html.EscapeString(r.IP) + "</code>"
 	}
 	switch {
+	case r.Speed != nil:
+		sp := r.Speed
+		result := "❌ " + html.EscapeString(sp.Error)
+		if r.OK && sp.Mbps != nil {
+			result = fmt.Sprintf("✅ <b>%.2f Mbps</b>", *sp.Mbps)
+		}
+		delivery := fmt.Sprintf("%d/%d B", sp.Bytes, sp.ExpectedBytes)
+		if sp.Direction == quality.Upload {
+			label := "HTTP accepted"
+			if sp.Confirmation == "receipt" {
+				label = "Exact receipt"
+			}
+			delivery = fmt.Sprintf("%s: %s · attempted: %d B", label, delivery, sp.AttemptedBytes)
+		}
+		return fmt.Sprintf("%s · %s · %s · %.0f ms · %d/%d flows", result, html.EscapeString(string(sp.Direction)), delivery, sp.DurationMs, sp.Completed, sp.Flows)
 	case !r.OK:
 		return "❌ " + html.EscapeString(r.Error)
 	case mode == "google" && r.Google == "blocked":

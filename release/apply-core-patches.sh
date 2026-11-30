@@ -10,3 +10,10 @@ for patch in "$release_dir"/core-patches/*.patch; do
   git -C "$core" apply --check "$patch"
   git -C "$core" apply --index "$patch"
 done
+
+# One implementation for manual panel and exact native-tunnel measurements.
+# Stage it so the signed release source archive includes the same code.
+quality="$core/psiphon/common/regionhopquality"
+mkdir -p "$quality"
+cp "$release_dir"/../panel/quality/*.go "$quality/"
+git -C "$core" add -- psiphon/common/regionhopquality

@@ -85,6 +85,16 @@
       <label class="location-check"><input type="checkbox" name="confirm_public"> {{t $lang "location.public_warning"}}</label>
     </div>
   </fieldset>
+  <fieldset class="location-fieldset"><legend>{{t $lang "smart.title"}}</legend>
+    <input type="hidden" name="smart_present" value="1">
+    <label class="location-check"><input type="checkbox" name="smart_enabled" {{if $f.Smart.Enabled}}checked{{end}}> {{t $lang "smart.enable"}}</label>
+    <div class="location-grid">
+      <div class="field"><label for="smart-download">{{t $lang "smart.download"}}</label><input id="smart-download" type="number" name="smart_download" min="0" step="any" dir="ltr" value="{{if $f.Smart.DownloadMbps}}{{$f.Smart.DownloadMbps}}{{end}}"></div>
+      <div class="field"><label for="smart-upload">{{t $lang "smart.upload"}}</label><input id="smart-upload" type="number" name="smart_upload" min="0" step="any" dir="ltr" value="{{if $f.Smart.UploadMbps}}{{$f.Smart.UploadMbps}}{{end}}"></div>
+      <div class="field"><label for="smart-interval">{{t $lang "smart.interval"}}</label><input id="smart-interval" type="number" name="smart_interval" min="1" step="1" dir="ltr" value="{{if $f.Smart.IntervalMinutes}}{{$f.Smart.IntervalMinutes}}{{end}}"></div>
+    </div>
+    <div class="card-sub">{{t $lang "smart.help"}}</div>
+  </fieldset>
   <div class="actions"><button type="submit">{{if $f.Editing}}{{t $lang "location.save"}}{{else}}{{t $lang "add.submit"}}{{end}}</button>{{if $f.Editing}}<a class="btn btn-ghost" href="{{url "/"}}">{{t $lang "nav.dashboard"}}</a>{{end}}</div>
 </form>
 <script>

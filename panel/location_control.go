@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"psi-panel/quality"
 	"strings"
 	"time"
 )
@@ -110,6 +111,15 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 	}
 	if id == "" {
 		http.NotFound(w, r)
+		return
+	}
+	if action == "test" {
+		mode := r.URL.Query().Get("mode")
+		if _, ok := quality.ParseMode(mode); !ok && mode != "tcp" && mode != "http" && mode != "real" && mode != "google" {
+			http.Error(w, "invalid mode", 400)
+			return
+		}
+		a.respondProbe(w, r, mode, id)
 		return
 	}
 	if err := a.locationAction(id, action); err != nil {

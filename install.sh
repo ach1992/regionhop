@@ -1135,7 +1135,7 @@ install_psictl() {
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-  echo "usage: psictl list | locations | show <id> | add < location.json | edit <id> < location.json | {start|stop|restart|remove|logs} <id> | panel-url | panel-logs | panel-restart | update | check-update" >&2
+  echo "usage: psictl list | locations | show <id> | add < location.json | edit <id> < location.json | test <id> <mode> | {start|stop|restart|remove|logs} <id> | panel-url | panel-logs | panel-restart | update | check-update" >&2
   echo "add/edit JSON: {\"location\":{\"name\":\"de-1\",\"region\":\"DE\",\"protocols\":[\"socks5\",\"http\"],\"socks_port\":0,\"http_port\":0,\"network_access\":\"local\"}}" >&2
 }
 control() (
@@ -1153,7 +1153,7 @@ control() (
 )
 cmd="${1:-}"
 case "$cmd" in
-  start|stop|restart|remove|logs|edit|show)
+  start|stop|restart|remove|logs|edit|show|test)
     if [[ ! "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]]; then
       echo "psictl $cmd: missing <name>" >&2
       usage
@@ -1167,6 +1167,11 @@ case "$cmd" in
   show) control "http://localhost/locations/$2" ;;
   add) control -X POST -H 'Content-Type: application/json' --data-binary @- http://localhost/locations/add ;;
   edit) control -X POST -H 'Content-Type: application/json' --data-binary @- "http://localhost/locations/$2/edit" ;;
+  test)
+    mode=${3:-real}
+    case "$mode" in tcp|http|real|google|download|upload|download-aggregate|upload-aggregate) ;; *) echo "invalid test mode" >&2; exit 2 ;; esac
+    control -X POST "http://localhost/locations/$2/test?mode=$mode" ;;
+
   start|stop|restart)
     if [[ -S /run/regionhop/control.sock ]]; then
       control -X POST "http://localhost/locations/$2/$cmd"

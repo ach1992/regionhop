@@ -179,6 +179,17 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 		protected["EnableLightProxy"] = false
 		protected["DisableTunnels"] = false
 	}
+	// Only the per-location setting may arm the native quality controller.
+	// Global imported JSON must not silently enable it.
+	protected["RegionHopSmartOptimization"] = t.Smart
+	protected["RegionHopQualityBudget"] = nil
+	if t.Smart != nil && t.Smart.Enabled {
+		budget, err := throughputBudget()
+		if err != nil {
+			return nil, err
+		}
+		protected["RegionHopQualityBudget"] = budget
+	}
 	for key, value := range protected {
 		setConfigValue(cfg, key, value)
 	}

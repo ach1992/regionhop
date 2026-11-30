@@ -26,6 +26,16 @@ func (t Tunnel) accessMode() string {
 // Normalize the input before persistence. A blank password on an unrelated
 // edit retains the current password; disabling authentication clears it.
 func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
+	if t.Smart == nil && previous != nil {
+		t.Smart = previous.Smart
+	}
+	if t.Smart != nil {
+		if err := t.Smart.Validate(); err != nil {
+			return t, err
+		}
+		copy := *t.Smart
+		t.Smart = &copy
+	}
 	t.Name = strings.TrimSpace(t.Name)
 	t.Region = strings.ToUpper(strings.TrimSpace(t.Region))
 	if !validName(t.Name) {
