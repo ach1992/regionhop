@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"psi-panel/quality"
 	"strconv"
 	"strings"
 	"time"
@@ -130,8 +131,9 @@ func dialOwnedService(ctx context.Context, unit string, expected serviceRuntime,
 }
 
 type diagnosticSnapshot struct {
-	spec    [32]byte
-	runtime serviceRuntime
+	spec       [32]byte
+	runtime    serviceRuntime
+	tunnelOnly bool
 }
 
 type diagnosticGuard struct {
@@ -171,10 +173,12 @@ func (a *app) diagnosticSnapshotLocked(name string) (proxyEndpoint, diagnosticSn
 	// A registry/config mismatch must never turn the stored password
 	// into a probe of some other protocol or endpoint.
 	var cfg struct {
-		EgressRegion                                                        string
-		LocalSocksProxyPort, LocalHttpProxyPort                             int
-		DisableLocalSocksProxy, DisableLocalHTTPProxy, RegionHopHTTPManaged bool
-		RegionHopSocksUsername, RegionHopSocksPassword                      string
+		EgressRegion                                                                     string
+		SplitTunnelOwnRegion, EnableLightProxyFallback, EnableLightProxy, DisableTunnels bool
+		SplitTunnelRegions                                                               []string
+		LocalSocksProxyPort, LocalHttpProxyPort                                          int
+		DisableLocalSocksProxy, DisableLocalHTTPProxy, RegionHopHTTPManaged              bool
+		RegionHopSocksUsername, RegionHopSocksPassword                                   string
 	}
 	if json.Unmarshal(body, &cfg) != nil || cfg.EgressRegion != t.Region ||
 		(cfg.RegionHopSocksUsername != e.Username || cfg.RegionHopSocksPassword != e.Password) ||
@@ -194,7 +198,7 @@ func (a *app) diagnosticSnapshotLocked(name string) (proxyEndpoint, diagnosticSn
 	if !state.live() {
 		return e, empty, fmt.Errorf("location service is not running")
 	}
-	return e, diagnosticSnapshot{spec: digest, runtime: state}, nil
+	return e, diagnosticSnapshot{spec: digest, runtime: state, tunnelOnly: !cfg.SplitTunnelOwnRegion && len(cfg.SplitTunnelRegions) == 0 && !cfg.EnableLightProxyFallback && !cfg.EnableLightProxy && !cfg.DisableTunnels}, nil
 }
 func (a *app) diagnosticEndpoint(name string) (proxyEndpoint, error) {
 	a.mu.Lock()
@@ -234,6 +238,13 @@ func (g *diagnosticGuard) dial(ctx context.Context, address string) (net.Conn, e
 }
 
 func (a *app) probeLocation(mode, name string) probeResult {
+	return a.probeLocationContext(context.Background(), mode, name)
+}
+func (a *app) probeLocationContext(ctx context.Context, mode, name string) probeResult {
+	if m, ok := quality.ParseMode(mode); ok {
+		s := a.measureLocation(ctx, m, name)
+		return probeResult{OK: s.OK, Error: s.Error, Speed: &s}
+	}
 	e, err := a.diagnosticEndpoint(name)
 	if err != nil {
 		return probeResult{Error: err.Error()}

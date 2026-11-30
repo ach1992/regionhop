@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"psi-panel/quality"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 type locationForm struct {
+	Smart                                                                                   quality.Settings
 	Editing                                                                                 bool
 	ID, Name, Region, CustomRegion, Access, InterfaceMode, InterfaceName, Allowed, Username string
 	Socks, HTTP, Auth, HasPassword                                                          bool
@@ -23,6 +25,9 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPort: t.SocksPort, HTTPPort: t.HTTPPort, Allowed: strings.Join(t.AllowedCIDRs, "\n")}
+	if t.Smart != nil {
+		f.Smart = *t.Smart
+	}
 	if _, ok := regionCodes[t.Region]; !ok {
 		f.Region = "custom"
 		f.CustomRegion = t.Region
@@ -60,6 +65,34 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 		Access: r.PostForm.Get("network_access"), AuthRequired: r.PostForm.Get("require_auth") == "on",
 		SocksUsername: r.PostForm.Get("username"), SocksPassword: r.PostForm.Get("password"),
 		Protocols: append([]string{}, r.PostForm["protocol"]...)}
+	if r.PostForm.Get("smart_present") == "1" {
+		settings := quality.Settings{Enabled: r.PostForm.Get("smart_enabled") == "on"}
+		t.Smart = &settings
+		for _, field := range []struct {
+			name  string
+			value *float64
+		}{
+			{"smart_download", &settings.DownloadMbps}, {"smart_upload", &settings.UploadMbps},
+		} {
+			if raw := r.PostForm.Get(field.name); raw != "" {
+				v, err := strconv.ParseFloat(raw, 64)
+				if err != nil {
+					return t, fmt.Errorf("invalid speed target")
+				}
+				*field.value = v
+			}
+		}
+		if raw := r.PostForm.Get("smart_interval"); raw != "" {
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return t, fmt.Errorf("invalid check interval")
+			}
+			settings.IntervalMinutes = v
+		}
+		if err := settings.Validate(); err != nil {
+			return t, err
+		}
+	}
 	if strings.TrimSpace(t.Name) == "" {
 		return t, fmt.Errorf("enter a location name")
 	}

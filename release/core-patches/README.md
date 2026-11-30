@@ -26,6 +26,13 @@ are produced from that patched tree.
   existing upstream channel without a client-side TUN or new privilege.
   Actual provider capability remains deployment-specific.
 
+- `0005-smart-optimization.patch`: exact same-region native tunnel
+  comparison/promotion, generation-aware TCP/UDP draining and recovery,
+  and immediate detection of a closed SSH mux. The shared measurement
+  and decision package is staged from `panel/quality` by
+  `apply-core-patches.sh`; the isolated real server test verifies
+  promotion and predecessor restoration without provider credentials.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the

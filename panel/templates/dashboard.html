@@ -44,7 +44,10 @@
         <button type="button" data-mode="http">{{t .Lang "probe.mode.http"}}</button>
         <button type="button" data-mode="real" class="active">{{t .Lang "probe.mode.real"}}</button>
         <button type="button" data-mode="google">{{t .Lang "probe.mode.google"}}</button>
+        <button type="button" data-mode="download">{{t .Lang "probe.mode.download"}}</button>
+        <button type="button" data-mode="upload">{{t .Lang "probe.mode.upload"}}</button>
       </div>
+      <label id="probe-aggregate-label" hidden><input id="probe-aggregate" type="checkbox"> {{t .Lang "probe.aggregate"}}</label>
       <button type="button" class="btn-sm" id="probe-test-all">{{t .Lang "probe.testall"}}</button>
       <span class="note" title="{{t .Lang "probe.tooltip"}}">ⓘ</span>
     </div>
@@ -52,7 +55,7 @@
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>{{t .Lang "table.name"}}</th><th>{{t .Lang "table.region"}}</th><th>{{t .Lang "table.socks"}}</th><th>{{t .Lang "table.status"}}</th><th>{{t .Lang "table.flag"}}</th><th>{{t .Lang "probe.latency"}}</th><th>{{t .Lang "probe.check"}}</th><th>{{t .Lang "table.actions"}}</th></tr>
+          <tr><th>{{t .Lang "table.name"}}</th><th>{{t .Lang "table.region"}}</th><th>{{t .Lang "table.socks"}}</th><th>{{t .Lang "table.status"}}</th><th>{{t .Lang "table.flag"}}</th><th id="probe-result-title">{{t .Lang "probe.latency"}}</th><th>{{t .Lang "probe.check"}}</th><th>{{t .Lang "table.actions"}}</th></tr>
         </thead>
         <tbody>
         {{$lang := .Lang}}
@@ -223,6 +226,14 @@
   if (!tabsEl) return; // no locations yet, toolbar isn't rendered
 
   var mode = "real";
+  var aggregate = document.getElementById("probe-aggregate");
+  var aggregateLabel = document.getElementById("probe-aggregate-label");
+  function speedMode(m) { return m === "download" || m === "upload"; }
+  function currentMode() { return mode + (speedMode(mode) && aggregate.checked ? "-aggregate" : ""); }
+  function resultTitle() {
+    aggregateLabel.hidden = !speedMode(mode);
+    document.getElementById("probe-result-title").textContent = speedMode(mode) ? {{t .Lang "probe.throughput"}} : {{t .Lang "probe.latency"}};
+  }
   var timeoutMsg = {{t .Lang "probe.timeout"}};
   var ipTitle = {{t .Lang "probe.ip"}};
   var googleOK = {{t .Lang "probe.google.ok"}};
@@ -232,11 +243,12 @@
     var btn = e.target.closest("button[data-mode]");
     if (!btn) return;
     mode = btn.getAttribute("data-mode");
+    resultTitle();
     tabsEl.querySelectorAll("button").forEach(function (b) { b.classList.toggle("active", b === btn); });
   });
 
-  function testRow(tr) {
-    var m = mode; // the tab at the time of the click, even if it is switched while "Test all" runs
+  function testRow(tr, m) {
+    m = m || currentMode();
     var name = tr.getAttribute("data-tunnel");
     var latencyEl = tr.querySelector('[data-role="latency"]');
     var btn = tr.querySelector('[data-role="check-btn"]');
@@ -249,7 +261,24 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (m === "google") {
+        if (res.speed) {
+          var sp = res.speed;
+          latencyEl.textContent = res.ok && Number.isFinite(sp.mbps) ? sp.mbps.toFixed(2) + " Mbps" : timeoutMsg;
+          var detail = document.createElement("div");
+          detail.className = "note";
+          detail.dir = "ltr";
+          detail.textContent = sp.bytes + "/" + sp.expectedBytes + " B · " + Math.round(sp.durationMs) + " ms · " + sp.completed + "/" + sp.flows;
+          latencyEl.appendChild(detail);
+          var route = [sp.coreProtocol, sp.region].filter(Boolean).join(" · ");
+          if (route) {
+            var routeEl = document.createElement("div");
+            routeEl.className = "note";
+            routeEl.dir = "ltr";
+            routeEl.textContent = route;
+            latencyEl.appendChild(routeEl);
+          }
+          latencyEl.title = [sp.error, sp.confirmation, sp.proxyProtocol].filter(Boolean).join(" · ");
+        } else if (m === "google") {
           // Green OK / red Blocked; the reason Google gave is in the tooltip.
           latencyEl.textContent = "";
           var badge = document.createElement("span");
@@ -290,8 +319,9 @@
     testAllBtn.addEventListener("click", function () {
       var rows = Array.prototype.slice.call(document.querySelectorAll("tr[data-tunnel]"));
       testAllBtn.disabled = true;
+      var selectedMode = currentMode();
       rows.reduce(function (chain, tr) {
-        return chain.then(function () { return testRow(tr); });
+        return chain.then(function () { return testRow(tr, selectedMode); });
       }, Promise.resolve()).finally(function () { testAllBtn.disabled = false; });
     });
   }

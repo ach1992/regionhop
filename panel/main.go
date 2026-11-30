@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"psi-panel/quality"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,6 +89,8 @@ func coreVersion() string {
 
 type app struct {
 	mu                sync.Mutex
+	throughputMu      sync.Mutex
+	smartSchedule     map[string]smartDue
 	sessions          *sessionStore
 	adminHash         string
 	creds             psiphonCreds
@@ -609,11 +612,16 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 		// synchronously in this request: the caller (the dashboard's JS)
 		// waits for the result and shows it.
 		mode := r.URL.Query().Get("mode")
-		if mode != "tcp" && mode != "http" && mode != "real" && mode != "google" {
+		if _, speed := quality.ParseMode(mode); speed {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", 405)
+				return
+			}
+		} else if mode != "tcp" && mode != "http" && mode != "real" && mode != "google" {
 			http.Error(w, "invalid mode", 400)
 			return
 		}
-		result := a.probeLocation(mode, name)
+		result := a.probeLocationContext(r.Context(), mode, name)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 		return

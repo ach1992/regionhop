@@ -438,6 +438,10 @@ func (a *app) saveLocationForm(input Tunnel, editID string) (int, error) {
 }
 func (a *app) saveLocationLocked(input Tunnel, editID string) (int, error) {
 	code, err := a.locations().save(input, editID)
+	if err == nil {
+		delete(a.smartSchedule, editID)
+		delete(a.smartSchedule, input.Name)
+	}
 	invalidateRows()
 	if a.onLocationChanged != nil {
 		a.onLocationChanged()
@@ -449,6 +453,9 @@ func (a *app) locationAction(id, action string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	err := a.locations().action(id, action)
+	if err == nil {
+		delete(a.smartSchedule, id)
+	}
 	invalidateRows()
 	if action == "remove" && a.onLocationChanged != nil {
 		a.onLocationChanged()

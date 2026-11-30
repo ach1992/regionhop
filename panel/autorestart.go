@@ -135,6 +135,7 @@ func (a *app) startAutoRestart() {
 		defer t.Stop()
 		for now := range t.C {
 			a.autoRestartTick(now)
+			a.smartTick(now)
 		}
 	}()
 }

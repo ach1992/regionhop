@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"psi-panel/quality"
 	"regexp"
 )
 
@@ -19,19 +20,20 @@ type LegacyHTTP struct {
 }
 
 type Tunnel struct {
-	Name            string      `json:"name"`
-	Region          string      `json:"region"`
-	SocksPort       int         `json:"socks_port"`
-	HTTPPort        int         `json:"http_port,omitempty"`
-	LegacyHTTP      *LegacyHTTP `json:"legacy_http,omitempty"`
-	Protocols       []string    `json:"protocols,omitempty"`
-	DisplayName     string      `json:"display_name,omitempty"`
-	Access          string      `json:"network_access,omitempty"`
-	ListenInterface string      `json:"listen_interface,omitempty"`
-	AllowedCIDRs    []string    `json:"allowed_cidrs,omitempty"`
-	AuthRequired    bool        `json:"auth_required,omitempty"`
-	SocksUsername   string      `json:"socks_username,omitempty"`
-	SocksPassword   string      `json:"socks_password,omitempty"`
+	Smart           *quality.Settings `json:"smart_optimization,omitempty"`
+	Name            string            `json:"name"`
+	Region          string            `json:"region"`
+	SocksPort       int               `json:"socks_port"`
+	HTTPPort        int               `json:"http_port,omitempty"`
+	LegacyHTTP      *LegacyHTTP       `json:"legacy_http,omitempty"`
+	Protocols       []string          `json:"protocols,omitempty"`
+	DisplayName     string            `json:"display_name,omitempty"`
+	Access          string            `json:"network_access,omitempty"`
+	ListenInterface string            `json:"listen_interface,omitempty"`
+	AllowedCIDRs    []string          `json:"allowed_cidrs,omitempty"`
+	AuthRequired    bool              `json:"auth_required,omitempty"`
+	SocksUsername   string            `json:"socks_username,omitempty"`
+	SocksPassword   string            `json:"socks_password,omitempty"`
 }
 
 // Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.

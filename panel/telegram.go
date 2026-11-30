@@ -367,6 +367,8 @@ Use the buttons, or these commands:
 /test <i>name</i> — delay and exit IP
 /google <i>name</i> — is Google/Gemini open from its IP
 /remove <i>name</i>
+/download <name> — download throughput
+/upload <name> — upload throughput
 /regions — region codes
 /backup — send the backup file here`
 
@@ -400,7 +402,7 @@ func (a *app) tgCommand(c *tgCtx, cmd string, args []string) {
 			return
 		}
 		a.showDetail(c, args[0], "✅ Added and started. Connecting usually takes about a minute: press Refresh.")
-	case "restart", "on", "stop", "test", "google", "remove":
+	case "restart", "on", "stop", "test", "google", "remove", "download", "upload":
 		if len(args) < 1 || !validName(args[0]) {
 			c.show("Give a location name, like <code>/"+cmd+" nl</code>. See /list.", nil)
 			return
@@ -409,7 +411,7 @@ func (a *app) tgCommand(c *tgCtx, cmd string, args []string) {
 			c.show("There is no location named <code>"+html.EscapeString(args[0])+"</code>. See /list.", nil)
 			return
 		}
-		act := map[string]string{"restart": "r", "on": "o", "stop": "s", "test": "t", "google": "g", "remove": "x"}[cmd]
+		act := map[string]string{"restart": "r", "on": "o", "stop": "s", "test": "t", "google": "g", "remove": "x", "download": "download", "upload": "upload"}[cmd]
 		a.tgAction(c, act, args[0])
 	default:
 		c.show("Unknown command. See /help.", tgKB([]tgBtn{{"⬅ Menu", "m"}}))
@@ -486,10 +488,13 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 			return
 		}
 		a.showDetail(c, name, "⏹ Stopped.")
-	case "t", "g":
+	case "t", "g", "download", "upload":
 		mode, label := "real", "🧪 Testing…"
 		if act == "g" {
 			mode, label = "google", "🔎 Checking Google/Gemini…"
+		}
+		if act == "download" || act == "upload" {
+			mode, label = act, "Testing throughput…"
 		}
 		a.showDetail(c, name, label)
 		go func() { a.showDetail(c, name, a.probeNote(mode, name)) }()
@@ -515,6 +520,9 @@ func (a *app) probeNote(mode, name string) string {
 	switch {
 	case !r.OK:
 		return "❌ " + html.EscapeString(r.Error)
+	case r.Speed != nil && r.Speed.Mbps != nil:
+		sp := r.Speed
+		return fmt.Sprintf("✅ <b>%.2f Mbps</b> · %d B · %.0f ms · %d/%d flows · %s %s", *sp.Mbps, sp.Bytes, sp.DurationMs, sp.Completed, sp.Flows, html.EscapeString(sp.CoreProtocol), html.EscapeString(sp.Region))
 	case mode == "google" && r.Google == "blocked":
 		return "🚫 Google/Gemini is <b>blocked</b> from this IP" + ip + "\n<i>" + html.EscapeString(r.Detail) + "</i>\nTip: 🔄 New IP and test again."
 	case mode == "google":

@@ -1,0 +1,144 @@
+package quality
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func fixture(t *testing.T, h http.HandlerFunc) (Budget, Dial, *tls.Config, *atomic.Int64) {
+	t.Helper()
+	s := httptest.NewTLSServer(h)
+	t.Cleanup(s.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(s.Certificate())
+	b := Budget{s.URL, 64 << 10, 32 << 10, 3 * time.Second, 3}
+	var dials atomic.Int64
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		dials.Add(1)
+		if addr != s.Listener.Addr().String() {
+			return nil, fmt.Errorf("unexpected destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	return b, dial, &tls.Config{RootCAs: roots}, &dials
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func TestMeasureSingleAndAggregate(t *testing.T) {
+	var received atomic.Int64
+	b, dial, tlsConfig, dials := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__down" {
+			n, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+			io.CopyN(w, zeros{}, n)
+			return
+		}
+		if r.URL.Path != "/__up" || r.Method != http.MethodPost {
+			t.Error("unexpected endpoint")
+			w.WriteHeader(404)
+			return
+		}
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		received.Add(n)
+		w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
+		w.WriteHeader(204)
+	})
+	for _, mode := range []Mode{{Download, false}, {Upload, false}, {Download, true}, {Upload, true}} {
+		got := measure(context.Background(), b, mode, dial, tlsConfig)
+		want := b.DownloadBytes
+		if mode.Direction == Upload {
+			want = b.UploadBytes
+		}
+		flows := 1
+		if mode.Aggregate {
+			flows = b.AggregateFlows
+		}
+		if !got.OK || got.Mbps == nil || *got.Mbps <= 0 || got.Bytes != want || got.ExpectedBytes != want || got.Completed != flows || got.Flows != flows || got.DurationMs <= 0 {
+			t.Fatalf("bad result for %+v: %+v", mode, got)
+		}
+		if mode.Direction == Upload && got.Confirmation != "receipt" {
+			t.Fatal(got)
+		}
+	}
+	if received.Load() != 2*b.UploadBytes || dials.Load() != 2+int64(2*b.AggregateFlows) {
+		t.Fatalf("bad budget or flow count: received=%d dials=%d", received.Load(), dials.Load())
+	}
+}
+
+func TestInvalidTransfersNeverBecomeSpeed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    Mode
+		handler http.HandlerFunc
+	}{
+		{"forbidden", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) }},
+		{"redirect", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "https://untrusted.invalid/", 302) }},
+		{"partial", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", r.URL.Query().Get("bytes"))
+			w.Write([]byte("short"))
+		}},
+		{"wrong-length", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("short")) }},
+		{"oversized", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) {
+			n, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+			w.Header().Set("Transfer-Encoding", "chunked")
+			io.CopyN(w, zeros{}, n+1)
+		}},
+		{"compression", Mode{Download, false}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("fake"))
+		}},
+		{"missing-receipt", Mode{Upload, false}, func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); w.WriteHeader(200) }},
+		{"wrong-receipt", Mode{Upload, false}, func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("X-RegionHop-Received-Bytes", "1")
+			w.WriteHeader(200)
+		}},
+		{"timeout", Mode{Download, true}, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, dial, tlsConfig, dials := fixture(t, tc.handler)
+			if tc.name == "timeout" {
+				b.Timeout = 100 * time.Millisecond
+			}
+			r := measure(context.Background(), b, tc.mode, dial, tlsConfig)
+			if r.OK || r.Mbps != nil || r.Error == "" {
+				t.Fatalf("invalid sample accepted: %+v", r)
+			}
+			if tc.name == "redirect" && dials.Load() != 1 {
+				t.Fatal("redirect followed")
+			}
+		})
+	}
+}
+
+func TestBudgetValidation(t *testing.T) {
+	for _, origin := range []string{"http://example.com", "https://user:pass@example.com", "https://example.com/private", "https://example.com/?url=x", "https://example.com#x", "https://example.com:99999"} {
+		b := DefaultBudget()
+		b.Origin = origin
+		if b.Validate() == nil {
+			t.Fatalf("accepted %q", origin)
+		}
+	}
+	b := DefaultBudget()
+	b.AggregateFlows = 0
+	if b.Validate() == nil {
+		t.Fatal("zero flows accepted")
+	}
+}

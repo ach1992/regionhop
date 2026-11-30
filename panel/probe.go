@@ -19,12 +19,13 @@ import (
 
 // probeResult is what a latency test reports back to the dashboard.
 type probeResult struct {
-	OK        bool   `json:"ok"`
-	LatencyMs int    `json:"latencyMs"`
-	Error     string `json:"error,omitempty"`
-	IP        string `json:"ip,omitempty"`     // exit address as seen by websites; empty if the lookup failed
-	Google    string `json:"google,omitempty"` // google mode only: "ok" or "blocked"
-	Detail    string `json:"detail,omitempty"` // google mode only: why it was judged blocked
+	Speed     *throughputResult `json:"speed,omitempty"`
+	OK        bool              `json:"ok"`
+	LatencyMs int               `json:"latencyMs"`
+	Error     string            `json:"error,omitempty"`
+	IP        string            `json:"ip,omitempty"`     // exit address as seen by websites; empty if the lookup failed
+	Google    string            `json:"google,omitempty"` // google mode only: "ok" or "blocked"
+	Detail    string            `json:"detail,omitempty"` // google mode only: why it was judged blocked
 }
 
 // probeTargetHost is a single fixed, well-known endpoint used for every

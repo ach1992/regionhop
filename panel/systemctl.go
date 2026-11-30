@@ -197,9 +197,11 @@ type psiphonNotice struct {
 	NoticeType string `json:"noticeType"`
 	Timestamp  string `json:"timestamp"` // RFC3339 with fixed-width fraction: compares correctly as a string
 	Data       struct {
-		Count  int    `json:"count"`
-		Port   int    `json:"port"`
-		Region string `json:"serverRegion"`
+		Count        int    `json:"count"`
+		Port         int    `json:"port"`
+		Region       string `json:"serverRegion"`
+		Protocol     string `json:"protocol"`
+		DiagnosticID string `json:"diagnosticID"`
 	} `json:"data"`
 }
 

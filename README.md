@@ -63,7 +63,7 @@ a `psictl` command.
 - 🤖 **Telegram bot** — manage the panel from Telegram with buttons: add a location, restart, test, remove, get the backup
 - 🔗 **3x-ui integration** — every location is added to your 3x-ui panel as an authenticated or unauthenticated SOCKS/HTTP outbound, automatically
 - 🔐 **HTTPS for the panel** — use a certificate you already have (typed in, or read from 3x-ui)
-- ⌨️ **SSH-side control** — `psictl list|locations|show|add|edit|start|stop|restart|remove|logs` for anyone who prefers the terminal
+- ⌨️ **SSH-side control** — `psictl list|locations|show|add|edit|start|stop|restart|remove|test|logs` for anyone who prefers the terminal
 - ⚙️ **systemd-native** — every tunnel and the panel itself are ordinary systemd services: `systemctl status`, `journalctl`, auto-restart on failure, all work as expected
 - 🔄 **Self-updating** — one command pulls the latest release and restarts the panel; the dashboard tells you when one's available
 - 🌐 **Multi-language panel** — English, فارسی (Vazirmatn font, RTL), العربية (RTL), Русский, 中文; a switcher on every page, remembered per browser
@@ -165,6 +165,49 @@ Open the panel URL printed at the end of setup, sign in, and:
    location again, up to a "give up after N tries" limit (default 5, so a
    check that can never pass can't loop forever), then moves on to the next
    location. Outcomes are logged (`psictl panel-logs`).
+
+## Throughput diagnostics and Smart Optimization
+
+The location test toolbar measures Download or Upload using one flow, or
+Concurrent for aggregate throughput. A failed or incomplete transfer is
+reported as an error, not zero Mbps. Measured speed includes HTTPS setup
+and transfer time; short samples are not sustained capacity guarantees.
+The native Core protocol and provider-reported region appear only when
+the route is attributable. The public test origin confirms upload HTTP
+acceptance; a controlled origin can additionally return an exact receipt.
+
+Smart Optimization is off unless enabled for a location. Set the download
+and upload objectives independently (zero disables that objective), and
+choose the check interval in minutes. These are objectives, never rate
+limits. Two consecutive valid below-target observations are required;
+the Core evaluates an alternative from the same provider-reported region,
+then repeats both measurements. It keeps the existing tunnel if the
+alternative is invalid or fails the comparison. Current TCP/UDP
+associations remain on their original tunnel until they close; new
+connections use the verified replacement. A failed replacement can
+restore its still-live predecessor. Native reconnection remains available
+when no predecessor survives. This is not a guarantee against ordinary
+network failures or operator stop/restart.
+
+Automatic selection currently operates with one established native
+tunnel, not with a configured multi-tunnel pool, split/direct routing,
+light proxy, packet TUN mode, or explicit target server. It does not
+change the provider's protocol policy, available capacity, or server
+eligibility. The existing scheduler coordinates checks across locations;
+stopped locations are not started by optimization.
+
+Trusted host-side diagnostic settings (environment of the panel):
+`REGIONHOP_SPEED_ORIGIN` (HTTPS origin, default
+`https://speed.cloudflare.com`), `REGIONHOP_SPEED_DOWNLOAD_BYTES`
+(default 3145728), `REGIONHOP_SPEED_UPLOAD_BYTES` (2097152),
+`REGIONHOP_SPEED_TIMEOUT` (45s), and `REGIONHOP_SPEED_FLOWS` (3).
+The byte budget is shared by concurrent flows. For automatic checks,
+the settings are rendered into the location's Core configuration on
+save/reconfiguration. A controlled origin implements GET
+`/__down?bytes=N` and POST `/__up` with a complete upload response
+header `X-RegionHop-Received-Bytes: N`. No diagnostic request can
+choose an arbitrary origin. Larger budgets are appropriate for
+sustained capacity tests, but use more provider traffic.
 
 ## SOCKS5 UDP, DNS and QUIC
 
@@ -432,6 +475,7 @@ psictl remove de-1
 psictl start de-1           # enable + start a location
 psictl stop de-1
 psictl restart de-1
+psictl test de-1 download   # download Mbps (upload, download-aggregate, upload-aggregate)
 psictl logs de-1            # last 200 journal lines
 psictl panel-url             # print the panel's address again (run as root)
 psictl panel-restart

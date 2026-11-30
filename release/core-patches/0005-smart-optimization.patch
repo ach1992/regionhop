@@ -1,0 +1,1644 @@
+diff --git a/psiphon/config.go b/psiphon/config.go
+index dc26118..5b29256 100644
+--- a/psiphon/config.go
++++ b/psiphon/config.go
+@@ -25,6 +25,7 @@ import (
+ 	"encoding/binary"
+ 	"encoding/json"
+ 	"fmt"
++	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
+ 	"io/ioutil"
+ 	"net/http"
+ 	"os"
+@@ -74,6 +75,8 @@ const (
+ // corresponding fields are int pointers. nil means no value was supplied and
+ // to use the default; a non-nil pointer to 0 means no timeout.
+ type Config struct {
++	RegionHopSmartOptimization *quality.Settings `json:",omitempty"`
++	RegionHopQualityBudget     *quality.Budget   `json:",omitempty"`
+ 	// DataRootDirectory is the directory in which to store persistent files,
+ 	// which contain information such as server entries. By default, current
+ 	// working directory.
+diff --git a/psiphon/controller.go b/psiphon/controller.go
+index 3aa858e..531be95 100644
+--- a/psiphon/controller.go
++++ b/psiphon/controller.go
+@@ -63,6 +63,8 @@ import (
+ // connect to; establishes and monitors tunnels; and runs local proxies which
+ // route traffic through the tunnels.
+ type Controller struct {
++	regionHopSmart                          *regionHopSmart
++	regionHopTrialRegion                    string // protected by tunnelMutex
+ 	config                                  *Config
+ 	runCtx                                  context.Context
+ 	stopRunning                             context.CancelFunc
+@@ -461,7 +463,7 @@ func (controller *Controller) Run(ctx context.Context) {
+ 	// currently distributed to in-proxy proxies
+ 
+ 	if !controller.config.DisableTunnels {
+-
++		controller.regionHopSmart = newRegionHopSmart(controller)
+ 		if !controller.config.DisableLocalSocksProxy {
+ 			socksProxy, err := NewSocksProxy(controller.config, controller, listenIP)
+ 			if err != nil {
+@@ -496,6 +498,10 @@ func (controller *Controller) Run(ctx context.Context) {
+ 
+ 		controller.runWaitGroup.Add(1)
+ 		go controller.runTunnels()
++		if controller.regionHopSmart.requests != nil {
++			controller.runWaitGroup.Add(1)
++			go controller.regionHopSmart.serve()
++		}
+ 
+ 		if controller.config.LightProxyTestFetchAddress != "" {
+ 			controller.runWaitGroup.Add(1)
+@@ -1422,6 +1428,10 @@ func (controller *Controller) establishTunnelWatcher() {
+ // restarted to fill the pool.
+ func (controller *Controller) runTunnels() {
+ 	defer controller.runWaitGroup.Done()
++	smart := controller.regionHopSmart
++	if smart == nil {
++		smart = &regionHopSmart{controller: controller}
++	}
+ 
+ 	// Start running
+ 
+@@ -1430,6 +1440,17 @@ loop:
+ 	for {
+ 		select {
+ 
++		case req := <-smart.requests:
++			smart.start(req)
++		case result := <-smart.results:
++			smart.measured(result)
++		case <-smart.cancelled():
++			smart.finish(regionHopQualityReport{Outcome: "check canceled; retained"})
++		case <-smart.search:
++			smart.finish(regionHopQualityReport{Outcome: "no eligible candidate within diagnostic budget; retained"})
++		case <-smart.drainTick:
++			smart.reap()
++
+ 		case <-controller.signalRestartEstablishing:
+ 
+ 			// signalRestartEstablishing restarts any establishment in progress. One
+@@ -1446,6 +1467,9 @@ loop:
+ 			}
+ 
+ 		case failedTunnel := <-controller.failedTunnels:
++			if smart.failed(failedTunnel) {
++				continue
++			}
+ 			NoticeWarning("tunnel failed: %s", failedTunnel.dialParams.ServerEntry.GetDiagnosticID())
+ 			controller.terminateTunnel(failedTunnel)
+ 
+@@ -1458,6 +1482,9 @@ loop:
+ 			controller.startEstablishing()
+ 
+ 		case connectedTunnel := <-controller.connectedTunnels:
++			if smart.connected(connectedTunnel) {
++				continue
++			}
+ 
+ 			// Tunnel establishment has two phases: connection and activation.
+ 			//
+@@ -1605,8 +1632,10 @@ loop:
+ 
+ 	// Stop running
+ 
++	smart.shutdown()
+ 	controller.stopEstablishing()
+ 	controller.terminateAllTunnels()
++	smart.workers.Wait()
+ 
+ 	// Drain tunnel channels
+ 	close(controller.connectedTunnels)
+@@ -1649,6 +1678,7 @@ func (controller *Controller) SignalSeededNewSLOK() {
+ // detected that it has failed. The Controller will signal runTunnels to create
+ // a new tunnel and/or remove the tunnel from the list of active tunnels.
+ func (controller *Controller) SignalTunnelFailure(tunnel *Tunnel) {
++	tunnel.regionHopFailed.Store(true)
+ 	// Don't block. Assumes the receiver has a buffer large enough for
+ 	// the typical number of operated tunnels. In case there's no room,
+ 	// terminate the tunnel (runTunnels won't get a signal in this case,
+@@ -1882,6 +1912,9 @@ func (controller *Controller) isActiveTunnelServerEntry(
+ 
+ 	controller.tunnelMutex.Lock()
+ 	defer controller.tunnelMutex.Unlock()
++	if controller.regionHopTrialRegion != "" && serverEntry.Region != controller.regionHopTrialRegion {
++		return true
++	}
+ 	for _, activeTunnel := range controller.tunnels {
+ 		if activeTunnel.dialParams.ServerEntry.IpAddress == serverEntry.IpAddress {
+ 			return true
+@@ -2043,6 +2076,9 @@ func (controller *Controller) Dial(
+ 	remoteAddr string, downstreamConn net.Conn) (conn net.Conn, err error) {
+ 
+ 	conn, isLightProxy, err := controller.dial(remoteAddr, downstreamConn)
++	if std_errors.Is(err, errRegionHopRetired) {
++		conn, isLightProxy, err = controller.dial(remoteAddr, downstreamConn)
++	}
+ 
+ 	if controller.config.EnableLightProxyFallback && err == nil {
+ 		// See comment in RecordClientEvent.
+diff --git a/psiphon/regionhop_smart.go b/psiphon/regionhop_smart.go
+new file mode 100644
+index 0000000..28ce5f7
+--- /dev/null
++++ b/psiphon/regionhop_smart.go
+@@ -0,0 +1,561 @@
++// RegionHop quality optimization uses the native establishment pipeline and
++// exact authenticated tunnel channels. It never introduces another listener
++// for user traffic, another profile, or an untunneled fallback.
++package psiphon
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++
++	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
++)
++
++const regionHopQualitySocket = "quality.sock"
++const regionHopCandidateWait = 2 * time.Minute // diagnostic search budget, not a tunnel or traffic limit
++var errRegionHopRetired = errors.New("quality-selected tunnel changed before channel open")
++
++type regionHopCheck struct {
++	ctx   context.Context
++	reply chan regionHopQualityReport
++}
++type regionHopQualityReport struct {
++	Outcome           string        `json:"outcome"`
++	Current           *quality.Pair `json:"current,omitempty"`
++	Candidate         *quality.Pair `json:"candidate,omitempty"`
++	Protocol          string        `json:"protocol,omitempty"`
++	CandidateProtocol string        `json:"candidate_protocol,omitempty"`
++}
++type regionHopMeasured struct {
++	request                        *regionHopCheck
++	initial                        bool
++	current, candidate             quality.Pair
++	repeatCurrent, repeatCandidate quality.Pair
++	candidateUDP                   bool
++}
++
++// Mutable trial state belongs exclusively to runTunnels. The private
++// control handler and measurement worker communicate through channels.
++type regionHopSmart struct {
++	controller *Controller
++	settings   quality.Settings
++	budget     quality.Budget
++	requests   chan *regionHopCheck
++	results    chan regionHopMeasured
++	workers    sync.WaitGroup
++
++	history                     quality.History
++	request                     *regionHopCheck
++	ctx                         context.Context
++	cancel                      context.CancelFunc
++	search                      <-chan time.Time
++	incumbent, shadow, draining *Tunnel
++	drainTick                   <-chan time.Time
++	baseline                    quality.Pair
++}
++
++func newRegionHopSmart(c *Controller) *regionHopSmart {
++	s := &regionHopSmart{controller: c}
++	settings := c.config.RegionHopSmartOptimization
++	if settings == nil || !settings.Enabled {
++		return s
++	}
++	b := quality.DefaultBudget()
++	if c.config.RegionHopQualityBudget != nil {
++		b = *c.config.RegionHopQualityBudget
++	}
++	if settings.Validate() != nil || b.Validate() != nil {
++		NoticeWarning("RegionHop quality: invalid diagnostic configuration; optimization inactive")
++		return s
++	}
++	// These other native modes continue operating normally. A same-region
++	// shadow promotion has not been qualified for them.
++	if c.config.IsSplitTunnelEnabled() || c.config.EnableLightProxyFallback || c.config.EnableLightProxy ||
++		c.config.PacketTunnelTunFileDescriptor > 0 || c.config.TargetServerEntry != "" {
++		NoticeInfo("RegionHop quality: optimization unavailable for current native tunnel mode")
++		return s
++	}
++	s.settings, s.budget = *settings, b
++	s.requests = make(chan *regionHopCheck)
++	s.results = make(chan regionHopMeasured)
++	return s
++}
++
++func (s *regionHopSmart) serve() {
++	defer s.controller.runWaitGroup.Done()
++	path := filepath.Join(s.controller.config.DataRootDirectory, regionHopQualitySocket)
++	if f, err := os.Lstat(path); err == nil {
++		if f.Mode()&os.ModeSocket == 0 {
++			NoticeWarning("RegionHop quality: control path is not a socket")
++			return
++		}
++		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
++			c.Close()
++			NoticeWarning("RegionHop quality: control socket already active")
++			return
++		}
++		if err := os.Remove(path); err != nil {
++			NoticeWarning("RegionHop quality: cannot remove stale socket")
++			return
++		}
++	} else if !os.IsNotExist(err) {
++		NoticeWarning("RegionHop quality: cannot inspect control socket")
++		return
++	}
++	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		NoticeWarning("RegionHop quality: cannot listen on private socket")
++		return
++	}
++	defer l.Close()
++	if err := os.Chmod(path, 0600); err != nil {
++		NoticeWarning("RegionHop quality: cannot protect private socket")
++		return
++	}
++	server := &http.Server{
++		ReadHeaderTimeout: 5 * time.Second,
++		BaseContext:       func(net.Listener) context.Context { return s.controller.runCtx },
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if r.Method != http.MethodPost || r.URL.Path != "/check" {
++				http.NotFound(w, r)
++				return
++			}
++			req := &regionHopCheck{ctx: r.Context(), reply: make(chan regionHopQualityReport, 1)}
++			select {
++			case s.requests <- req:
++			case <-r.Context().Done():
++				return
++			}
++			select {
++			case report := <-req.reply:
++				w.Header().Set("Content-Type", "application/json")
++				_ = json.NewEncoder(w).Encode(report)
++			case <-r.Context().Done():
++			}
++		}),
++	}
++	stop := context.AfterFunc(s.controller.runCtx, func() { _ = server.Close() })
++	defer stop()
++	if err := server.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
++		NoticeWarning("RegionHop quality: private control server failed")
++	}
++}
++
++func (s *regionHopSmart) cancelled() <-chan struct{} {
++	if s.ctx == nil {
++		return nil
++	}
++	return s.ctx.Done()
++}
++
++func regionHopRoute(t *Tunnel) string {
++	return fmt.Sprintf("%p/%d", t, t.establishedTime.UnixNano())
++}
++func regionHopRegion(t *Tunnel) string   { return t.dialParams.ServerEntry.Region }
++func regionHopProtocol(t *Tunnel) string { return t.dialParams.TunnelProtocol }
++
++func (s *regionHopSmart) start(r *regionHopCheck) {
++	if r.ctx.Err() != nil {
++		return
++	}
++	if s.request != nil {
++		r.reply <- regionHopQualityReport{Outcome: "busy"}
++		return
++	}
++	c := s.controller
++	c.tunnelMutex.Lock()
++	var active *Tunnel
++	if len(c.tunnels) == 1 && c.tunnelPoolSize == 1 {
++		active = c.tunnels[0]
++	}
++	c.tunnelMutex.Unlock()
++	if active == nil || c.isEstablishing || !active.regionHopUsable() || (c.config.EgressRegion != "" && regionHopRegion(active) != c.config.EgressRegion) {
++		s.history = quality.History{}
++		r.reply <- regionHopQualityReport{Outcome: "no stable single active tunnel"}
++		return
++	}
++	if s.draining != nil {
++		r.reply <- regionHopQualityReport{Outcome: "previous tunnel draining; retained working route"}
++		return
++	}
++	s.request = r
++	s.ctx, s.cancel = context.WithCancel(r.ctx)
++	s.incumbent = active
++	s.launch(true)
++}
++
++func (s *regionHopSmart) measure(ctx context.Context, t *Tunnel) quality.Pair {
++	dial := func(ctx context.Context, addr string) (net.Conn, error) {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		conn, split, err := t.DialTCPChannel(addr, true, nil)
++		if err != nil {
++			return nil, err
++		}
++		if split || conn == nil {
++			if conn != nil {
++				conn.Close()
++			}
++			return nil, errors.New("not a tunneled channel")
++		}
++		if err := ctx.Err(); err != nil {
++			conn.Close()
++			return nil, err
++		}
++		return conn, nil
++	}
++	b := s.budget
++	p := quality.Pair{Region: regionHopRegion(t)}
++	latencyBudget := b
++	latencyBudget.DownloadBytes = 1
++	latencyBudget.AggregateFlows = 1
++	latency := quality.Measure(ctx, latencyBudget, quality.Mode{Direction: quality.Download}, dial)
++	if !latency.OK {
++		return p
++	}
++	p.LatencyMs = latency.DurationMs
++	p.Download = quality.Measure(ctx, b, quality.Mode{Direction: quality.Download}, dial)
++	if !p.Download.OK {
++		return p
++	}
++	p.Upload = quality.Measure(ctx, b, quality.Mode{Direction: quality.Upload}, dial)
++	return p
++}
++func (s *regionHopSmart) launch(initial bool) {
++	ctx, req, old, next := s.ctx, s.request, s.incumbent, s.shadow
++	baseline := s.baseline
++	s.workers.Add(1)
++	go func() {
++		defer s.workers.Done()
++		r := regionHopMeasured{request: req, initial: initial}
++		if initial {
++			r.current = s.measure(ctx, old)
++		} else {
++			r.current = baseline
++			r.candidate = s.measure(ctx, next)
++			if s.settings.Prefer(r.current, r.candidate) {
++				r.repeatCurrent = s.measure(ctx, old)
++				r.repeatCandidate = s.measure(ctx, next)
++				if s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && ctx.Err() == nil {
++					// Do not replace the native SOCKS UDP contract with
++					// a TCP-only candidate. Probe the exact new carrier
++					// without touching an existing association or sending
++					// user data. End-to-end forwarding is tested separately.
++					if s.controller.config.DisableLocalSocksProxy || strings.EqualFold(strings.TrimSpace(s.controller.config.RegionHopUDPTransport), "disabled") {
++						r.candidateUDP = true
++					} else if carrier, err := s.controller.openRegionHopUDPTransportOnTunnel(next); err == nil {
++						r.candidateUDP = carrier.Close() == nil
++					}
++				}
++			}
++		}
++		select {
++		case s.results <- r:
++		case <-ctx.Done():
++		}
++	}()
++}
++func (s *regionHopSmart) current() bool {
++	c := s.controller
++	c.tunnelMutex.Lock()
++	defer c.tunnelMutex.Unlock()
++	return len(c.tunnels) == 1 && c.tunnelPoolSize == 1 &&
++		c.tunnels[0] == s.incumbent && s.incumbent.regionHopUsable()
++}
++func (s *regionHopSmart) measured(r regionHopMeasured) {
++	if r.request != s.request || s.request == nil {
++		return
++	}
++	if s.ctx.Err() != nil || !s.current() {
++		s.history = quality.History{}
++		s.finish(regionHopQualityReport{Outcome: "active route changed"})
++		return
++	}
++	report := regionHopQualityReport{Current: &r.current, Protocol: regionHopProtocol(s.incumbent)}
++	if r.initial {
++		if !r.current.Valid() {
++			s.history = quality.History{}
++			report.Outcome = "invalid quality sample; retained"
++			s.finish(report)
++			return
++		}
++		if !s.history.Observe(s.settings, regionHopRoute(s.incumbent), r.current) {
++			report.Outcome = "targets met"
++			if s.settings.Below(r.current) {
++				report.Outcome = "first below-target sample; retained"
++			}
++			s.finish(report)
++			return
++		}
++		if s.controller.isEstablishing {
++			report.Outcome = "native establishment in progress; retained"
++			s.finish(report)
++			return
++		}
++		s.baseline = r.current
++		s.controller.tunnelMutex.Lock()
++		s.controller.regionHopTrialRegion = r.current.Region
++		s.controller.tunnelMutex.Unlock()
++		s.search = time.After(regionHopCandidateWait)
++		s.controller.startEstablishing()
++		return
++	}
++	report.Candidate = &r.candidate
++	report.CandidateProtocol = regionHopProtocol(s.shadow)
++	if s.settings.Prefer(r.current, r.candidate) && s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && r.candidateUDP && s.promote() {
++		report.Current = &r.repeatCurrent
++		report.Candidate = &r.repeatCandidate
++		report.Outcome = "switched new flows to verified same-region tunnel"
++		s.history = quality.History{}
++	} else {
++		report.Outcome = "no consistently better candidate; retained"
++		if s.settings.Prefer(r.current, r.candidate) && s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && !r.candidateUDP {
++			report.Outcome = "candidate UDP carrier unverified; retained"
++		}
++	}
++	s.finish(report)
++}
++
++// Intercept only a requested quality trial. Normal establishment is
++// untouched, including native tactics, protocol preferences and pool size.
++func (s *regionHopSmart) connected(t *Tunnel) bool {
++	if s.search == nil {
++		return false
++	}
++	if s.ctx.Err() != nil || !s.current() {
++		s.finish(regionHopQualityReport{Outcome: "native route changed; retained"})
++		return false
++	}
++	if regionHopRegion(t) != regionHopRegion(s.incumbent) ||
++		t.dialParams.ServerEntry.IpAddress == s.incumbent.dialParams.ServerEntry.IpAddress {
++		s.controller.discardTunnel(t)
++		return true
++	}
++	s.controller.stopEstablishing()
++	s.search = nil
++	ctx, cancel := context.WithTimeout(s.ctx, regionHopCandidateWait)
++	err := t.Activate(ctx, s.controller, false)
++	cancel()
++	if err != nil {
++		s.controller.discardTunnel(t)
++		s.finish(regionHopQualityReport{Outcome: "candidate activation failed; retained"})
++		return true
++	}
++	s.shadow = t
++	s.launch(false)
++	return true
++}
++
++// Promote exactly the measured candidate, not a subsequent reconnection.
++// The retired tunnel retains existing native channels until they close.
++func (s *regionHopSmart) promote() bool {
++	c := s.controller
++	old, next := s.incumbent, s.shadow
++	c.tunnelMutex.Lock()
++	if len(c.tunnels) != 1 || c.tunnelPoolSize != 1 || c.tunnels[0] != old ||
++		s.draining != nil || !next.regionHopUsable() || !old.regionHopRetire() {
++		c.tunnelMutex.Unlock()
++		return false
++	}
++	c.tunnels[0] = next
++	c.nextTunnel = 0
++	s.shadow = nil
++	s.draining = old
++	c.tunnelMutex.Unlock()
++	s.announce(next)
++	s.drainTick = time.After(time.Second)
++	return true
++}
++
++func (s *regionHopSmart) announce(t *Tunnel) {
++	NoticeTunnels(1)
++	NoticeActiveTunnel(t.dialParams.ServerEntry.GetDiagnosticID(), regionHopProtocol(t))
++	NoticeConnectedServerRegion(regionHopRegion(t))
++	if err := PromoteServerEntry(s.controller.config, t.dialParams.ServerEntry.IpAddress); err != nil {
++		NoticeWarning("RegionHop quality: cannot record preferred server")
++	}
++}
++
++// Keep the native reporter on the retired tunnel until its final status
++// request completes. Then transfer the role to the current active tunnel.
++func (s *regionHopSmart) closeDrain() {
++	t := s.draining
++	s.draining = nil
++	s.drainTick = nil
++	if t == nil {
++		return
++	}
++	t.Close(false)
++	if current := s.controller.getNextActiveTunnel(0); current != nil {
++		current.regionHopBecomeReporter()
++	}
++}
++func (s *regionHopSmart) reap() {
++	s.drainTick = nil
++	if s.draining == nil {
++		return
++	}
++	if s.draining.regionHopDrained() {
++		s.closeDrain()
++		return
++	}
++	s.drainTick = time.After(time.Second)
++}
++
++// Before native recovery, restore the still-live incumbent if a newly
++// preferred tunnel fails while its predecessor is draining.
++func (s *regionHopSmart) failed(t *Tunnel) bool {
++	if t == s.draining {
++		s.closeDrain()
++		return true
++	}
++	if s.request != nil && (t == s.shadow || t == s.incumbent) {
++		shadow := t == s.shadow
++		s.history = quality.History{}
++		s.finish(regionHopQualityReport{Outcome: "trial tunnel failed; retained"})
++		if shadow {
++			return true
++		}
++	}
++	if s.draining != nil {
++		c := s.controller
++		c.tunnelMutex.Lock()
++		if len(c.tunnels) == 1 && c.tunnels[0] == t && s.draining.regionHopResume() {
++			old := s.draining
++			s.draining = nil
++			s.drainTick = nil
++			c.tunnels[0] = old
++			c.nextTunnel = 0
++			c.tunnelMutex.Unlock()
++			t.Close(false)
++			s.announce(old)
++			s.history = quality.History{}
++			NoticeInfo("RegionHop quality: restored predecessor after candidate failure")
++			return true
++		}
++		c.tunnelMutex.Unlock()
++		s.closeDrain()
++	}
++	return false
++}
++
++func (s *regionHopSmart) finish(report regionHopQualityReport) {
++	if s.request == nil {
++		return
++	}
++	if s.ctx.Err() != nil {
++		s.history = quality.History{}
++	}
++	req := s.request
++	if report.Current == nil && s.baseline.Valid() {
++		report.Current = &quality.Pair{}
++		*report.Current = s.baseline
++		if s.incumbent != nil {
++			report.Protocol = regionHopProtocol(s.incumbent)
++		}
++	}
++	s.request = nil
++	if s.cancel != nil {
++		s.cancel()
++	}
++	s.ctx, s.cancel = nil, nil
++	if s.search != nil {
++		s.controller.stopEstablishing()
++	}
++	s.search = nil
++	s.controller.tunnelMutex.Lock()
++	s.controller.regionHopTrialRegion = ""
++	s.controller.tunnelMutex.Unlock()
++	if s.shadow != nil {
++		s.shadow.Close(true)
++		s.shadow = nil
++	}
++	s.incumbent = nil
++	s.baseline = quality.Pair{}
++	req.reply <- report
++	NoticeInfo("RegionHop quality: %s", report.Outcome)
++	// Tactics may have changed the native pool while establishing the
++	// trial. Do not suppress the ordinary recovery/fill operation.
++	if _, outstanding := s.controller.numTunnels(); outstanding > 0 && s.controller.runCtx.Err() == nil {
++		s.controller.startEstablishing()
++	}
++}
++
++func (s *regionHopSmart) shutdown() {
++	if s.request != nil {
++		s.finish(regionHopQualityReport{Outcome: "controller stopped"})
++	}
++	if s.draining != nil {
++		s.draining.Close(false)
++		s.draining = nil
++	}
++}
++
++// Channel accounting is opt-in. It counts both existing channels and
++// in-progress channel opens, including the native UDP carrier.
++func (t *Tunnel) regionHopBeginChannel() (bool, error) {
++	if t.config.RegionHopSmartOptimization == nil || !t.config.RegionHopSmartOptimization.Enabled {
++		return false, nil
++	}
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	if t.regionHopRetiring {
++		return false, errRegionHopRetired
++	}
++	if t.isClosed || !t.isActivated || t.regionHopFailed.Load() {
++		return false, net.ErrClosed
++	}
++	t.regionHopChannels++
++	return true, nil
++}
++func (t *Tunnel) regionHopEndChannel() {
++	t.mutex.Lock()
++	t.regionHopChannels--
++	t.mutex.Unlock()
++}
++func (t *Tunnel) regionHopUsable() bool {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	return t.isActivated && !t.isClosed && !t.regionHopFailed.Load() && t.conn != nil && !t.conn.IsClosed()
++}
++func (t *Tunnel) regionHopRetire() bool {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	if t.isClosed || !t.isActivated || t.regionHopFailed.Load() || t.conn == nil || t.conn.IsClosed() {
++		return false
++	}
++	t.regionHopRetiring = true
++	return true
++}
++func (t *Tunnel) regionHopResume() bool {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	if t.isClosed || !t.isActivated || t.regionHopFailed.Load() || t.conn == nil || t.conn.IsClosed() {
++		return false
++	}
++	t.regionHopRetiring = false
++	return true
++}
++func (t *Tunnel) regionHopDrained() bool {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	return t.regionHopChannels == 0
++}
++func (t *Tunnel) regionHopBecomeReporter() {
++	if t.isStatusReporter.Swap(true) {
++		return
++	}
++	select {
++	case t.regionHopReporterChanged <- struct{}{}:
++	default:
++	}
++}
+diff --git a/psiphon/regionhop_udp_proxy.go b/psiphon/regionhop_udp_proxy.go
+index 9a03425..02db1b6 100644
+--- a/psiphon/regionhop_udp_proxy.go
++++ b/psiphon/regionhop_udp_proxy.go
+@@ -35,6 +35,7 @@ type regionHopUDPProxy struct {
+ 	mu          sync.Mutex
+ 	closed      bool
+ 	session     *regionHopUDPSession
++	sessions    map[*Tunnel]*regionHopUDPSession
+ 	packetPorts *regionHopUDPIDs
+ 	now         func() time.Time
+ }
+@@ -55,6 +56,11 @@ func (p *regionHopUDPProxy) acquire(a *regionHopUDPAssociation) (*regionHopUDPSe
+ 	if p.closed {
+ 		return nil, net.ErrClosed
+ 	}
++	// In an explicitly optimized location, new associations follow the
++	// currently active generation. Old associations keep their carrier.
++	if controller, ok := p.source.(*Controller); ok && controller.regionHopSmart != nil && controller.regionHopSmart.requests != nil {
++		return p.acquireGeneration(a, controller)
++	}
+ 	if p.session != nil && p.session.add(a) {
+ 		return p.session, nil
+ 	}
+@@ -62,6 +68,63 @@ func (p *regionHopUDPProxy) acquire(a *regionHopUDPAssociation) (*regionHopUDPSe
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	session, err := p.newSession(a, t)
++	if err == nil {
++		p.session = session
++	}
++	return session, err
++}
++
++func (p *regionHopUDPProxy) acquireGeneration(a *regionHopUDPAssociation, c *Controller) (*regionHopUDPSession, error) {
++	if p.sessions == nil {
++		p.sessions = make(map[*Tunnel]*regionHopUDPSession)
++	}
++	for tunnel, s := range p.sessions {
++		s.mu.Lock()
++		closed := s.closed
++		s.mu.Unlock()
++		if closed {
++			delete(p.sessions, tunnel)
++		}
++	}
++	// A switch may race the first native channel open. Refresh only on
++	// that explicit retirement signal, not on arbitrary user errors.
++	for attempt := 0; attempt < 2; attempt++ {
++		active := c.regionHopUDPTunnels()
++		for _, tunnel := range active {
++			if s := p.sessions[tunnel]; s != nil && s.add(a) {
++				return s, nil
++			}
++		}
++		var lastErr error
++		for _, tunnel := range active {
++			carrier, err := c.openRegionHopUDPTransportOnTunnel(tunnel)
++			if errors.Is(err, errRegionHopRetired) {
++				lastErr = err
++				break
++			}
++			if err != nil {
++				lastErr = err
++				continue
++			}
++			s, err := p.newSession(a, carrier)
++			if err != nil {
++				return nil, err
++			}
++			p.sessions[tunnel] = s
++			return s, nil
++		}
++		if !errors.Is(lastErr, errRegionHopRetired) {
++			if lastErr == nil {
++				lastErr = fmt.Errorf("no active tunnel")
++			}
++			return nil, lastErr
++		}
++	}
++	return nil, errRegionHopRetired
++}
++
++func (p *regionHopUDPProxy) newSession(a *regionHopUDPAssociation, t regionHopUDPTransport) (*regionHopUDPSession, error) {
+ 	// Packet server NAT/flow state survives replacement of an SSH channel.
+ 	// udpgw closes its old sockets when replacing the channel, so its
+ 	// allocator is local to the carrier. Both reclaim retired identities.
+@@ -79,7 +142,6 @@ func (p *regionHopUDPProxy) acquire(a *regionHopUDPAssociation) (*regionHopUDPSe
+ 		s.Close()
+ 		return nil, fmt.Errorf("UDP channel closed during initialization")
+ 	}
+-	p.session = s
+ 	return s, nil
+ }
+ 
+@@ -88,10 +150,15 @@ func (p *regionHopUDPProxy) Close() {
+ 	p.closed = true
+ 	s := p.session
+ 	p.session = nil
++	sessions := p.sessions
++	p.sessions = nil
+ 	p.mu.Unlock()
+ 	if s != nil {
+ 		s.Close()
+ 	}
++	for _, s := range sessions {
++		s.Close()
++	}
+ }
+ 
+ // UDP has no remote end-of-flow acknowledgement. Use upstream's native
+diff --git a/psiphon/regionhop_udp_transport.go b/psiphon/regionhop_udp_transport.go
+index 1a3a0c7..1aa6362 100644
+--- a/psiphon/regionhop_udp_transport.go
++++ b/psiphon/regionhop_udp_transport.go
+@@ -321,6 +321,44 @@ func (p *regionHopUDPPacket) readFrame(expectedTarget func(uint16) netip.AddrPor
+ // is intentionally not used: it may select split-tunnel or light-proxy paths.
+ // No assumptions about the provider's capabilities are encoded as allowlists.
+ func (controller *Controller) openRegionHopUDPTransport() (regionHopUDPTransport, error) {
++	t, err := controller.openRegionHopUDPTransportOnce()
++	if errors.Is(err, errRegionHopRetired) {
++		return controller.openRegionHopUDPTransportOnce()
++	}
++	return t, err
++}
++func (controller *Controller) openRegionHopUDPTransportOnce() (regionHopUDPTransport, error) {
++	tunnels := controller.regionHopUDPTunnels()
++	var lastErr error
++	for _, tunnel := range tunnels {
++		transport, err := controller.openRegionHopUDPTransportOnTunnel(tunnel)
++		if err == nil {
++			return transport, nil
++		}
++		if errors.Is(err, errRegionHopRetired) {
++			return nil, err
++		}
++		lastErr = err
++	}
++	if lastErr == nil {
++		lastErr = fmt.Errorf("no active tunnel")
++	}
++	return nil, fmt.Errorf("no usable UDP channel: %w", lastErr)
++}
++
++func (controller *Controller) regionHopUDPTunnels() []*Tunnel {
++	controller.tunnelMutex.Lock()
++	tunnels := append([]*Tunnel(nil), controller.tunnels...)
++	start := controller.nextTunnel
++	controller.tunnelMutex.Unlock()
++
++	if len(tunnels) > 1 && start > 0 && start < len(tunnels) {
++		tunnels = append(tunnels[start:], tunnels[:start]...)
++	}
++	return tunnels
++}
++
++func (controller *Controller) openRegionHopUDPTransportOnTunnel(tunnel *Tunnel) (regionHopUDPTransport, error) {
+ 	mode := strings.ToLower(strings.TrimSpace(controller.config.RegionHopUDPTransport))
+ 	if mode == "" {
+ 		mode = "auto"
+@@ -337,49 +375,48 @@ func (controller *Controller) openRegionHopUDPTransport() (regionHopUDPTransport
+ 	if gatewayErr != nil || host == "" || portErr != nil || n == 0 {
+ 		gatewayErr = fmt.Errorf("invalid configured udpgw endpoint")
+ 	}
+-	controller.tunnelMutex.Lock()
+-	tunnels := append([]*Tunnel(nil), controller.tunnels...)
+-	start := controller.nextTunnel
+-	controller.tunnelMutex.Unlock()
+ 
+ 	var lastErr error
+-	for i := range tunnels {
+-		tunnel := tunnels[(start+i)%len(tunnels)]
+-		if mode != "packet" {
+-			if gatewayErr != nil {
+-				lastErr = gatewayErr
+-			} else {
+-				conn, split, err := tunnel.DialTCPChannel(gateway, true, nil)
+-				if err == nil && conn != nil && !split {
+-					NoticeInfo("RegionHop UDP transport: udpgw channel established")
+-					return &regionHopUDPGW{conn}, nil
+-				}
+-				if conn != nil {
+-					conn.Close()
+-				}
+-				lastErr = err
+-				if lastErr == nil {
+-					lastErr = fmt.Errorf("udpgw channel unavailable")
+-				}
++
++	if mode != "packet" {
++		if gatewayErr != nil {
++			lastErr = gatewayErr
++		} else {
++			conn, split, err := tunnel.DialTCPChannel(gateway, true, nil)
++			if errors.Is(err, errRegionHopRetired) {
++				return nil, err
+ 			}
+-		}
+-		if mode != "udpgw" {
+-			// The upstream server permits only one packet channel. Do not
+-			// replace an independently configured native TUN client's channel.
+-			if controller.config.PacketTunnelTunFileDescriptor > 0 {
+-				lastErr = fmt.Errorf("packet channel already owned by TUN client")
+-				continue
++			if err == nil && conn != nil && !split {
++				NoticeInfo("RegionHop UDP transport: udpgw channel established")
++				return &regionHopUDPGW{conn}, nil
+ 			}
+-			conn, err := tunnel.DialPacketTunnelChannel()
+-			if err == nil {
+-				NoticeInfo("RegionHop UDP transport: packet channel established")
+-				return newRegionHopUDPPacket(conn), nil
++			if conn != nil {
++				conn.Close()
+ 			}
+ 			lastErr = err
++			if lastErr == nil {
++				lastErr = fmt.Errorf("udpgw channel unavailable")
++			}
++		}
++	}
++	if mode != "udpgw" {
++		// The upstream server permits only one packet channel. Do not
++		// replace an independently configured native TUN client's channel.
++		if controller.config.PacketTunnelTunFileDescriptor > 0 {
++			return nil, fmt.Errorf("packet channel already owned by TUN client")
+ 		}
++		conn, err := tunnel.DialPacketTunnelChannel()
++		if errors.Is(err, errRegionHopRetired) {
++			return nil, err
++		}
++		if err == nil {
++			NoticeInfo("RegionHop UDP transport: packet channel established")
++			return newRegionHopUDPPacket(conn), nil
++		}
++		lastErr = err
+ 	}
+ 	if lastErr == nil {
+-		lastErr = fmt.Errorf("no active tunnel")
++		lastErr = fmt.Errorf("no usable UDP channel")
+ 	}
+-	return nil, fmt.Errorf("no usable UDP channel: %w", lastErr)
++	return nil, lastErr
+ }
+diff --git a/psiphon/server/regionhop_smart_integration_test.go b/psiphon/server/regionhop_smart_integration_test.go
+new file mode 100644
+index 0000000..8f4eea7
+--- /dev/null
++++ b/psiphon/server/regionhop_smart_integration_test.go
+@@ -0,0 +1,463 @@
++// Exercise the real native establishment/selection path against two local
++// Psiphon servers and an exact-receipt TLS origin in a disposable namespace.
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
++	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
++	xproxy "golang.org/x/net/proxy"
++)
++
++type regionHopQualityFixtureServer struct {
++	entry   string
++	address string
++	stop    func()
++}
++
++func regionHopStartQualityServer(t *testing.T, ip, region, publicKey, privateKey string, bytesPerSecond int64) regionHopQualityFixtureServer {
++	t.Helper()
++	dir := t.TempDir()
++	l, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := l.Addr().(*net.TCPAddr).Port
++	l.Close()
++	configJSON, rules, osl, _, entry, err := GenerateConfig(&GenerateConfigParams{
++		ServerIPAddress: ip, TunnelProtocolPorts: map[string]int{"SSH": port},
++		ServerEntrySignaturePublicKey: publicKey, ServerEntrySignaturePrivateKey: privateKey,
++		Region: region, ProviderID: "1234ABCD",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	write := func(name string, b []byte) string {
++		path := filepath.Join(dir, name)
++		if err := os.WriteFile(path, b, 0600); err != nil {
++			t.Fatal(err)
++		}
++		return path
++	}
++	var cfg map[string]any
++	if err := json.Unmarshal(configJSON, &cfg); err != nil {
++		t.Fatal(err)
++	}
++	var rate map[string]any
++	if err := json.Unmarshal(rules, &rate); err != nil {
++		t.Fatal(err)
++	}
++	defaultRules, ok := rate["DefaultRules"].(map[string]any)
++	if !ok {
++		t.Fatalf("unexpected fixture rule keys: %v", rate)
++	}
++	defaultRules["IdleTCPPortForwardTimeoutMilliseconds"] = 120000
++	defaultRules["IdleUDPPortForwardTimeoutMilliseconds"] = 120000
++	defaultRules["RateLimits"] = map[string]any{
++		"ReadBytesPerSecond": bytesPerSecond, "WriteBytesPerSecond": bytesPerSecond,
++		"ReadUnthrottledBytes": 0, "WriteUnthrottledBytes": 0,
++	}
++	rules, err = json.Marshal(rate)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg["TrafficRulesFilename"] = write("traffic.json", rules)
++	cfg["OSLConfigFilename"] = write("osl.json", osl)
++	cfg["PsinetDatabaseFilename"] = write("psinet.json", []byte("{}"))
++	cfg["LogFilename"] = filepath.Join(dir, "server.log")
++	cfg["LogLevel"] = "debug"
++	cfg["LoadMonitorPeriodSeconds"] = 0
++	cfg["AllowBogons"] = true
++	configJSON, err = json.Marshal(cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	configPath := write("server.json", configJSON)
++	child := exec.Command(os.Args[0], "-test.run", "^TestRegionHopNativeUDPServerChild$", "-test.v")
++	child.Env = append(os.Environ(), "REGIONHOP_NATIVE_SERVER_CONFIG="+configPath, "TMPDIR="+dir)
++	childLog, err := os.Create(filepath.Join(dir, "child.log"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	child.Stdout, child.Stderr = childLog, childLog
++	if err := child.Start(); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- child.Wait() }()
++	stopped := false
++	stop := func() {
++		if stopped {
++			return
++		}
++		stopped = true
++		_ = child.Process.Signal(os.Interrupt)
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			_ = child.Process.Kill()
++			<-done
++		}
++		childLog.Close()
++	}
++	t.Cleanup(func() {
++		stop()
++		if t.Failed() {
++			for _, name := range []string{"child.log", "server.log"} {
++				b, _ := os.ReadFile(filepath.Join(dir, name))
++				if len(b) > 8000 {
++					b = b[len(b)-8000:]
++				}
++				t.Logf("%s: %s", name, b)
++			}
++		}
++	})
++	address := net.JoinHostPort(ip, strconv.Itoa(port))
++	deadline := time.Now().Add(15 * time.Second)
++	for {
++		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
++		if err == nil {
++			conn.Close()
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("server %s not ready", ip)
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	return regionHopQualityFixtureServer{string(entry), address, stop}
++}
++
++type regionHopZeroReader struct{}
++
++func (regionHopZeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
++
++func regionHopQualityOrigin(t *testing.T) *httptest.Server {
++	t.Helper()
++	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/__down":
++			n, err := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
++			if err != nil || n <= 0 {
++				w.WriteHeader(400)
++				return
++			}
++			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
++			_, _ = io.CopyN(w, regionHopZeroReader{}, n)
++		case "/__up":
++			n, err := io.Copy(io.Discard, r.Body)
++			if err != nil || n != r.ContentLength {
++				w.WriteHeader(400)
++				return
++			}
++			w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
++			w.WriteHeader(204)
++		default:
++			w.WriteHeader(404)
++		}
++	}))
++	t.Cleanup(s.Close)
++	ca := filepath.Join(t.TempDir(), "origin-ca.pem")
++	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SSL_CERT_FILE", ca)
++	return s
++}
++
++func TestRegionHopNativeSmartSelection(t *testing.T) {
++	if os.Getenv("REGIONHOP_NATIVE_SMART_SERVER") != "1" {
++		t.Skip("isolated network namespace only")
++	}
++	regionHopRequireIsolatedServer(t)
++	origin := regionHopQualityOrigin(t)
++	publicKey, privateKey, err := protocol.NewServerEntrySignatureKeyPair()
++	if err != nil {
++		t.Fatal(err)
++	}
++	old := regionHopStartQualityServer(t, "127.0.0.1", "US", publicKey, privateKey, 512<<10)
++	candidate := regionHopStartQualityServer(t, "127.0.0.2", "US", publicKey, privateKey, 0)
++	dir := t.TempDir()
++	b := quality.DefaultBudget()
++	b.Origin = origin.URL
++	b.DownloadBytes, b.UploadBytes = 2<<20, 2<<20
++	b.Timeout = 15 * time.Second
++	cfgJSON, err := json.Marshal(map[string]any{
++		"ClientVersion": "1", "ClientPlatform": "RegionHopQualityTest",
++		"SponsorId": "0000000000000000", "PropagationChannelId": "0000000000000000",
++		"ServerEntrySignaturePublicKey":  publicKey,
++		"DisableRemoteServerListFetcher": true, "DisableDSLFetcher": true, "DisableTactics": true,
++		"DisableLocalHTTPProxy": true, "LimitTunnelProtocols": []string{"SSH"},
++		"DataRootDirectory": dir, "NetworkID": "WIFI-regionhop-quality", "EgressRegion": "US",
++		"TunnelPoolSize": 1, "ConnectionWorkerPoolSize": 1,
++		"RegionHopSocksAccess": "local", "RegionHopSocksUsername": "u", "RegionHopSocksPassword": "p",
++		"RegionHopUDPTransport": "udpgw", "EmitDiagnosticNotices": true,
++		"RegionHopSmartOptimization": quality.Settings{Enabled: true, DownloadMbps: 20, UploadMbps: 20, IntervalMinutes: 1},
++		"RegionHopQualityBudget":     b,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := psiphon.LoadConfig(cfgJSON)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cfg.Commit(false); err != nil {
++		t.Fatal(err)
++	}
++	if err := psiphon.OpenDataStore(cfg); err != nil {
++		t.Fatal(err)
++	}
++	defer psiphon.CloseDataStore()
++	entries, err := protocol.DecodeServerEntryList(old.entry+"\n"+candidate.entry, time.Now().UTC().Format(time.RFC3339), protocol.SERVER_ENTRY_SOURCE_EMBEDDED)
++	if err != nil || len(entries) != 2 {
++		t.Fatalf("server entries=%d %v", len(entries), err)
++	}
++	if err := psiphon.StoreServerEntries(cfg, entries, true); err != nil {
++		t.Fatal(err)
++	}
++	if err := psiphon.PromoteServerEntry(cfg, "127.0.0.1"); err != nil {
++		t.Fatal(err)
++	}
++	controller, err := psiphon.NewController(cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	portChan := make(chan int, 1)
++	routeChan := make(chan string, 32)
++	psiphon.ResetNoticeWriter()
++	defer psiphon.ResetNoticeWriter()
++	if err := psiphon.SetNoticeWriter(psiphon.NewNoticeReceiver(func(notice []byte) {
++		typ, payload, e := psiphon.GetNotice(notice)
++		if e != nil {
++			return
++		}
++		switch typ {
++		case "ListeningSocksProxyPort":
++			select {
++			case portChan <- int(payload["port"].(float64)):
++			default:
++			}
++		case "ActiveTunnel":
++			if id, ok := payload["diagnosticID"].(string); ok {
++				select {
++				case routeChan <- id:
++				default:
++				}
++			}
++		}
++	})); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() { defer close(done); controller.Run(ctx) }()
++	defer func() {
++		cancel()
++		select {
++		case <-done:
++		case <-time.After(20 * time.Second):
++			t.Error("controller shutdown timed out")
++		}
++	}()
++	var port int
++	select {
++	case port = <-portChan:
++	case <-time.After(20 * time.Second):
++		t.Fatal("proxy listener timeout")
++	}
++	var firstID string
++	select {
++	case firstID = <-routeChan:
++	case <-time.After(30 * time.Second):
++		t.Fatal("active route timeout")
++	}
++	if firstID != entries[0].GetDiagnosticID() {
++		t.Fatalf("incorrect first route %s", firstID)
++	}
++	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
++	d, err := xproxy.SOCKS5("tcp", proxyAddr, &xproxy.Auth{User: "u", Password: "p"}, &net.Dialer{Timeout: 5 * time.Second})
++	if err != nil {
++		t.Fatal(err)
++	}
++	echo, err := net.Listen("tcp", "192.0.2.2:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer echo.Close()
++	go func() {
++		for {
++			c, err := echo.Accept()
++			if err != nil {
++				return
++			}
++			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
++		}
++	}()
++	existing, err := d.Dial("tcp", echo.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer existing.Close()
++	ping := func(conn net.Conn, msg string) {
++		conn.SetDeadline(time.Now().Add(5 * time.Second))
++		if _, err := io.WriteString(conn, msg); err != nil {
++			t.Fatal(err)
++		}
++		data := make([]byte, len(msg))
++		if _, err := io.ReadFull(conn, data); err != nil || string(data) != msg {
++			t.Fatalf("echo=%q %v", data, err)
++		}
++	}
++	ping(existing, "before quality check")
++	udpOrigin := regionHopTestUDPEcho(t, "192.0.2.2")
++	control, relay := regionHopTestSOCKSAssociate(t, proxyAddr, 0)
++	defer control.Close()
++	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp.Close()
++	msg := []byte("old association")
++	if !bytes.Equal(regionHopTestUDPRequest(t, udp, relay, udpOrigin, "", msg), msg) {
++		t.Fatal("initial UDP")
++	}
++	socket := filepath.Join(dir, "quality.sock")
++	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
++	}}
++	defer tr.CloseIdleConnections()
++	client := &http.Client{Transport: tr, Timeout: 90 * time.Second}
++	type report struct {
++		Outcome            string
++		Current, Candidate *quality.Pair
++	}
++	check := func() report {
++		resp, err := client.Post("http://local/check", "application/json", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer resp.Body.Close()
++		var r report
++		if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&r) != nil {
++			t.Fatalf("quality response %d", resp.StatusCode)
++		}
++		t.Logf("quality outcome: %s", r.Outcome)
++		if r.Current != nil && r.Current.Valid() {
++			t.Logf("current dl=%.2f ul=%.2f", *r.Current.Download.Mbps, *r.Current.Upload.Mbps)
++		}
++		if r.Candidate != nil && r.Candidate.Valid() {
++			t.Logf("candidate dl=%.2f ul=%.2f", *r.Candidate.Download.Mbps, *r.Candidate.Upload.Mbps)
++		}
++		return r
++	}
++	first := check()
++	if first.Outcome != "first below-target sample; retained" {
++		t.Fatalf("first outcome %+v", first)
++	}
++	second := check()
++	if !strings.HasPrefix(second.Outcome, "switched new flows") {
++		t.Fatalf("second outcome %+v", second)
++	}
++	select {
++	case next := <-routeChan:
++		if next != entries[1].GetDiagnosticID() {
++			t.Fatalf("incorrect selected route %s", next)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("promotion notice missing")
++	}
++	ping(existing, "old TCP survived")
++	if !bytes.Equal(regionHopTestUDPRequest(t, udp, relay, udpOrigin, "", msg), msg) {
++		t.Fatal("old UDP lost")
++	}
++	newer, err := d.Dial("tcp", echo.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer newer.Close()
++	ping(newer, "new TCP works")
++	control2, relay2 := regionHopTestSOCKSAssociate(t, proxyAddr, 0)
++	defer control2.Close()
++	udp2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp2.Close()
++	if !bytes.Equal(regionHopTestUDPRequest(t, udp2, relay2, udpOrigin, "", msg), msg) {
++		t.Fatal("new UDP unavailable")
++	}
++	// Optional matched, larger transfers for controlled capacity profiling;
++	// no public provider traffic and no throughput requirement in CI.
++	if os.Getenv("REGIONHOP_NATIVE_QUALITY_BENCHMARK") == "1" {
++		budget := b
++		budget.DownloadBytes, budget.UploadBytes = 128<<20, 128<<20
++		budget.Timeout = 45 * time.Second
++		direct := func(ctx context.Context, addr string) (net.Conn, error) {
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}
++		proxyDialer, ok := d.(xproxy.ContextDialer)
++		if !ok {
++			t.Fatal("SOCKS dialer lacks context")
++		}
++		tunneled := func(ctx context.Context, addr string) (net.Conn, error) {
++			return proxyDialer.DialContext(ctx, "tcp", addr)
++		}
++		for repeat := 1; repeat <= 2; repeat++ {
++			for _, mode := range []quality.Mode{{Direction: quality.Download}, {Direction: quality.Upload}, {Direction: quality.Download, Aggregate: true}, {Direction: quality.Upload, Aggregate: true}} {
++				for _, route := range []struct {
++					name string
++					dial quality.Dial
++				}{{"direct", direct}, {"native-SSH", tunneled}} {
++					result := quality.Measure(ctx, budget, mode, route.dial)
++					if !result.OK || result.Mbps == nil {
++						t.Fatalf("capacity fixture %s %+v: %+v", route.name, mode, result)
++					}
++					t.Logf("CAPACITY repeat=%d route=%s direction=%s flows=%d Mbps=%.2f duration_ms=%.1f bytes=%d", repeat, route.name, mode.Direction, result.Flows, *result.Mbps, result.DurationMs, result.Bytes)
++				}
++			}
++		}
++		ping(existing, "old TCP after capacity tests")
++	}
++	// Keep both old channels open, then fail the exact new server.
++	candidate.stop()
++	newer.SetDeadline(time.Now().Add(5 * time.Second))
++	_, _ = newer.Write([]byte("trigger failed route"))
++	_, _ = newer.Read(make([]byte, 1))
++	select {
++	case restored := <-routeChan:
++		if restored != firstID {
++			t.Fatalf("wrong rollback %s", restored)
++		}
++	case <-time.After(45 * time.Second):
++		t.Fatal("predecessor rollback timed out")
++	}
++	ping(existing, "predecessor retained")
++	if !bytes.Equal(regionHopTestUDPRequest(t, udp, relay, udpOrigin, "", msg), msg) {
++		t.Fatal("old UDP after rollback")
++	}
++	final, err := d.Dial("tcp", echo.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer final.Close()
++	ping(final, "new flows restored")
++	fmt.Println("REAL-QUALITY-EXACT-PROMOTION-DRAIN-ROLLBACK-PASS")
++}
+diff --git a/psiphon/tunnel.go b/psiphon/tunnel.go
+index 3b50330..090f30a 100644
+--- a/psiphon/tunnel.go
++++ b/psiphon/tunnel.go
+@@ -81,7 +81,11 @@ type Tunnel struct {
+ 	mutex                          *sync.Mutex
+ 	config                         *Config
+ 	isActivated                    bool
+-	isStatusReporter               bool
++	isStatusReporter               atomic.Bool
++	regionHopReporterChanged       chan struct{}
++	regionHopChannels              int
++	regionHopRetiring              bool
++	regionHopFailed                atomic.Bool
+ 	isDiscarded                    bool
+ 	isClosed                       bool
+ 	dialParams                     *DialParameters
+@@ -371,7 +375,8 @@ func (tunnel *Tunnel) Activate(
+ 	}
+ 
+ 	tunnel.isActivated = true
+-	tunnel.isStatusReporter = isStatusReporter
++	tunnel.isStatusReporter.Store(isStatusReporter)
++	tunnel.regionHopReporterChanged = make(chan struct{}, 1)
+ 	tunnel.serverContext = serverContext
+ 
+ 	// establishDuration is the elapsed time between the controller starting tunnel
+@@ -628,6 +633,17 @@ func (tunnel *Tunnel) DialTCPChannel(
+ 	alwaysTunneled bool,
+ 	downstreamConn net.Conn) (net.Conn, bool, error) {
+ 
++	lease, err := tunnel.regionHopBeginChannel()
++	if err != nil {
++		return nil, false, err
++	}
++	handedOff := false
++	defer func() {
++		if lease && !handedOff {
++			tunnel.regionHopEndChannel()
++		}
++	}()
++
+ 	channelType := "direct-tcpip"
+ 	if alwaysTunneled && tunnel.config.IsSplitTunnelEnabled() {
+ 		// This channel type is only necessary in split tunnel mode.
+@@ -652,10 +668,21 @@ func (tunnel *Tunnel) DialTCPChannel(
+ 		tunnel:         tunnel,
+ 		downstreamConn: downstreamConn}
+ 
+-	return newBytesTransferredConn(conn, tunnel), false, nil
++	handedOff = true
++	return newBytesTransferredConn(conn, tunnel, lease), false, nil
+ }
+ 
+ func (tunnel *Tunnel) DialPacketTunnelChannel() (net.Conn, error) {
++	lease, err := tunnel.regionHopBeginChannel()
++	if err != nil {
++		return nil, err
++	}
++	handedOff := false
++	defer func() {
++		if lease && !handedOff {
++			tunnel.regionHopEndChannel()
++		}
++	}()
+ 
+ 	channel, err := tunnel.dialChannel(protocol.PACKET_TUNNEL_CHANNEL_TYPE, "")
+ 	if err != nil {
+@@ -673,7 +700,8 @@ func (tunnel *Tunnel) DialPacketTunnelChannel() (net.Conn, error) {
+ 
+ 	// Packet tunnel byte counts include TCP/UDP/IP headers.
+ 
+-	return newBytesTransferredConn(conn, tunnel), nil
++	handedOff = true
++	return newBytesTransferredConn(conn, tunnel, lease), nil
+ }
+ 
+ func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{}, error) {
+@@ -692,18 +720,13 @@ func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{},
+ 		err     error
+ 	}
+ 
+-	// Use a buffer of 1 as there are two senders and only one guaranteed receive.
+-
+-	results := make(chan *channelDialResult, 1)
+-
+-	afterFunc := time.AfterFunc(
+-		tunnel.getCustomParameters().Duration(
+-			parameters.TunnelPortForwardDialTimeout),
+-		func() {
+-			results <- &channelDialResult{
+-				nil, errors.Tracef("channel dial timeout: %s", channelType)}
+-		})
+-	defer afterFunc.Stop()
++	// A timed-out SSH open can still complete later. Deliver only to the
++	// waiting caller; close any late channel rather than leaking it.
++	results := make(chan *channelDialResult)
++	done := make(chan struct{})
++	defer close(done)
++	timer := time.NewTimer(tunnel.getCustomParameters().Duration(parameters.TunnelPortForwardDialTimeout))
++	defer timer.Stop()
+ 
+ 	go func() {
+ 		result := new(channelDialResult)
+@@ -727,10 +750,21 @@ func (tunnel *Tunnel) dialChannel(channelType, remoteAddr string) (interface{},
+ 		if result.err != nil {
+ 			result.err = errors.Trace(result.err)
+ 		}
+-		results <- result
++		select {
++		case results <- result:
++		case <-done:
++			if c, ok := result.channel.(io.Closer); ok {
++				_ = c.Close()
++			}
++		}
+ 	}()
+ 
+-	result := <-results
++	var result *channelDialResult
++	select {
++	case result = <-results:
++	case <-timer.C:
++		result = &channelDialResult{nil, errors.Tracef("channel dial timeout: %s", channelType)}
++	}
+ 
+ 	if result.err != nil {
+ 		if !isSplitTunnelRejectReason(result.err) {
+@@ -758,18 +792,29 @@ func isSplitTunnelRejectReason(err error) bool {
+ 
+ type bytesTransferredConn struct {
+ 	net.Conn
+-	tunnel *Tunnel
++	tunnel             *Tunnel
++	regionHopLease     bool
++	regionHopCloseOnce sync.Once
+ }
+ 
+ func newBytesTransferredConn(
+-	conn net.Conn, tunnel *Tunnel) *bytesTransferredConn {
++	conn net.Conn, tunnel *Tunnel, lease bool) *bytesTransferredConn {
+ 
+ 	return &bytesTransferredConn{
+-		Conn:   conn,
+-		tunnel: tunnel,
++		Conn:           conn,
++		tunnel:         tunnel,
++		regionHopLease: lease,
+ 	}
+ }
+ 
++func (conn *bytesTransferredConn) Close() error {
++	err := conn.Conn.Close()
++	if conn.regionHopLease {
++		conn.regionHopCloseOnce.Do(conn.tunnel.regionHopEndChannel)
++	}
++	return err
++}
++
+ func (conn *bytesTransferredConn) Write(buffer []byte) (int, error) {
+ 	n, err := conn.Conn.Write(buffer)
+ 	conn.tunnel.recentBytesSent.Add(int64(n))
+@@ -1883,7 +1928,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+ 	//
+ 	// The statsTimer is retained, but set to practically never trigger, in
+ 	// the !isStatusReporter case to simplify following select statements.
+-	if tunnel.isStatusReporter {
++	if tunnel.isStatusReporter.Load() {
+ 
+ 		// Schedule an almost-immediate status request to deliver any unreported
+ 		// persistent stats or perform a server entry prune check.
+@@ -1900,7 +1945,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+ 					p.Duration(parameters.PsiphonAPIStatusRequestShortPeriodMax)))
+ 		}
+ 	} else {
+-		statsTimer = time.NewTimer(time.Duration(math.MaxInt64))
++		statsTimer.Reset(time.Duration(math.MaxInt64))
+ 	}
+ 
+ 	nextSshKeepAlivePeriod := func() time.Duration {
+@@ -2101,8 +2146,10 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+ 				setDialParamsSucceeded = true
+ 			}
+ 
++		case <-tunnel.regionHopReporterChanged:
++			statsTimer.Reset(nextStatusRequestPeriod())
+ 		case <-tunnel.signalClientEvents:
+-			if tunnel.isStatusReporter && clientEventsTimerC == nil {
++			if tunnel.isStatusReporter.Load() && clientEventsTimerC == nil {
+ 				// Instead of immediately initiating a status request, set a short timer
+ 				// in order to gather a potential batch. Jitter the timer to mitigate
+ 				// predictable scheduling that may be a traffic shape fingerprint.
+@@ -2127,7 +2174,7 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+ 			}
+ 
+ 		case <-statsTimer.C:
+-			if tunnel.isStatusReporter {
++			if tunnel.isStatusReporter.Load() {
+ 				// This request also reports any pending client events.
+ 				stopClientEventsTimer()
+ 				select {
+@@ -2211,8 +2258,17 @@ func (tunnel *Tunnel) operateTunnel(controller *Controller) {
+ 
+ 		case err = <-sshKeepAliveError:
+ 
+-		case serverRequest := <-tunnel.sshServerRequests:
+-			if serverRequest != nil {
++		case serverRequest, ok := <-tunnel.sshServerRequests:
++			if !ok {
++				// The SSH mux closes its global request channel on shutdown.
++				// Treat this definitive transport failure immediately instead of
++				// spinning on a closed channel until the next keepalive.
++				if tunnel.operateCtx.Err() != nil {
++					shutdown = true
++				} else {
++					err = errors.TraceNew("SSH connection closed")
++				}
++			} else if serverRequest != nil {
+ 				HandleServerRequest(controller, tunnel, serverRequest)
+ 			}
+ 

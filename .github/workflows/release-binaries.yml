@@ -59,7 +59,7 @@ jobs:
           # loopback only there, then run the test as the original user.
           sudo unshare -n bash -c 'set -e; ip link set lo up; for n in 1 2 3; do ip addr add "192.0.2.$n/32" dev lo; ip -6 addr add "2001:db8::$n/128" dev lo nodad; done; exec runuser -u "$2" -- env REGIONHOP_ISOLATED_NETNS=1 "$1" -test.v -test.run "^(TestRegionHop|Test(Socks|Http)Proxy.*UnixSocket)"' _ "$work/core.test" "$(id -un)"
 
-      - name: Native SOCKS UDP against the real isolated Psiphon server
+      - name: Native SOCKS UDP and quality selection against isolated Psiphon servers
         run: bash tests/native-udp-server.sh psiphon-tunnel-core
 
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
