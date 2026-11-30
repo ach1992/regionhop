@@ -371,7 +371,7 @@ psictl panel-url             # print the panel's address again (run as root)
 psictl panel-restart
 psictl panel-logs
 psictl check-update          # compare installed vs. latest GitHub release
-psictl update                # update the panel to the latest release, restart it
+psictl update                # update the installation to the latest qualified release
 ```
 
 Create/edit JSON uses the same validation and lifecycle as the panel. For example:
@@ -419,10 +419,11 @@ is opened from the installed checkout. A Git tag alone or a matching local
 the selected source must match its exact commit. Local edits and extra files
 are preserved by refusing the replacement until the operator reconciles them.
 The updater verifies and stages the release before stopping the panel,
-snapshots release-managed files, and checks readiness before recording the
-new installed version. On an update failure it attempts to restore the
-preceding release; if restoration
-fails, the root-only recovery snapshot is retained and reported. The panel
+snapshots release-managed files, replaces the panel, ConsoleClient, Xray and
+release metadata together, and checks readiness before recording the new
+installed version. On failure it attempts to restore the preceding release;
+if restoration fails, the root-only recovery snapshot is retained and
+reported. The panel
 button starts a separate systemd update unit so that restarting the panel
 does not terminate its updater. Inspect its result with:
 
@@ -478,7 +479,7 @@ On the server, everything lives under `/opt/psi-panel/`:
   credentials are not transport encryption; use a trusted/private network.
   Registry and configuration files containing passwords are private, and
   backup exports must also be treated as secrets.
-- **Ports.** The installer also asks for the web panel port (Enter = random). It asks which automatic port range to use for the managed proxies. Press Enter for the default (19000–19999) or type your own, e.g. `30000-30999`. It is saved as `SOCKS_PORT_RANGE` in `/opt/psi-panel/panel.env`.
+- **Ports.** The installer also asks for the web panel port (Enter = random). It asks which automatic port range to use for the managed proxies. Press Enter for the default (19000–19999) or type your own, e.g. `30000-30999`. It is saved as `SOCKS_PORT_RANGE` in `/opt/psi-panel/panel/panel.env`.
 - The panel itself: bcrypt password hash, HMAC-signed session cookies,
   `HttpOnly`/`SameSite=Strict` cookies, and a 5-attempt login lockout per
   IP. Every tunnel-manipulating route requires an authenticated session.
@@ -492,20 +493,17 @@ On the server, everything lives under `/opt/psi-panel/`:
   HTTPS reverse proxy in front of it, or bind it to `127.0.0.1` in
   `/opt/psi-panel/panel/panel.env` (`PANEL_LISTEN`) and reach it through an
   SSH tunnel.
-- A backup file contains your Psiphon config and any upstream credentials in
-  plain text — treat it like a password.
-- The panel process runs as an unprivileged `psipanel` system user. It has
-  no standing root access. Everything it can do as root goes through one
-  narrowly-scoped `sudoers` rule limited to exactly
-  the required systemctl start/stop/restart and separate enable/disable
-  operations on each location's own unit by its exact name (enumerated explicitly, not a `psi-tunnel@*`
-  wildcard — some `sudo` builds are compiled without wildcard support and
-  reject one outright), `systemctl restart psi-panel`, the dedicated upstream service, and executing
-  fixed, root-owned management helpers: `self-update.sh`
-  for the **Update now** button, and `refresh-sudoers.sh`, which
-  regenerates that same per-location allowlist whenever a location is
-  added or removed — nothing else on the box, and no open shell access, is
-  reachable through it.
+- A backup file may contain your Psiphon config, location credentials and
+  upstream credentials in plain text — treat it like a password.
+- The panel runs as an unprivileged `psipanel` system user. Its scoped
+  `sudoers` rule allows specific systemctl operations for the panel,
+  dedicated upstream service, and explicitly enumerated location units
+  (not a `psi-tunnel@*` wildcard). The root-owned management helpers cover
+  updates (`self-update.sh`), regeneration of the per-location sudoers
+  allowlist (`refresh-sudoers.sh`), and certificate/key installation
+  (`install-cert.sh`, which validates the supplied certificate and key).
+  See the generated rule in [install.sh](install.sh) for the exact command
+  allowlist. These permissions do not grant an open root shell.
 - Each location's own systemd service additionally runs with
   `NoNewPrivileges`, `ProtectSystem=strict`, and a scoped `ReadWritePaths`.
 

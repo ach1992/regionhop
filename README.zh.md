@@ -234,36 +234,26 @@ psictl panel-url             # 再次显示面板地址（需 root 权限）
 psictl panel-restart
 psictl panel-logs
 psictl check-update          # 比较当前版本与 GitHub 最新版本
-psictl update                # 将面板更新到最新版本并重启
+psictl update                # 将已安装版本更新到最新的已验证发布版本
 ```
 
 ## 更新
 
-安装和重新安装仅使用已发布且通过验证的版本。若本地 checkout 存在改动，将拒绝替换而不覆盖文件。参阅[发布验证及恢复](README.md#updating)。
+面板上的 **Check for updates** 和 **Update now** 可用于检查及安装新版本。Update now 通过严格限定的 NOPASSWD `sudoers` 规则运行固定的、归 root 所有的更新脚本，而非开放 shell。
 
-有新版本发布时，面板会显示一条横幅提示（每小时自动检查一次，也可以点击
-页面底部的 **Check for updates** 按钮手动检查），旁边就有一个
-**Update now** 按钮——点击后会在后台执行更新并自动重启面板。
-
-这个按钮是面板唯一能以 root 身份触发的操作：它通过一条限定了精确路径的
-NOPASSWD `sudoers` 规则，运行一个固定的、由 root 所有的脚本（详见
-[安全模型](#安全模型)）——这并不是开放的 shell 访问权限。它执行的流程和
-下面这条命令完全相同：
+通过 SSH 更新：
 
 ```bash
 psictl update
 ```
 
-或者在未安装 `psictl` 的情况下：
+未安装 `psictl` 时：
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
-以上三种方式都会拉取最新版本、更新面板（尽量使用预编译二进制文件）、重新
-安装 systemd 服务并重启面板。它们都**不会**改动已经构建好的
-`ConsoleClient`——如果还想用 Psiphon 上游最新源码重新构建核心，请使用
-安装脚本菜单中的 **Rebuild core only** 选项。
+更新、Full setup 和 **Reinstall/rebuild core + panel** 仅使用 Fork 已发布并通过验证的版本。本地 checkout 存在改动时会拒绝替换，不覆盖文件。面板、ConsoleClient、Xray 与版本元数据一同替换；已运行的线路进程在重启前继续使用旧核心。二进制更新不会替换线路数据。发布验证、失败恢复和更新结果查询的详细说明见[主文档](README.md#updating)。
 
 ## 目录结构
 
