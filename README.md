@@ -89,7 +89,7 @@ detects your server's architecture and downloads a single bundle containing
 both the panel and `psiphon-tunnel-core`'s `ConsoleClient` from the
 [latest release](https://github.com/ach1992/regionhop/releases/latest) (no Go
 install needed on `amd64`/`arm64`/`armv7`; anything else falls back to
-installing Go and building both from source), installs the systemd units,
+using an isolated pinned Go toolchain to build the pinned sources), installs the systemd units,
 adds firewall rules blocking external access to each location's SOCKS port, and
 walks you through setting the panel's admin password. It prints the panel's
 URL at the end — including a random path prefix (e.g.
@@ -108,14 +108,14 @@ You can re-run the same command any time to reopen the menu (reinstall the
 core + panel, rotate the password, check status, uninstall, etc.) — it's
 idempotent.
 
-> Both the panel and `ConsoleClient` (Psiphon's own tunnel core) ship
-> together in one `regionhop-linux-<arch>.tar.gz` bundle per release, for
-> `amd64`, `arm64`, and `armv7` — installing either is just one download on
-> those architectures. Neither is rebuilt against a newer upstream source
-> automatically — each regionhop release pins the `ConsoleClient` version it
-> ships, and `psictl update` always installs that same pinned bundle rather
-> than fetching
-> Psiphon's latest source at install time.
+> Release bundles contain the panel, ConsoleClient and Xray for
+> `amd64`, `arm64` and `armv7`. The installer verifies the archive against
+> the release checksum manifest and checks its source/dependency identities
+> before replacing installed binaries. A missing or invalid bundle on one of
+> those architectures is an error, not a reason to silently build another
+> version. Other architectures use the exact inputs recorded in
+> [release/dependencies.env](release/dependencies.env). Releases include license
+> notices and the corresponding Psiphon source archive.
 
 ## Before you add a location
 
@@ -391,12 +391,21 @@ or, without `psictl` installed:
 bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
-Any of the three fetches the latest release, reinstalls both the core and
-the panel (from the prebuilt bundle when available), reinstalls the systemd
-units, and restarts the panel. Tunnels that were already running keep using
-the old core binary until you restart them — from the panel's **Restart**
-button or `psictl restart <name>` — since replacing the file on disk
-doesn't affect an already-running process.
+All three use the maintained fork's published releases. The updater verifies
+and stages the release before stopping the panel, snapshots release-managed
+files, and checks readiness before recording the new installed version. On an
+update failure it attempts to restore the preceding release; if restoration
+fails, the root-only recovery snapshot is retained and reported. The panel
+button starts a separate systemd update unit so that restarting the panel
+does not terminate its updater. Inspect its result with:
+
+```bash
+sudo journalctl -u regionhop-update.service -n 100 --no-pager
+```
+
+Running location processes keep using their old core binary until restarted
+from the panel or via `psictl restart <name>`. Location data is not replaced
+by the binary updater.
 
 ## How it's laid out
 

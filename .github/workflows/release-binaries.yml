@@ -25,15 +25,26 @@ jobs:
       - name: Checkout regionhop
         uses: actions/checkout@v4
 
+      - name: Load exact release dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          source release/dependencies.env
+          echo "go=$GO_VERSION" >> "$GITHUB_OUTPUT"
+          echo "psiphon=$PSIPHON_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "xray=$XRAY_TAG" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: ${{ steps.deps.outputs.go }}
+          cache-dependency-path: panel/go.sum
 
       - name: Checkout psiphon-tunnel-core
         uses: actions/checkout@v4
         with:
           repository: Psiphon-Labs/psiphon-tunnel-core
+          ref: ${{ steps.deps.outputs.psiphon }}
           path: psiphon-tunnel-core
 
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
@@ -41,25 +52,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Latest Xray-core at build time, then frozen into this release's
-          # bundles -- same "pinned per regionhop release" model as the core.
+          source release/dependencies.env
+          test "$(git -C psiphon-tunnel-core rev-parse HEAD)" = "$PSIPHON_COMMIT"
+          test "$(git ls-remote https://github.com/XTLS/Xray-core.git "refs/tags/$XRAY_TAG" | cut -f1)" = "$XRAY_COMMIT"
           mkdir -p xray
           declare -A xray_assets=( [amd64]="Xray-linux-64.zip" [arm64]="Xray-linux-arm64-v8a.zip" [armv7]="Xray-linux-arm32-v7a.zip" )
           for name in "${!xray_assets[@]}"; do
-            gh release download --repo XTLS/Xray-core --pattern "${xray_assets[$name]}" --dir "xray/$name"
-            unzip -o -q "xray/$name/${xray_assets[$name]}" xray -d "xray/$name"
+            gh release download "$XRAY_TAG" --repo XTLS/Xray-core --pattern "${xray_assets[$name]}" --dir "xray/$name"
+            grep -F "  ${xray_assets[$name]}" release/xray.sha256 | (cd "xray/$name" && sha256sum --strict -c -)
+            unzip -o -q "xray/$name/${xray_assets[$name]}" xray LICENSE -d "xray/$name"
             chmod 0755 "xray/$name/xray"
           done
 
-      - name: Test release checkout and migration
-        run: bash tests/release-checkout.sh
+      - name: Test release checkout, bundle verification and binary rollback
+        run: |
+          bash tests/release-checkout.sh
+          bash tests/release-bundle.sh
+          bash tests/release-upgrade.sh
 
       - name: Test panel (incl. generated V2Ray configs against real Xray)
         run: |
           set -euo pipefail
           cd panel
-          go mod tidy
-          XRAY_BIN="$GITHUB_WORKSPACE/xray/amd64/xray" go test -v -count=1 ./...
+          XRAY_BIN="$GITHUB_WORKSPACE/xray/amd64/xray" go test -mod=readonly -v -count=1 ./...
 
       - name: Real systemd/journalctl status test (manual runs only)
         if: github.event_name == 'workflow_dispatch'
@@ -156,8 +171,13 @@ jobs:
       - name: Build psi-panel + ConsoleClient and pack per-architecture bundles
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse --short HEAD)
+          source release/dependencies.env
+          export GOTOOLCHAIN=local
+          VERSION=$(tr -d ' \t\n\r' < VERSION)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
+          CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse HEAD)
+          test "$CORE_VERSION" = "$PSIPHON_COMMIT"
+          REGIONHOP_COMMIT=$(git rev-parse HEAD)
           mkdir -p dist
           declare -A targets=( [amd64]="amd64" [arm64]="arm64" [armv7]="arm:7" )
           for name in "${!targets[@]}"; do
@@ -168,13 +188,27 @@ jobs:
             [[ "$goarch" == "arm" ]] && export GOARM="$goarm" || unset GOARM || true
 
             workdir=$(mktemp -d)
-            (cd panel && go mod tidy && go build -ldflags "-X main.CurrentVersion=$VERSION" -o "$workdir/psi-panel" .)
-            (cd psiphon-tunnel-core/ConsoleClient && go build -o "$workdir/ConsoleClient" .)
+            (cd panel && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$VERSION" -o "$workdir/psi-panel" .)
+            (cd psiphon-tunnel-core/ConsoleClient && go build -mod=vendor -trimpath -o "$workdir/ConsoleClient" .)
             echo "$CORE_VERSION" > "$workdir/core-version.txt"
             cp "xray/$name/xray" "$workdir/xray"
-            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray
+            printf '%s\n' "$VERSION" "$REGIONHOP_COMMIT" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT" > "$workdir/build-info.txt"
+            cp LICENSE "$workdir/regionhop-license.txt"
+            cp psiphon-tunnel-core/LICENSE "$workdir/psiphon-license.txt"
+            cp "xray/$name/LICENSE" "$workdir/xray-license.txt"
+            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt
             rm -rf "$workdir"
           done
+
+          git -C psiphon-tunnel-core archive --format=tar.gz --prefix=psiphon-tunnel-core/ -o "$GITHUB_WORKSPACE/dist/psiphon-source-$PSIPHON_COMMIT.tar.gz" HEAD
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Retain dry-run build evidence
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: regionhop-release-candidate
+          path: dist/
 
       - name: Upload bundles to the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -182,4 +216,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz --clobber
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS

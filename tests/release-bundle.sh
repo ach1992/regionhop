@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/install.sh"
+SRC_DIR="$root"
+source "$root/release/dependencies.env"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/release" "$work/staged" "$work/input"
+members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt)
+for f in "${members[@]}"; do printf 'test %s\n' "$f" > "$work/input/$f"; done
+printf '%s\n' "$PSIPHON_COMMIT" > "$work/input/core-version.txt"
+release_build_info > "$work/input/build-info.txt"
+archive=regionhop-linux-amd64.tar.gz
+pack() {
+  tar -czf "$work/release/$archive" -C "$work/input" "${members[@]}"
+  (cd "$work/release" && sha256sum "$archive" > SHA256SUMS)
+}
+# Test exactly the files and identity that the installer downloads, without
+# contacting a provider or executing any downloaded program.
+curl() {
+  local url dest
+  [[ "$1" == -fsSL && "$3" == -o ]] || return 1
+  url=$2 dest=$4
+  cp "$work/release/${url##*/}" "$dest"
+}
+pack
+download_release_bundle "v$(repo_version)" amd64 "$work/staged"
+cmp "$work/staged/psi-panel" "$work/input/psi-panel"
+# A corrupted archive with the original checksum is rejected.
+printf 'corruption' >> "$work/release/$archive"
+if download_release_bundle "v$(repo_version)" amd64 "$work/staged"; then
+  echo 'corrupt archive accepted' >&2; exit 1
+fi
+# A valid checksum does not authorize a mismatched source identity.
+printf 'wrong source\n' > "$work/input/build-info.txt"
+pack
+if download_release_bundle "v$(repo_version)" amd64 "$work/staged"; then
+  echo 'wrong build identity accepted' >&2; exit 1
+fi
+release_build_info > "$work/input/build-info.txt"
+pack
+# A different package with a correct digest must still be rejected.
+printf 'unexpected file\n' > "$work/input/unexpected"
+tar -czf "$work/release/$archive" -C "$work/input" "${members[@]}" unexpected
+(cd "$work/release" && sha256sum "$archive" > SHA256SUMS)
+if download_release_bundle "v$(repo_version)" amd64 "$work/staged"; then
+  echo 'unexpected archive member accepted' >&2; exit 1
+fi
+pack
+download_release_bundle "v$(repo_version)" amd64 "$work/staged"
+
+# Supported architecture download errors cannot trigger an implicit source
+# build. On an unbundled architecture the pinned source path is selected.
+detect_arch() { echo amd64; }
+download_release_bundle() { return 1; }
+build_release_from_source() { touch "$work/source-selected"; }
+if stage_release "$work/staged"; then echo 'missing bundle accepted' >&2; exit 1; fi
+[[ ! -e "$work/source-selected" ]]
+detect_arch() { return 1; }
+stage_release "$work/staged"
+[[ -e "$work/source-selected" ]]
+
+# Inject a write failure using only a temporary installation prefix and a
+# non-root atomic file installer. Previously installed files must survive.
+PREFIX="$work/installed"
+mkdir -p "$PREFIX/panel" "$PREFIX/core"
+printf 'old panel\n' > "$PREFIX/panel/psi-panel"
+printf 'old core\n' > "$PREFIX/core/ConsoleClient"
+chmod 755 "$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient"
+injected_failure=0
+atomic_install() {
+  local src="$1" dest="$2" mode="$3" tmp
+  if [[ "$dest" == "$PREFIX/core/xray" && "$injected_failure" == 0 ]]; then
+    injected_failure=1
+    return 1
+  fi
+  tmp=$(mktemp "${dest}.new.XXXXXX")
+  install -m "$mode" "$src" "$tmp" && mv -fT "$tmp" "$dest"
+}
+if activate_release "$work/staged"; then echo 'injected write failure accepted' >&2; exit 1; fi
+[[ "$(cat "$PREFIX/panel/psi-panel")" == 'old panel' ]]
+[[ "$(cat "$PREFIX/core/ConsoleClient")" == 'old core' ]]
+[[ ! -e "$PREFIX/core/xray" ]]
+[[ ! -e "$PREFIX/core/VERSION" ]]
+# Run again with a new staging directory and no injected fault.
+mkdir "$work/staged-success"
+for f in "${members[@]}"; do cp "$work/input/$f" "$work/staged-success/$f"; done
+activate_release "$work/staged-success"
+cmp "$PREFIX/panel/psi-panel" "$work/input/psi-panel"
+cmp "$PREFIX/core/ConsoleClient" "$work/input/ConsoleClient"
+cmp "$PREFIX/core/xray" "$work/input/xray"
+cmp "$PREFIX/core/build-info.txt" "$work/input/build-info.txt"
+printf 'release bundle verification and binary rollback tests passed\n'

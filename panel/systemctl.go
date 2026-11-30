@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -68,30 +67,15 @@ func refreshSudoersRule() error {
 // file — see install.sh's install_self_update_script for the write side.
 const selfUpdateScript = "/opt/regionhop-admin/self-update.sh"
 
-// triggerSelfUpdate kicks off the update in the background and returns
-// immediately: the update flow restarts psi-panel itself partway through,
-// which would otherwise cut off the HTTP response mid-request. Output goes
-// to a log file (not the panel's own stdout/journal, which is about to
-// vanish along with this process) so a failure is diagnosable afterward via
-// `psictl panel-logs` or by reading the file directly.
+// The root-owned helper enqueues a separate systemd update unit. It is
+// independent of the panel's cgroup, so the panel can safely restart during
+// the update. systemd owns the job result and the complete update journal.
 func triggerSelfUpdate() error {
-	logPath := "/opt/psi-panel/data/update.log"
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("sudo", "-n", selfUpdateScript)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Start(); err != nil {
-		logFile.Close()
-		return err
-	}
-	go func() {
-		cmd.Wait()
-		logFile.Close()
-	}()
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", "-n", selfUpdateScript)
+	out, err := cmd.CombinedOutput()
+	return wrapErr(string(out), err)
 }
 
 // wrapErr folds systemctl's own stderr/stdout into the returned error so

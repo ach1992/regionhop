@@ -402,8 +402,7 @@ func (a *app) handleDashboard(w http.ResponseWriter, r *http.Request) {
 // handleUpdateTrigger starts the self-update script (via the narrowly
 // scoped sudoers rule in install.sh's setup_sudo_control) and returns
 // immediately — the update restarts the panel process partway through, so
-// this can't wait for it to finish. See triggerSelfUpdate's comment for why
-// output goes to a log file instead of this response.
+// this only waits for systemd to enqueue the separate update service.
 func (a *app) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", 405)
