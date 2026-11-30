@@ -1,4 +1,4 @@
-> **Fork 说明：** 本文中旧版仅 SOCKS 和强制 loopback 的描述来自 upstream。本 Fork 支持可选 SOCKS5、HTTP、网络访问策略及认证，默认仅本机访问。当前配置和 CLI 请参阅[主文档](README.md)。
+> **维护中的 Fork：** [主文档](README.md) 是当前配置、CLI、安全和发布流程的详细参考。
 
 <div align="center">
 
@@ -7,7 +7,7 @@
 # regionhop
 
 **单台 Linux 服务器上的多地区 Psiphon 隧道管理器。**
-Web 面板 + SSH 命令行。SOCKS 代理始终只在本机可访问。
+Web 面板 + SSH 命令行。原生 SOCKS5 和 HTTP，默认仅本机可访问。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
@@ -40,14 +40,14 @@ Web 面板 + SSH 命令行。SOCKS 代理始终只在本机可访问。
 
 regionhop 在一台服务器上运行多个
 [`psiphon-tunnel-core`](https://github.com/psiphon-labs/psiphon-tunnel-core)
-实例，每个实例配置为从不同的 Psiphon 地区出口。每个实例都开放自己独立的
-SOCKS5 代理——仅绑定在 `127.0.0.1`，因此**永远无法从服务器外部访问**。一个
+实例，每个实例配置为从不同的 Psiphon 地区出口。每个实例支持 SOCKS5、HTTP
+或两者。默认仅本机访问，Allowlist 和 Public Access 需显式设置。一个
 用 Go 编写的轻量 Web 面板可以添加、删除、启动/停止各条线路、查看日志，
 并实时查看哪条线路真正连接成功；同样的操作也可以通过 SSH 用 `psictl`
 命令完成。
 
 - 🌍 **一台服务器多地区** — 想开多少条线路都行，每条都运行在独立的 systemd 服务中
-- 🔒 **默认只在本机可访问** — SOCKS 端口在 Psiphon 配置中绑定回环地址，防火墙层面再加一道封锁；面板本身无法把它们暴露到外部
+- 🔒 **访问策略** — 每条线路可配置监听接口、IP/CIDR 白名单和可选认证，由原生监听器及仅针对受管理端口的防火墙规则执行
 - 🖥 **Web 面板** — 密码使用 bcrypt 哈希存储、签名会话 Cookie、登录失败次数超限自动锁定、安装时随机分配监听端口
 - 📡 **真实连接状态** — 面板依据隧道自身发出的通知区分 *connecting*（连接中）与 *active*（已连接），连接成功后还会显示出口地区和对应国旗
 - 🔀 **上游代理** — 在本机网络屏蔽 Psiphon 的服务器上，让所有隧道先经过 SOCKS/HTTP 代理或 V2Ray 链接（VLESS/VMess/Trojan/Shadowsocks，由内置的 Xray 运行）——见 [Upstream](#upstream)
@@ -72,7 +72,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 服务器架构，从[最新版本](https://github.com/ach1992/regionhop/releases/latest)
 下载一个整合包，其中已包含面板和 `psiphon-tunnel-core` 的 `ConsoleClient`
 （`amd64`/`arm64`/`armv7` 无需安装 Go；其他架构会安装 Go 并从源码构建），
-安装 systemd 服务，添加防火墙规则阻止外部访问每条线路的 SOCKS 端口，并引导你
+安装 systemd 服务及每条线路访问策略所需的防火墙规则，并引导你
 设置面板管理员密码。安装结束时会打印出面板的访问地址——其中包含随机的路径
 前缀（例如 `http://1.2.3.4:34521/a1b2c3d4e5f6/`），而不仅仅是随机端口。请保存
 完整地址；缺少路径时面板无法打开。
@@ -102,21 +102,20 @@ Psiphon 需要一份由 [Psiphon Inc.](https://psiphon.ca) 作为注册合作伙
 
 `EgressRegion`、`LocalSocksProxyPort`、`ListenInterface` 和
 `DataRootDirectory` 始终由 regionhop 自身设定，你粘贴的配置无法覆盖它们
-——正是这一点确保了无论你的配置内容是什么，每个 SOCKS 代理都始终绑定在
-`127.0.0.1`。
+。协议、端口、监听接口、访问策略和认证由每条线路的设置决定。
 
 ## 使用方法
 
 打开安装结束时打印出的面板地址，登录后：
 
 1. **Psiphon config**（右上角）——粘贴一次你的部署配置
-2. **Add location** ——填写名称和地区；SOCKS 端口会自动分配
+2. **Add location** ——选择名称、地区、SOCKS5 和/或 HTTP、自动或手动端口、访问策略和可选认证
 3. 观察状态徽标从 **connecting** 变为 **active**，Flag 一列会显示 Psiphon 实际落地的地区
-4. 按需对每条线路进行 **Restart** / **Stop** / **Remove** / **Logs** 操作
+4. 按需进行 **Edit** / **Restart** / **Stop** / **Remove** / **Logs** 操作。修改显示名称不会改变服务标识及数据。
 
 ## 可用地区
 
-添加线路时可以选择这些地区，另外还有 **Any (no preference)**，由 Psiphon 自行选择。
+以下为建议地区，也可选择 **Any (no preference)** 或自定义两字母地区代码。实际可用地区由服务提供方决定。
 
 **欧洲 🌍**
 
@@ -223,6 +222,8 @@ Psiphon 只能指定出口国家，不能指定具体城市。
 
 ## 通过 SSH 管理
 
+创建、编辑、查看和删除线路以及 JSON 格式见[当前 CLI 文档](README.md#managing-it-over-ssh)。
+
 ```bash
 psictl list                 # 列出所有线路对应的 systemd 服务
 psictl start de-1           # 启用并启动某条线路
@@ -233,34 +234,26 @@ psictl panel-url             # 再次显示面板地址（需 root 权限）
 psictl panel-restart
 psictl panel-logs
 psictl check-update          # 比较当前版本与 GitHub 最新版本
-psictl update                # 将面板更新到最新版本并重启
+psictl update                # 将已安装版本更新到最新的已验证发布版本
 ```
 
 ## 更新
 
-有新版本发布时，面板会显示一条横幅提示（每小时自动检查一次，也可以点击
-页面底部的 **Check for updates** 按钮手动检查），旁边就有一个
-**Update now** 按钮——点击后会在后台执行更新并自动重启面板。
+面板上的 **Check for updates** 和 **Update now** 可用于检查及安装新版本。Update now 通过严格限定的 NOPASSWD `sudoers` 规则运行固定的、归 root 所有的更新脚本，而非开放 shell。
 
-这个按钮是面板唯一能以 root 身份触发的操作：它通过一条限定了精确路径的
-NOPASSWD `sudoers` 规则，运行一个固定的、由 root 所有的脚本（详见
-[安全模型](#安全模型)）——这并不是开放的 shell 访问权限。它执行的流程和
-下面这条命令完全相同：
+通过 SSH 更新：
 
 ```bash
 psictl update
 ```
 
-或者在未安装 `psictl` 的情况下：
+未安装 `psictl` 时：
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
-以上三种方式都会拉取最新版本、更新面板（尽量使用预编译二进制文件）、重新
-安装 systemd 服务并重启面板。它们都**不会**改动已经构建好的
-`ConsoleClient`——如果还想用 Psiphon 上游最新源码重新构建核心，请使用
-安装脚本菜单中的 **Rebuild core only** 选项。
+更新、Full setup 和 **Reinstall/rebuild core + panel** 仅使用 Fork 已发布并通过验证的版本。本地 checkout 存在改动时会拒绝替换，不覆盖文件。面板、ConsoleClient、Xray 与版本元数据一同替换；已运行的线路进程在重启前继续使用旧核心。二进制更新不会替换线路数据。发布验证、失败恢复和更新结果查询的详细说明见[主文档](README.md#updating)。
 
 ## 目录结构
 
@@ -286,27 +279,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 
 ## 安全模型
 
-- 每条线路的 `LocalSocksProxyPort` 和 `ListenInterface: "lo"` 是在与你
-  粘贴的 Psiphon 配置合并**之后**才应用的，因此你粘贴的任何内容都无法把
-  SOCKS 端口移出回环地址——这个保证与你的配置内容完全无关。
-- 防火墙规则会额外、独立于配置内容地拦截所有指向每条线路自身 SOCKS 端口的
-  外部流量，作为纵深防御的一层。规则只覆盖 regionhop 自己分配的端口（放在
-  单独的 iptables 链 `REGIONHOP-SOCKS` 中），因此同一台服务器上的其他软件——
-  例如恰好使用 19000–19999 范围内端口的 3x-ui 面板或入站——永远不会被拦截。
-  新增线路时也会跳过已有程序正在监听的端口。
-- 面板自身：密码使用 bcrypt 哈希，会话 Cookie 使用 HMAC 签名，带有
-  `HttpOnly`/`SameSite=Strict` 属性，同一 IP 连续 5 次登录失败会被锁定。
-  任何会改动线路状态的路由都必须先通过身份验证。
-- 面板进程以无特权的系统用户 `psipanel` 运行，不具备任何常驻的 root
-  权限。它能以 root 身份执行的操作被严格限定在一条 `sudoers` 规则内：
-  仅有 `systemctl {enable --now|disable --now|restart}`，对象是每条线路自己的单元，按其确切名称显式列出（而不是 `psi-tunnel@*` 通配符）、
-  `systemctl restart psi-panel`，以及为 **Update now** 按钮执行一个固定
-  的、归 root 所有的 `self-update.sh` 脚本（不带任何参数，路径完全固定）
-  ——服务器上没有任何其他东西、也没有任何开放的 shell 权限可以通过这条
-  规则被触及。
-- 每条线路自身的 systemd 服务还额外启用了 `NoNewPrivileges`、
-  `ProtectSystem=strict`，以及受限的 `ReadWritePaths`。
-- **面板通过明文 HTTP 提供服务。** 你的密码和会话 Cookie 会不加密地在网络上传输，你与服务器之间路径上的任何人都能读取。请只在可信网络中使用，或在前面加一层 HTTPS 反向代理，或让它只绑定到 `127.0.0.1`（`/opt/psi-panel/panel/panel.env` 中的 `PANEL_LISTEN`），再通过 SSH 隧道访问。
+- 默认仅本机访问。每条线路可显式设置 Allowlist 或 Public Access；无认证的公开访问需要显式确认。
+- SOCKS5 与 HTTP 转发 TCP；本版本未实现或验证地区代理的 UDP、DNS-over-UDP 和 QUIC 转发。
+- IPv4/IPv6 防火墙规则只管理相应端口，不绕过主机防火墙策略。诊断在发送代理凭据前验证服务和连接的归属。
+- SOCKS5/HTTP 凭据本身不提供传输加密。远程连接建议使用可信网络、白名单和认证。含凭据的配置和备份必须作为秘密妥善保管。
+- 面板以非特权用户 `psipanel` 运行，只能通过严格限定的 sudoers 执行指定管理操作。远程访问面板时请使用 HTTPS 或 SSH 隧道。
+
+当前详细说明见[主文档的安全模型](README.md#security-model)。
 
 ## 卸载
 
@@ -316,4 +295,4 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](LICENSE)；Psiphon Core 使用 GPL-3.0。相应源码随[发布版本](https://github.com/ach1992/regionhop/releases)提供。
