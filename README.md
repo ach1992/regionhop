@@ -397,9 +397,9 @@ for updates** button at the bottom of the page) when a newer release is
 published, with an **Update now** button right there — clicking it runs the
 update in the background and restarts the panel automatically.
 
-That button is deliberately the *only* thing the panel can trigger as root:
-it runs one fixed, root-owned script via a NOPASSWD `sudoers` rule scoped to
-that exact path (see [Security model](#security-model)) — not an open shell.
+That button triggers a fixed, root-owned update helper through a narrowly
+scoped NOPASSWD `sudoers` rule (see [Security model](#security-model)) —
+not an open shell.
 It runs the same flow as:
 
 ```bash
@@ -486,7 +486,7 @@ On the server, everything lives under `/opt/psi-panel/`:
   every existing login. The server sets read/write/idle timeouts and request
   size limits, and sends `no-referrer`, `nosniff`, `X-Frame-Options: DENY`
   and `no-store` headers.
-- **The panel is served over plain HTTP.** Your password and session cookie
+- **Plain HTTP is not encrypted.** Without panel HTTPS, your password and session cookie
   cross the network unencrypted, so anyone on the path between you and the
   server can read them. Use it only from a network you trust, or put an
   HTTPS reverse proxy in front of it, or bind it to `127.0.0.1` in
