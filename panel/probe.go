@@ -36,12 +36,19 @@ const probeTimeout = 10 * time.Second
 
 // Use one selected endpoint for diagnostics and auto-restart. HTTP-only
 // locations use CONNECT, while dual-protocol locations retain SOCKS probes.
+func dialProxyEndpoint(ctx context.Context, e proxyEndpoint) (net.Conn, error) {
+	if e.guard != nil {
+		return e.guard.dial(ctx, e.Address)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", e.Address)
+}
+
 func proxyConnect(ctx context.Context, endpoint proxyEndpoint, host string, port int) (net.Conn, error) {
 	if endpoint.kind() != "http" {
 		return socks5Connect(ctx, endpoint, host, port)
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", endpoint.Address)
+	conn, err := dialProxyEndpoint(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +96,7 @@ func (c *proxyBufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p
 // of pulling in a SOCKS client library — the CONNECT handshake is small
 // enough that a dependency isn't worth it for three read-only probe modes.
 func socks5Connect(ctx context.Context, endpoint proxyEndpoint, host string, port int) (net.Conn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", endpoint.Address)
+	conn, err := dialProxyEndpoint(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +288,9 @@ func runProbe(mode string, endpoint proxyEndpoint) probeResult {
 	// lookup is an extra request, so it must not inflate the number above.
 	if r.OK {
 		r.IP = fetchExitIP(endpoint)
+	}
+	if r.OK && endpoint.guard != nil && !endpoint.guard.valid() {
+		return probeResult{Error: "location changed or proxy ownership was lost during diagnostics"}
 	}
 	return r
 }

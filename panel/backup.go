@@ -13,7 +13,7 @@ import (
 // backupFormatVersion guards against importing a file from an incompatible
 // future export format; bump it only if the shape of backupFile changes in
 // a way older code can't just ignore.
-const backupFormatVersion = 2
+const backupFormatVersion = 3
 
 // backupFile is the single-file, portable snapshot of everything needed to
 // recreate a regionhop panel's locations on a freshly-installed server:
@@ -39,7 +39,16 @@ type backupFile struct {
 // buildBackup returns the backup JSON and its suggested file name.
 func (a *app) buildBackup() ([]byte, string, error) {
 	a.mu.Lock()
-	list, err := loadRegistry(a.locations().registry)
+	m := a.locations()
+	list, err := loadRegistry(m.registry)
+	if err == nil {
+		for i := range list {
+			list[i], err = m.effectiveLocation(list[i])
+			if err != nil {
+				break
+			}
+		}
+	}
 	creds := a.creds
 	upstream := loadUpstream()
 	autoRestart := loadAutoRestart()
@@ -169,7 +178,7 @@ func readBackup(r *http.Request) (backupFile, bool, error) {
 // Validate all global settings before persisting any. Individual location
 // conflicts remain best-effort and are reported explicitly by the import.
 func normalizeBackup(b *backupFile) error {
-	if b.FormatVersion != 1 && b.FormatVersion != backupFormatVersion {
+	if b.FormatVersion < 1 || b.FormatVersion > backupFormatVersion {
 		return fmt.Errorf("unsupported format version %d", b.FormatVersion)
 	}
 	if err := validateExtraConfigJSON(b.ExtraConfig); err != nil {

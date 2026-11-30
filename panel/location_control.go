@@ -28,7 +28,16 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet {
 		a.mu.Lock()
-		list, err := loadRegistry(a.locations().registry)
+		m := a.locations()
+		list, err := loadRegistry(m.registry)
+		if err == nil {
+			for i := range list {
+				list[i], err = m.effectiveLocation(list[i])
+				if err != nil {
+					break
+				}
+			}
+		}
 		a.mu.Unlock()
 		if err != nil {
 			http.Error(w, "failed reading registry", 500)
@@ -88,7 +97,7 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "confirm_public required for unauthenticated public access", 400)
 			return
 		}
-		if id == "" && input.Location.Protocols == nil {
+		if id == "" && input.Location.Protocols == nil && input.Location.LegacyHTTP == nil {
 			input.Location.Protocols = []string{"socks5"}
 		}
 		code, err := a.saveLocation(input.Location, id)

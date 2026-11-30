@@ -613,29 +613,7 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid mode", 400)
 			return
 		}
-		list, err := loadRegistry(registryPath)
-		if err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		var endpoint proxyEndpoint
-		found := false
-		for _, t := range list {
-			if t.Name == name {
-				endpoint, err = t.endpoint()
-				if err != nil {
-					http.Error(w, err.Error(), 400)
-					return
-				}
-				found = true
-				break
-			}
-		}
-		if !found {
-			http.NotFound(w, r)
-			return
-		}
-		result := runProbe(mode, endpoint)
+		result := a.probeLocation(mode, name)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 		return

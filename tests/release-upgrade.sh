@@ -9,7 +9,21 @@ ADMIN_DIR="$root/admin"
 PANEL_ENV="$PREFIX/panel/panel.env"
 VERSION_FILE="$PREFIX/VERSION"
 mkdir -p "$CHECKOUT_DIR" "$PREFIX/panel" "$PREFIX/core" "$PREFIX/data" "$ADMIN_DIR" "$root/system"
-printf '1.28.0-ach.1\n' > "$CHECKOUT_DIR/VERSION"
+export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.invalid
+git init -q --initial-branch=master "$root/source"
+printf '1.28.0\n' > "$root/source/VERSION"
+git -C "$root/source" add VERSION
+git -C "$root/source" commit -qm upstream
+git -C "$root/source" tag v1.28.0
+git clone -q "$root/source" "$CHECKOUT_DIR"
+git -C "$CHECKOUT_DIR" remote set-url origin https://github.com/freeb5d/regionhop.git
+git -C "$CHECKOUT_DIR" switch -q -c maintained-local
+old_head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD)
+old_config=$(sha256sum < "$CHECKOUT_DIR/.git/config")
+printf '1.28.0-ach.1\n' > "$root/source/VERSION"
+git -C "$root/source" commit -qam fork
+git -C "$root/source" tag v1.28.0-ach.1
+REPO_URL="file://$root/source"
 printf '1.28.0\n' > "$VERSION_FILE"
 printf 'PANEL_LISTEN=127.0.0.1:8443\n' > "$PANEL_ENV"
 printf 'preserve location state\n' > "$PREFIX/data/tunnels.json"
@@ -23,7 +37,8 @@ printf 'enabled\n' > "$root/system/firewall"
 scenario=download_failure
 
 # No root, network, real systemd, firewall, or host paths are used.
-lock_update() { :; }
+# Use the real flock implementation on a fixture-owned admin path.
+ensure_admin_dir() { mkdir -p "$ADMIN_DIR"; }
 upgrade_destinations() {
   release_destinations
   destinations+=("$VERSION_FILE" "$PANEL_ENV" "$ADMIN_DIR/update-bootstrap.sh" "$root/system/panel.unit")
@@ -46,7 +61,8 @@ ensure_user() {
 }
 install_units() { printf 'new unit\n' > "$root/system/panel.unit"; }
 setup_firewall() { [[ "$scenario" != firewall_failure ]]; }
-setup_sudo_control() { :; }
+setup_sudo_control() { [[ "$scenario" != sudoers_failure ]]; }
+install_packages() { :; }
 iptables() { return 1; }
 ip6tables() { return 1; }
 systemctl() {
@@ -72,6 +88,9 @@ wait_panel_ready() {
 # psictl is not installed by this harness; avoid touching a host's existing CLI.
 install_psictl() { :; }
 expect_old() {
+  [[ "$(git -C "$CHECKOUT_DIR" rev-parse HEAD)" == "$old_head" ]]
+  [[ "$(git -C "$CHECKOUT_DIR" symbolic-ref --short HEAD)" == maintained-local ]]
+  [[ "$(sha256sum < "$CHECKOUT_DIR/.git/config")" == "$old_config" ]]
   [[ "$(cat "$VERSION_FILE")" == 1.28.0 ]]
   [[ "$(cat "$PREFIX/panel/psi-panel")" == 'original panel' ]]
   [[ "$(cat "$PREFIX/core/ConsoleClient")" == 'original core' ]]
@@ -83,21 +102,45 @@ expect_old() {
   [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
   [[ ! -e "$PREFIX/core/xray" ]]
 }
-# apply_release explicitly captures the install subprocess; it must report
-# failure for every injected defect and restore the original managed files.
-for scenario in download_failure firewall_failure readiness_failure; do
-  set +e
-  (set -e; apply_release v1.28.0-ach.1)
-  test_rc=$?
-  set -e
-  [[ "$test_rc" != 0 ]]
-  expect_old
+# The interactive path invokes a child Bash with the selected source.
+# Intercept only this fixture's exact dispatch, keeping the real shared
+# transaction and all injected failure points.
+bash() {
+  [[ "$1" == "$SRC_DIR/install.sh" && "$2" == apply-release ]] || return 1
+  apply_release "$3" "${4:-}"
+}
+# Lock exclusion, including an independent process (not the inherited FD).
+(
+  lock_update
+  (lock_update) # nested invocation reuses the same open file description
+  if (exec 9>&-; lock_update); then echo "concurrent release lock accepted" >&2; exit 1; fi
+)
+for mode in reinstall full; do
+  for scenario in download_failure firewall_failure sudoers_failure readiness_failure; do
+    stage=$(new_source_stage)
+    prepare_release_checkout v1.28.0-ach.1 "$stage"
+    MENU_SOURCE_STAGE="$stage"
+    set +e
+    (set -e; install_or_replace "$mode")
+    test_rc=$?
+    set -e
+    [[ "$test_rc" != 0 ]]
+    expect_old
+    finish_source_stage "$stage" "$test_rc"
+  done
 done
 scenario=success
-apply_release v1.28.0-ach.1
+stage=$(new_source_stage)
+prepare_release_checkout v1.28.0-ach.1 "$stage"
+MENU_SOURCE_STAGE="$stage"
+install_or_replace reinstall
+finish_source_stage "$stage" 0
+[[ "$(git -C "$CHECKOUT_DIR" remote get-url origin)" == "$REPO_URL" ]]
+[[ "$(git -C "$CHECKOUT_DIR" rev-parse HEAD)" == "$(git -C "$root/source" rev-parse v1.28.0-ach.1)" ]]
+[[ "$(git -C "$CHECKOUT_DIR" rev-parse maintained-local)" == "$old_head" ]]
 [[ "$(cat "$VERSION_FILE")" == 1.28.0-ach.1 ]]
 [[ "$(cat "$PREFIX/panel/psi-panel")" == 'new psi-panel' ]]
 [[ "$(cat "$PREFIX/core/ConsoleClient")" == 'new ConsoleClient' ]]
 [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
 [[ "$(cat "$root/system/psi-panel")" == active ]]
-printf 'release upgrade transaction tests passed\n'
+printf 'interactive release transaction, source migration and lock tests passed\n'

@@ -164,6 +164,10 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 	// Legacy locations may have an explicitly configured local HTTP proxy
 	// in the imported deployment JSON. Do not silently disable it on upgrade.
 	// An explicit protocol selection, however, owns both listeners.
+	if t.Protocols == nil && t.LegacyHTTP != nil {
+		protected["DisableLocalHTTPProxy"] = !t.LegacyHTTP.Enabled
+		protected["LocalHttpProxyPort"] = t.LegacyHTTP.Port
+	}
 	if t.Protocols != nil {
 		protected["DisableLocalHTTPProxy"] = !t.httpEnabled()
 		protected["LocalHttpProxyPort"] = t.HTTPPort
@@ -220,32 +224,64 @@ func legacyHTTPConfig(configs string, t Tunnel) (bool, int) {
 	return legacyHTTPSettings(body)
 }
 
-func legacyHTTPSettings(body []byte) (bool, int) {
-	var config struct {
+func parseLegacyHTTP(body []byte) (*LegacyHTTP, error) {
+	var c struct {
 		DisableLocalHTTPProxy bool
 		LocalHttpProxyPort    int
 		UseUnixDomainSockets  bool
 	}
-	if json.Unmarshal(body, &config) != nil || config.DisableLocalHTTPProxy || config.UseUnixDomainSockets || config.LocalHttpProxyPort < 0 || config.LocalHttpProxyPort > 65535 {
-		return false, 0
+	if err := json.Unmarshal(body, &c); err != nil {
+		return nil, fmt.Errorf("invalid installed legacy HTTP configuration")
 	}
-	return true, config.LocalHttpProxyPort
+	if c.UseUnixDomainSockets {
+		return nil, fmt.Errorf("legacy HTTP Unix socket configuration is not a TCP listener")
+	}
+	if c.LocalHttpProxyPort < 0 || c.LocalHttpProxyPort > 65535 {
+		return nil, fmt.Errorf("invalid installed legacy HTTP port")
+	}
+	if c.DisableLocalHTTPProxy {
+		return &LegacyHTTP{}, nil
+	}
+	return &LegacyHTTP{Enabled: true, Port: c.LocalHttpProxyPort}, nil
 }
 
+func legacyHTTPSettings(body []byte) (bool, int) {
+	h, err := parseLegacyHTTP(body)
+	if err != nil {
+		return false, 0
+	}
+	return h.Enabled, h.Port
+}
+
+// Inspect installed legacy values, not the current deployment defaults.
+// Keep the registry's nil Protocols (unmanaged behavior) in backups/CLI.
+func (m locationManager) effectiveLocation(t Tunnel) (Tunnel, error) {
+	if t.Protocols != nil {
+		return t, nil
+	}
+	if !validName(t.Name) {
+		return t, fmt.Errorf("invalid location identity")
+	}
+	body, err := os.ReadFile(filepath.Join(m.configs, t.Name+".json"))
+	if err != nil {
+		return t, fmt.Errorf("read installed configuration for %s: %w", t.Name, err)
+	}
+	t.LegacyHTTP, err = parseLegacyHTTP(body)
+	return t, err
+}
 func (m locationManager) editableLocation(t Tunnel) Tunnel {
-	if enabled, port := legacyHTTPConfig(m.configs, t); enabled {
+	if effective, err := m.effectiveLocation(t); err == nil && effective.LegacyHTTP != nil && effective.LegacyHTTP.Enabled {
 		t.Protocols = []string{"socks5", "http"}
-		t.HTTPPort = port
+		t.HTTPPort = effective.LegacyHTTP.Port
+		t.LegacyHTTP = nil
 	}
 	return t
 }
-
 func (m locationManager) reservedPorts(t Tunnel) []int {
-	ports := t.ports()
-	if enabled, port := legacyHTTPConfig(m.configs, t); enabled && port > 0 && port != t.SocksPort {
-		ports = append(ports, port)
+	if effective, err := m.effectiveLocation(t); err == nil {
+		return effective.ports()
 	}
-	return ports
+	return t.ports()
 }
 
 func removeTunnelConfig(configsDir string, name string) error {

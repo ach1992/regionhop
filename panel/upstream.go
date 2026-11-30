@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -110,13 +109,23 @@ func normalizeUpstream(s upstreamSettings) (upstreamSettings, error) {
 // failure before any mutation must not restart the previous upstream.
 func applyUpstreamService(s upstreamSettings) (bool, error) {
 	if s.Mode != upstreamV2Ray {
-		if _, err := os.Stat(upstreamXrayConfig); os.IsNotExist(err) {
-			return false, nil
-		} else if err != nil {
+		state, err := readServiceRuntime(upstreamUnit)
+		if err != nil {
 			return false, err
 		}
-		if out, err := runSystemctlPrivileged("disable", "--now", upstreamUnit); err != nil {
-			return true, wrapErr(out, err)
+		_, err = os.Stat(upstreamXrayConfig)
+		missing := os.IsNotExist(err)
+		if err != nil && !missing {
+			return false, err
+		}
+		if missing && !state.running() && state.Enablement == "disabled" {
+			return false, nil
+		}
+		if err = mutateService(upstreamUnit, "disable", "--now"); err != nil {
+			return true, err
+		}
+		if missing {
+			return true, nil
 		}
 		return true, os.Remove(upstreamXrayConfig)
 	}
@@ -159,35 +168,25 @@ func applyUpstreamService(s upstreamSettings) (bool, error) {
 			return true, wrapErr(out, err)
 		}
 	}
-	// Xray Type=simple returns before the listening socket is ready.
-	// Check local readiness only, not the external provider's connectivity.
+	return true, waitUpstreamListener()
+}
+
+func waitUpstreamListener() error {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if upstreamServiceState() == "active" && upstreamOwnsListener() {
-			c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", upstreamXrayPort), 250*time.Millisecond)
+		state, err := readServiceRuntime(upstreamUnit)
+		if err == nil && state.live() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			c, err := dialOwnedService(ctx, upstreamUnit, state, fmt.Sprintf("127.0.0.1:%d", upstreamXrayPort), readServiceRuntime)
+			cancel()
 			if err == nil {
 				c.Close()
-				return true, nil
+				return nil
 			}
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return true, fmt.Errorf("upstream service did not open its local listener")
-}
-
-func upstreamOwnsListener() bool {
-	out, err := runSystemctl("show", "-p", "MainPID", "--value", upstreamUnit)
-	if err != nil {
-		return false
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(out))
-	if err != nil || pid <= 0 {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	listeners, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", upstreamXrayPort)).CombinedOutput()
-	return err == nil && strings.Contains(string(listeners), fmt.Sprintf("pid=%d,", pid))
+	return fmt.Errorf("upstream service did not open its owned local listener")
 }
 
 func redactUpstreamError(outbound map[string]any, input, message string) string {
@@ -227,7 +226,24 @@ func redactUpstreamError(outbound map[string]any, input, message string) string 
 // bytes and restart the previous running units if an application fails.
 func (a *app) applyUpstream(s upstreamSettings) error {
 	m := a.locations()
-	if err := m.applyUpstreamChange(s, loadUpstream(), applyUpstreamService, saveUpstream); err != nil {
+	var before serviceRuntime
+	var config backupSettingFile
+	apply := func(next upstreamSettings) (bool, error) {
+		var err error
+		before, err = readServiceRuntime(upstreamUnit)
+		if err != nil {
+			return false, err
+		}
+		config, err = captureBackupSetting(upstreamXrayConfig)
+		if err != nil {
+			return false, err
+		}
+		return applyUpstreamService(next)
+	}
+	recoverUpstream := func() error {
+		return restoreUpstreamRuntime(before, config, func() (serviceRuntime, error) { return readServiceRuntime(upstreamUnit) }, func(args ...string) error { return mutateService(upstreamUnit, args...) }, waitUpstreamListener)
+	}
+	if err := m.applyUpstreamChange(s, loadUpstream(), apply, recoverUpstream, saveUpstream); err != nil {
 		return err
 	}
 	a.creds.UpstreamProxyURL = s.effectiveProxyURL()
@@ -235,7 +251,25 @@ func (a *app) applyUpstream(s upstreamSettings) error {
 	return nil
 }
 
-func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, apply func(upstreamSettings) (bool, error), persist func(upstreamSettings) error) error {
+// Restore the exact file before starting the prior service, and restore
+// its runtime and boot state independently of the persisted proxy mode.
+func restoreUpstreamRuntime(before serviceRuntime, config backupSettingFile, read func() (serviceRuntime, error), mutate func(...string) error, ready func() error) error {
+	if err := mutate("stop"); err != nil {
+		return err
+	}
+	if err := config.restore(); err != nil {
+		return err
+	}
+	if err := reconcileServiceRuntime(before, false, read, mutate); err != nil {
+		return err
+	}
+	if before.running() {
+		return ready()
+	}
+	return nil
+}
+
+func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, apply func(upstreamSettings) (bool, error), restoreUpstream func() error, persist func(upstreamSettings) error) error {
 	list, err := loadRegistry(m.registry)
 	if err != nil {
 		return err
@@ -251,10 +285,11 @@ func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, ap
 		proxyURL = base.UpstreamProxyUrl
 	}
 	type change struct {
-		location         Tunnel
-		path             string
-		before, after    []byte
-		running, written bool
+		location      Tunnel
+		path          string
+		before, after []byte
+		runtime       serviceRuntime
+		written       bool
 	}
 	var changes []change
 	for _, t := range list {
@@ -291,11 +326,15 @@ func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, ap
 		if bytes.Equal(canonical, updated) {
 			after = before
 		}
-		state := m.state(t.Name)
-		if state == "" || state == "unknown" || state == "deactivating" {
-			return fmt.Errorf("service state unavailable for %s", t.Name)
+		state, err := m.runtime(t.Name)
+		if err != nil {
+			return fmt.Errorf("read %s service: %w", t.Name, err)
 		}
-		changes = append(changes, change{location: t, path: path, before: before, after: after, running: activeLocation(state)})
+		t, err = m.effectiveLocation(t)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, change{location: t, path: path, before: before, after: after, runtime: state})
 	}
 	if next.Mode == upstreamV2Ray && previous.Mode != upstreamV2Ray && !portAvailable(upstreamXrayPort) {
 		return fmt.Errorf("upstream listener port %d is unavailable", upstreamXrayPort)
@@ -306,23 +345,22 @@ func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, ap
 	}
 	recoverChange := func(cause error) error {
 		var recovery error
+		failedConfigs := map[string]bool{}
 		for _, c := range changes {
 			if c.written {
-				recovery = errors.Join(recovery, writePrivateFile(c.path, c.before))
+				if err := writePrivateFile(c.path, c.before); err != nil {
+					failedConfigs[c.location.Name] = true
+					recovery = errors.Join(recovery, fmt.Errorf("restore %s config: %w", c.location.Name, err))
+				}
 			}
 		}
 		if mutated {
-			_, e := apply(previous)
-			recovery = errors.Join(recovery, e)
+			recovery = errors.Join(recovery, restoreUpstream())
 		}
 		for _, c := range changes {
-			if c.running && (mutated || c.written) {
-				e := m.restart(c.location.Name)
-				if e == nil {
-					e = m.ready(c.location)
-				}
-				if e != nil {
-					recovery = errors.Join(recovery, fmt.Errorf("restart previous %s: %w", c.location.Name, e))
+			if (mutated || c.written) && !failedConfigs[c.location.Name] {
+				if e := m.restoreState(c.location, c.runtime, true); e != nil {
+					recovery = errors.Join(recovery, fmt.Errorf("restore previous %s: %w", c.location.Name, e))
 				}
 			}
 		}
@@ -344,7 +382,7 @@ func (m locationManager) applyUpstreamChange(next, previous upstreamSettings, ap
 		}
 	}
 	for _, c := range changes {
-		if c.running && (mutated || c.written) {
+		if c.runtime.running() && (mutated || c.written) {
 			if err := m.restart(c.location.Name); err != nil {
 				return recoverChange(fmt.Errorf("restart %s: %w", c.location.Name, err))
 			}

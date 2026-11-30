@@ -18,19 +18,59 @@ git commit -qam fork && git tag v1.28.0-ach.1
 printf '1.28.0-ach.2\n' > VERSION
 git commit -qam next-unreleased
 REPO_URL="file://$root/source"
-prepare_release_checkout v1.28.0-ach.1
+old_head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD)
+git -C "$CHECKOUT_DIR" switch -q -c local-maintenance
+git -C "$CHECKOUT_DIR" branch preserve-ref "$old_head"
+old_config=$(sha256sum < "$CHECKOUT_DIR/.git/config")
+assert_original() {
+  [[ $(git -C "$CHECKOUT_DIR" rev-parse HEAD) == "$old_head" ]]
+  [[ $(git -C "$CHECKOUT_DIR" symbolic-ref --short HEAD) == local-maintenance ]]
+  [[ $(sha256sum < "$CHECKOUT_DIR/.git/config") == "$old_config" ]]
+}
+stage=$(new_source_stage)
+prepare_release_checkout v1.28.0-ach.1 "$stage"
+[[ $(repo_version) == 1.28.0-ach.1 ]]
+assert_original
+[[ $(git -C "$SRC_DIR" remote get-url origin) == "$REPO_URL" ]]
+finish_source_stage "$stage" 1
+assert_original
+stage=$(new_source_stage)
+if prepare_release_checkout v1.28.0-ach.99 "$stage"; then echo 'missing tag unexpectedly accepted' >&2; exit 1; fi
+finish_source_stage "$stage" 1
+assert_original
+git tag v1.28.0-ach.3 # VERSION deliberately disagrees
+stage=$(new_source_stage)
+if prepare_release_checkout v1.28.0-ach.3 "$stage"; then echo 'mismatched version unexpectedly accepted' >&2; exit 1; fi
+finish_source_stage "$stage" 1
+assert_original
+printf 'local edit\n' >> "$CHECKOUT_DIR/VERSION"
+stage=$(new_source_stage)
+if prepare_release_checkout v1.28.0-ach.1 "$stage"; then echo 'dirty checkout unexpectedly accepted' >&2; exit 1; fi
+finish_source_stage "$stage" 1
+grep -q 'local edit' "$CHECKOUT_DIR/VERSION"
+git -C "$CHECKOUT_DIR" restore VERSION
+stage=$(new_source_stage)
+prepare_release_checkout v1.28.0-ach.1 "$stage"
+# A menu selection must be revalidated under the release lock; do not
+# overwrite a newer local checkout or remote configuration.
+git -C "$CHECKOUT_DIR" config --local test.changed yes
+if verify_source_stage "$stage"; then echo 'stale source selection accepted' >&2; exit 1; fi
+git -C "$CHECKOUT_DIR" config --local --remove-section test
+# Configuration formatting may differ after config removal. Select again.
+finish_source_stage "$stage" 1
+stage=$(new_source_stage)
+prepare_release_checkout v1.28.0-ach.1 "$stage"
+activate_release_source "$stage"
 [[ $(repo_version) == 1.28.0-ach.1 ]]
 [[ $(git -C "$CHECKOUT_DIR" remote get-url origin) == "$REPO_URL" ]]
-expected=$(git -C "$CHECKOUT_DIR" rev-parse HEAD)
-if prepare_release_checkout v1.28.0-ach.99; then echo 'missing tag unexpectedly accepted' >&2; exit 1; fi
-[[ $(git -C "$CHECKOUT_DIR" rev-parse HEAD) == "$expected" ]]
-git tag v1.28.0-ach.3 # VERSION deliberately disagrees
-if prepare_release_checkout v1.28.0-ach.3; then echo 'mismatched version unexpectedly accepted' >&2; exit 1; fi
-[[ $(git -C "$CHECKOUT_DIR" rev-parse HEAD) == "$expected" ]]
-printf 'local edit\n' >> "$CHECKOUT_DIR/VERSION"
-if prepare_release_checkout v1.28.0-ach.1; then echo 'dirty checkout unexpectedly accepted' >&2; exit 1; fi
-grep -q 'local edit' "$CHECKOUT_DIR/VERSION"
+[[ $(git -C "$CHECKOUT_DIR" rev-parse preserve-ref) == "$old_head" ]]
+[[ $(git -C "$stage/previous" rev-parse HEAD) == "$old_head" ]]
+finish_source_stage "$stage" 0
 CHECKOUT_DIR="$root/new"
-prepare_release_checkout v1.28.0-ach.1
+stage=$(new_source_stage)
+prepare_release_checkout v1.28.0-ach.1 "$stage"
+[[ ! -e "$CHECKOUT_DIR" ]]
+activate_release_source "$stage"
 [[ $(repo_version) == 1.28.0-ach.1 ]]
-printf 'release checkout tests passed\n'
+finish_source_stage "$stage" 0
+printf 'release checkout staging and activation tests passed\n'

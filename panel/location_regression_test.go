@@ -194,7 +194,7 @@ func TestBackupRestoreAndGlobalPreflight(t *testing.T) {
 	w = httptest.NewRecorder()
 	a.handleBackupExport(w, httptest.NewRequest("GET", "/backup/export", nil))
 	var exported backupFile
-	if err := json.Unmarshal(w.Body.Bytes(), &exported); err != nil || w.Header().Get("Cache-Control") != "no-store" || exported.FormatVersion != 2 || len(exported.Tunnels) != 2 {
+	if err := json.Unmarshal(w.Body.Bytes(), &exported); err != nil || w.Header().Get("Cache-Control") != "no-store" || exported.FormatVersion != backupFormatVersion || len(exported.Tunnels) != 2 {
 		t.Fatal("backup export failed", err)
 	}
 	if exported.Tunnels[1].SocksPassword != newLocation.SocksPassword || !exported.AutoRestart.Enabled {
@@ -247,6 +247,7 @@ func TestUpstreamChangePreservesLocationAndRollsBack(t *testing.T) {
 	next := upstreamSettings{Mode: upstreamProxy, ProxyURL: "socks5://127.0.0.1:17815"}
 	service := previous
 	persisted := previous
+	restore := func() error { service = previous; return nil }
 	apply := func(s upstreamSettings) (bool, error) { service = s; return true, nil }
 	persist := func(s upstreamSettings) error { persisted = s; return nil }
 	for _, failure := range []string{"restart", "ready", "persist"} {
@@ -256,7 +257,7 @@ func TestUpstreamChangePreservesLocationAndRollsBack(t *testing.T) {
 		} else {
 			f.fail = failure
 		}
-		if err := m.applyUpstreamChange(next, previous, apply, save); err == nil {
+		if err := m.applyUpstreamChange(next, previous, apply, restore, save); err == nil {
 			t.Fatal("failure accepted", failure)
 		}
 		got, _ := os.ReadFile(path)
@@ -264,7 +265,7 @@ func TestUpstreamChangePreservesLocationAndRollsBack(t *testing.T) {
 			t.Fatal("rollback did not restore original upstream/location", failure)
 		}
 	}
-	if err := m.applyUpstreamChange(next, previous, apply, persist); err != nil {
+	if err := m.applyUpstreamChange(next, previous, apply, restore, persist); err != nil {
 		t.Fatal(err)
 	}
 	var cfg map[string]any
@@ -278,7 +279,7 @@ func TestUpstreamChangePreservesLocationAndRollsBack(t *testing.T) {
 	}
 	// A failed validation must not start or restart anything.
 	f.calls = nil
-	if err := m.applyUpstreamChange(previous, next, func(upstreamSettings) (bool, error) { return false, fmt.Errorf("invalid Xray config") }, persist); err == nil || len(f.calls) != 0 {
+	if err := m.applyUpstreamChange(previous, next, func(upstreamSettings) (bool, error) { return false, fmt.Errorf("invalid Xray config") }, restore, persist); err == nil || len(f.calls) != 0 {
 		t.Fatal("validation failure restarted existing services")
 	}
 }

@@ -1,13 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
+	"time"
 )
 
 // One serialized lifecycle for the panel, Telegram, CLI and restore. Keep
@@ -17,7 +18,8 @@ type locationManager struct {
 	registry, configs, data             string
 	creds                               psiphonCreds
 	refresh                             func() error
-	state                               func(string) string
+	runtime                             func(string) (serviceRuntime, error)
+	restore                             func(string, serviceRuntime, bool) error
 	start, stop, pause, resume, restart func(string) error
 	ready                               func(Tunnel) error
 }
@@ -29,8 +31,14 @@ func (a *app) locations() locationManager {
 		return m
 	}
 	return locationManager{registry: registryPath, configs: configsDir, data: dataDir,
-		creds: a.creds, refresh: refreshSudoersRule, state: tunnelStatus, start: startTunnel,
-		stop: stopTunnel, pause: pauseTunnel, resume: resumeTunnel, restart: restartTunnel,
+		creds: a.creds, refresh: refreshSudoersRule,
+		runtime: func(id string) (serviceRuntime, error) { return readServiceRuntime(unitName(id)) },
+		restore: func(id string, s serviceRuntime, restart bool) error {
+			invalidateNoticeCache(id)
+			return restoreServiceRuntime(unitName(id), s, restart)
+		},
+		start: startTunnel,
+		stop:  stopTunnel, pause: pauseTunnel, resume: resumeTunnel, restart: restartTunnel,
 		ready: waitLocationListener}
 }
 
@@ -92,13 +100,14 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			used[port] = true
 		}
 	}
+	var before serviceRuntime
 	var running bool
 	if previous != nil {
-		state := m.state(editID)
-		if state == "unknown" || state == "" || state == "deactivating" {
-			return 409, fmt.Errorf("location service state unavailable or changing")
+		before, err = m.runtime(editID)
+		if err != nil {
+			return 409, err
 		}
-		running = activeLocation(state)
+		running = before.running()
 	}
 	retained := map[int]bool{}
 	if previous != nil && running {
@@ -123,6 +132,13 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			}
 		}
 		return 0, fmt.Errorf("no free port in range %d-%d", portBase, portMax)
+	}
+	legacyReserved := 0
+	if input.LegacyHTTP != nil && input.LegacyHTTP.Enabled && input.LegacyHTTP.Port > 0 {
+		legacyReserved, err = allocate(input.LegacyHTTP.Port)
+		if err != nil {
+			return 409, err
+		}
 	}
 	// Reserve requested explicit ports first so auto allocation cannot
 	// consume a manually selected port for the second protocol.
@@ -155,37 +171,13 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 	if previous != nil && readErr != nil {
 		return 500, fmt.Errorf("read previous config: %w", readErr)
 	}
-	if previous != nil && input.Protocols == nil {
-		var oldConfig, globalConfig map[string]any
-		if err := json.Unmarshal(original, &oldConfig); err != nil {
-			return 500, fmt.Errorf("invalid previous config: %w", err)
-		}
-		globalConfig = map[string]any{}
-		if strings.TrimSpace(m.creds.ConfigJSON) != "" {
-			if err := json.Unmarshal([]byte(m.creds.ConfigJSON), &globalConfig); err != nil || globalConfig == nil {
-				return 400, fmt.Errorf("invalid deployment config")
-			}
-		}
-		for _, key := range []string{"DisableLocalHTTPProxy", "LocalHttpProxyPort"} {
-			var value any
-			for k, v := range oldConfig {
-				if strings.EqualFold(k, key) {
-					value = v
-					break
-				}
-			}
-			// Core defaults to HTTP enabled when the disable flag is absent.
-			if key == "DisableLocalHTTPProxy" && value == nil {
-				value = false
-			}
-			setConfigValue(globalConfig, key, value)
-		}
-		body, err := json.Marshal(globalConfig)
+	if previous != nil && input.Protocols == nil && input.LegacyHTTP == nil {
+		input.LegacyHTTP, err = parseLegacyHTTP(original)
 		if err != nil {
-			return 500, err
+			return 400, err
 		}
-		m.creds.ConfigJSON = string(body)
 	}
+
 	if previous == nil && !os.IsNotExist(readErr) {
 		return 409, fmt.Errorf("existing location config requires recovery before create")
 	}
@@ -198,17 +190,24 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		json.Unmarshal(original, &beforeObj) == nil && json.Unmarshal(candidate, &afterObj) == nil && reflect.DeepEqual(beforeObj, afterObj) {
 		return 0, nil
 	}
-	// A legacy unmanaged HTTP port is not part of the managed registry
-	// schema, but a configured positive port still needs collision checks.
-	ports := input.ports()
+	// Legacy HTTP is local-only and may use an automatic port. Persist
+	// its effective setting independently of global defaults.
 	if input.Protocols == nil {
-		if enabled, port := legacyHTTPSettings(candidate); enabled && port > 0 {
-			if used[port] || (!retained[port] && !portAvailable(port)) {
+		input.LegacyHTTP, err = parseLegacyHTTP(candidate)
+		if err != nil {
+			return 400, err
+		}
+		if _, err = normalizeLocation(input, previous); err != nil {
+			return 400, err
+		}
+		if input.LegacyHTTP.Enabled && input.LegacyHTTP.Port > 0 {
+			port := input.LegacyHTTP.Port
+			if port != legacyReserved && (used[port] || (!retained[port] && !portAvailable(port))) {
 				return 409, fmt.Errorf("legacy HTTP port %d unavailable", port)
 			}
-			ports = append(ports, port)
 		}
 	}
+	ports := input.ports()
 
 	updated := append([]Tunnel(nil), list...)
 	if previous == nil {
@@ -220,7 +219,7 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 	// replacing access policy. Recheck ports after stop to detect a race.
 	if running {
 		if err = m.pause(input.Name); err != nil {
-			return 500, fmt.Errorf("pause location: %w", err)
+			return 500, recoveryError(fmt.Errorf("pause location: %w", err), m.restoreState(*previous, before, false))
 		}
 	}
 	rollback := func(cause error) (int, error) {
@@ -245,11 +244,8 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		}
 		recovery = errors.Join(recovery, saveRegistry(m.registry, list))
 		recovery = errors.Join(recovery, m.refresh())
-		if running && recovery == nil {
-			recovery = m.resume(input.Name)
-			if recovery == nil {
-				recovery = m.ready(*previous)
-			}
+		if previous != nil && recovery == nil {
+			recovery = m.restoreState(*previous, before, false)
 		}
 		if recovery != nil {
 			return 500, errors.Join(cause, fmt.Errorf("rollback incomplete: %w", recovery))
@@ -267,11 +263,8 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 				recovery = e
 			}
 		}
-		if running && recovery == nil {
-			recovery = m.resume(input.Name)
-			if recovery == nil {
-				recovery = m.ready(*previous)
-			}
+		if previous != nil && recovery == nil {
+			recovery = m.restoreState(*previous, before, false)
 		}
 		if recovery != nil {
 			return 500, errors.Join(cause, fmt.Errorf("rollback incomplete: %w", recovery))
@@ -308,7 +301,12 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		err = m.resume(input.Name)
 	}
 	if err == nil && (previous == nil || running) {
-		err = m.ready(input)
+		effective, e := m.effectiveLocation(input)
+		if e != nil {
+			err = e
+		} else {
+			err = m.ready(effective)
+		}
 	}
 	if err != nil {
 		return rollback(fmt.Errorf("location listener did not start: %w", err))
@@ -334,18 +332,22 @@ func (m locationManager) action(id, action string) error {
 	t := list[index]
 	switch action {
 	case "start", "restart":
-		state := m.state(id)
-		if state == "unknown" || state == "" || state == "deactivating" {
-			return fmt.Errorf("location service state unavailable or changing")
+		before, err := m.runtime(id)
+		if err != nil {
+			return err
 		}
-		wasRunning := activeLocation(state)
-		if !wasRunning {
-			for _, port := range t.ports() {
-				if !portAvailable(port) {
-					return fmt.Errorf("port %d unavailable", port)
-				}
+		effective, err := m.effectiveLocation(t)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		for _, port := range effective.ports() {
+			if !portAvailable(port) && (!before.live() || !listenerOwned(ctx, before.PID, port)) {
+				cancel()
+				return fmt.Errorf("port %d unavailable or held by another service", port)
 			}
 		}
+		cancel()
 		if err = m.refresh(); err != nil {
 			return fmt.Errorf("refresh access policy: %w", err)
 		}
@@ -355,37 +357,40 @@ func (m locationManager) action(id, action string) error {
 			err = m.restart(id)
 		}
 		if err == nil {
-			err = m.ready(t)
+			err = m.ready(effective)
 		}
-		if err != nil && !wasRunning {
-			return errors.Join(err, m.stop(id))
+		if err != nil {
+			return recoveryError(err, m.restoreState(t, before, true))
 		}
-		return err
+		return nil
 	case "stop":
-		return m.stop(id)
-	case "remove":
-		state := m.state(id)
-		if state == "unknown" || state == "" || state == "deactivating" {
-			return fmt.Errorf("location service state unavailable or changing")
+		before, err := m.runtime(id)
+		if err != nil {
+			return err
 		}
-		wasRunning := activeLocation(state)
 		if err = m.stop(id); err != nil {
-			return fmt.Errorf("stop before removal: %w", err)
+			return recoveryError(err, m.restoreState(t, before, false))
+		}
+		return nil
+	case "remove":
+		before, err := m.runtime(id)
+		if err != nil {
+			return err
+		}
+		if err = m.stop(id); err != nil {
+			return recoveryError(fmt.Errorf("stop before removal: %w", err), m.restoreState(t, before, false))
 		}
 		updated := append([]Tunnel(nil), list[:index]...)
 		updated = append(updated, list[index+1:]...)
 		if err = saveRegistry(m.registry, updated); err != nil {
-			if wasRunning {
-				err = errors.Join(err, m.start(id))
-			}
-			return err
+			return recoveryError(err, m.restoreState(t, before, false))
 		}
 		if err = m.refresh(); err != nil {
 			recovery := errors.Join(saveRegistry(m.registry, list), m.refresh())
-			if wasRunning && recovery == nil {
-				recovery = m.start(id)
+			if recovery == nil {
+				recovery = m.restoreState(t, before, false)
 			}
-			return errors.Join(fmt.Errorf("remove access policy: %w", err), recovery)
+			return recoveryError(fmt.Errorf("remove access policy: %w", err), recovery)
 		}
 		// Only after service, registry and firewall removal succeed.
 		var cleanup error
@@ -407,6 +412,31 @@ func (m locationManager) action(id, action string) error {
 func (a *app) saveLocation(input Tunnel, editID string) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.saveLocationLocked(input, editID)
+}
+func (a *app) saveLocationForm(input Tunnel, editID string) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	m := a.locations()
+	old, ok := locationInfoAt(m.registry, editID)
+	if ok && old.Protocols == nil && input.socksEnabled() && input.httpEnabled() && input.accessMode() == accessLocal && !input.AuthRequired {
+		effective, err := m.effectiveLocation(old)
+		if err != nil {
+			return 400, err
+		}
+		if effective.LegacyHTTP != nil && effective.LegacyHTTP.Enabled {
+			port := input.HTTPPort
+			if port == 0 {
+				port = effective.LegacyHTTP.Port
+			}
+			input.LegacyHTTP = &LegacyHTTP{Enabled: true, Port: port}
+			input.Protocols = nil
+			input.HTTPPort = 0
+		}
+	}
+	return a.saveLocationLocked(input, editID)
+}
+func (a *app) saveLocationLocked(input Tunnel, editID string) (int, error) {
 	code, err := a.locations().save(input, editID)
 	invalidateRows()
 	if a.onLocationChanged != nil {

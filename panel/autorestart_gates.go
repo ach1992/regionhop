@@ -49,6 +49,7 @@ type gateDeps struct {
 	latency   func() probeResult // real-delay probe, best of two
 	exitIP    func() string
 	gemini    func() geminiResult
+	valid     func() bool
 }
 
 // restartUntilGood restarts one location and, when gates are configured,
@@ -72,6 +73,9 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 			continue
 		}
 		ok, why := checkGates(s, before, d)
+		if d.valid != nil && !d.valid() {
+			return restarts, "location changed during diagnostics"
+		}
 		if ok {
 			return restarts, ""
 		}
@@ -114,7 +118,14 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 
 func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
-		restart:   func() bool { return a.restartIfRunning(name, endpoint) },
+		restart: func() bool {
+			next, ok := a.restartIfRunning(name, endpoint)
+			if ok {
+				endpoint = next
+			}
+			return ok
+		},
+		valid:     func() bool { return endpoint.guard != nil && endpoint.guard.valid() },
 		connected: func() bool { return waitSocksUp(endpoint, reconnectTimeout) },
 		latency:   func() probeResult { return bestRealDelay(endpoint, s.MaxLatencyMs) },
 		exitIP:    func() string { return fetchExitIP(endpoint) },
@@ -126,6 +137,9 @@ func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSet
 func waitSocksUp(endpoint proxyEndpoint, max time.Duration) bool {
 	deadline := time.Now().Add(max)
 	for time.Now().Before(deadline) {
+		if endpoint.guard != nil && !endpoint.guard.valid() {
+			return false
+		}
 		if probeTCP(endpoint).OK {
 			return true
 		}

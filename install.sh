@@ -55,61 +55,108 @@ require_host() {
   fi
 }
 
-# Use a checkout containing the exact published version, rather than
-# updating master as a side effect of checking for updates. The original
-# upstream installation can migrate to this fork's release source.
+# Read-only identity of the existing checkout. Preserve its actual branch,
+# refs and remote configuration; never replace a dirty or unrelated checkout.
+checkout_identity() {
+  local origin_url status head ref config_digest refs_digest root_path
+  if [[ ! -e "$CHECKOUT_DIR" && ! -L "$CHECKOUT_DIR" ]]; then
+    printf 'absent\n'
+    return
+  fi
+  if [[ -L "$CHECKOUT_DIR" || ! -d "$CHECKOUT_DIR/.git" || -L "$CHECKOUT_DIR/.git" ]]; then
+    echo "RegionHop source path is not a standalone Git checkout." >&2
+    return 1
+  fi
+  root_path=$(git -C "$CHECKOUT_DIR" rev-parse --show-toplevel) || return 1
+  [[ "$root_path" -ef "$CHECKOUT_DIR" ]] || { echo "Source checkout uses a different work tree." >&2; return 1; }
+  origin_url=$(git -C "$CHECKOUT_DIR" remote get-url origin) || return 1
+  case "$origin_url" in
+    "$REPO_URL"|"https://github.com/${REPO}"|https://github.com/freeb5d/regionhop.git|https://github.com/freeb5d/regionhop) ;;
+    *) echo "Unexpected RegionHop checkout origin; reconcile the configured remote." >&2; return 1 ;;
+  esac
+  status=$(git -C "$CHECKOUT_DIR" status --porcelain) || return 1
+  if [[ -n "$status" ]]; then
+    echo "RegionHop source checkout has local changes; preserve or reconcile them before updating." >&2
+    return 1
+  fi
+  head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD) || return 1
+  ref=$(git -C "$CHECKOUT_DIR" symbolic-ref -q HEAD || printf 'detached')
+  config_digest=$(sha256sum < "$CHECKOUT_DIR/.git/config") || return 1
+  refs_digest=$(git -C "$CHECKOUT_DIR" for-each-ref --format='%(refname) %(objectname)' | sha256sum) || return 1
+  printf '%s\n' "$head" "$ref" "$config_digest" "$refs_digest"
+}
+
+new_source_stage() {
+  # Same parent filesystem as the installed checkout so activation is a
+  # directory rename, not a cross-device copy with partial deletion.
+  mktemp -d "$(dirname "$CHECKOUT_DIR")/.regionhop-release.XXXXXX"
+}
+
 prepare_release_checkout() {
-  local tag="$1" origin_url selected_version status new_checkout=""
+  local tag="$1" stage="$2" identity selected_version
   if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-ach\.[1-9][0-9]*)?$ ]]; then
     echo "Invalid RegionHop release tag: $tag" >&2
     return 1
   fi
-  if [[ -d "$CHECKOUT_DIR/.git" ]]; then
-    origin_url=$(git -C "$CHECKOUT_DIR" remote get-url origin) || return 1
-    case "$origin_url" in
-      "$REPO_URL"|"https://github.com/${REPO}"|https://github.com/freeb5d/regionhop.git|https://github.com/freeb5d/regionhop) ;;
-      *) echo "Unexpected RegionHop checkout origin: $origin_url" >&2; return 1 ;;
-    esac
-    status=$(git -C "$CHECKOUT_DIR" status --porcelain) || return 1
-    if [[ -n "$status" ]]; then
-      echo "RegionHop source checkout has local changes; preserve or reconcile them before updating." >&2
-      return 1
-    fi
-    git -C "$CHECKOUT_DIR" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
-    selected_version=$(git -C "$CHECKOUT_DIR" show FETCH_HEAD:VERSION | tr -d ' \t\n\r') || return 1
-    if [[ "v$selected_version" != "$tag" ]]; then
-      echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
-      return 1
-    fi
-    git -C "$CHECKOUT_DIR" checkout --detach --quiet FETCH_HEAD || return 1
-    git -C "$CHECKOUT_DIR" remote set-url origin "$REPO_URL" || return 1
-  elif [[ -e "$CHECKOUT_DIR" ]]; then
-    echo "RegionHop source path exists but is not a Git checkout: $CHECKOUT_DIR" >&2
-    return 1
+  identity=$(checkout_identity) || return 1
+  printf '%s\n' "$identity" > "$stage/original.identity" || return 1
+  mkdir "$stage/source" || return 1
+  if [[ "$identity" != absent ]]; then
+    # Copy the Git metadata too: local branches, refs and non-origin
+    # remotes are retained on success, and the old directory is untouched.
+    cp -a "$CHECKOUT_DIR/." "$stage/source/" || return 1
   else
-    new_checkout=$(mktemp -d "$(dirname "$CHECKOUT_DIR")/.regionhop-source.XXXXXX") || return 1
-    if ! git init -q "$new_checkout" ||
-       ! git -C "$new_checkout" remote add origin "$REPO_URL" ||
-       ! git -C "$new_checkout" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" ||
-       ! git -C "$new_checkout" checkout --detach --quiet FETCH_HEAD; then
-      rm -rf -- "$new_checkout"
-      return 1
-    fi
-    SRC_DIR="$new_checkout"
-    if [[ "v$(repo_version)" != "$tag" ]] || [[ -e "$CHECKOUT_DIR" ]]; then
-      echo "Release source mismatch or source path already exists." >&2
-      rm -rf -- "$new_checkout"
-      return 1
-    fi
-    mv -T -- "$new_checkout" "$CHECKOUT_DIR" || { rm -rf -- "$new_checkout"; return 1; }
+    git init -q "$stage/source" &&
+      git -C "$stage/source" remote add origin "$REPO_URL" || return 1
   fi
-  SRC_DIR="$CHECKOUT_DIR"
-  if [[ "v$(repo_version)" != "$tag" ]]; then
+  git -C "$stage/source" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
+  selected_version=$(git -C "$stage/source" show FETCH_HEAD:VERSION | tr -d ' \t\r\n') || return 1
+  if [[ "v$selected_version" != "$tag" ]]; then
     echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
+    return 1
+  fi
+  git -C "$stage/source" -c core.worktree="$stage/source" -c core.hooksPath=/dev/null checkout --detach --quiet FETCH_HEAD &&
+    git -C "$stage/source" remote set-url origin "$REPO_URL" || return 1
+  SRC_DIR="$stage/source"
+}
+
+verify_source_stage() {
+  local stage="$1" current
+  [[ -d "$stage/source/.git" && -f "$stage/original.identity" ]] || return 1
+  current=$(checkout_identity) || return 1
+  if [[ "$current" != "$(cat "$stage/original.identity")" ]]; then
+    echo "Installed checkout changed since release selection; select the release again." >&2
     return 1
   fi
 }
 
+activate_release_source() {
+  local stage="$1"
+  [[ -n "$stage" ]] || return 0
+  verify_source_stage "$stage" || return 1
+  if [[ -e "$CHECKOUT_DIR" ]]; then
+    mv -T -- "$CHECKOUT_DIR" "$stage/previous" || return 1
+  fi
+  if ! mv -T -- "$stage/source" "$CHECKOUT_DIR"; then
+    if [[ -d "$stage/previous" ]] && ! mv -T -- "$stage/previous" "$CHECKOUT_DIR"; then
+      echo "Source checkout rollback incomplete; retained previous checkout at $stage/previous." >&2
+    fi
+    return 1
+  fi
+  SRC_DIR="$CHECKOUT_DIR"
+}
+
+finish_source_stage() {
+  local stage="$1" rc="$2"
+  [[ -n "$stage" ]] || return 0
+  if [[ "$rc" != 0 && -d "$stage/previous" ]]; then
+    echo "Retained source checkout recovery at $stage/previous." >&2
+    return 0
+  fi
+  rm -rf -- "$stage"
+}
+
+MENU_SOURCE_STAGE=""
 resolve_source() {
   local candidate tag
   candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
@@ -129,7 +176,12 @@ resolve_source() {
     echo "No published RegionHop release available from $REPO." >&2
     return 1
   fi
-  prepare_release_checkout "$tag"
+  MENU_SOURCE_STAGE=$(new_source_stage) || return 1
+  if ! (lock_update && prepare_release_checkout "$tag" "$MENU_SOURCE_STAGE"); then
+    finish_source_stage "$MENU_SOURCE_STAGE" 1
+    return 1
+  fi
+  SRC_DIR="$MENU_SOURCE_STAGE/source"
 }
 
 ensure_user() {
@@ -217,13 +269,14 @@ done < <(printf '%s\n' "$plan" | awk 'NF {print $1}' | sort -u)
 # collide with one and is purely a placeholder for "no locations yet".
 [[ ${#names[@]} -eq 0 ]] && names=("_none_")
 
-enable_cmds="" disable_cmds="" restart_cmds="" pause_cmds="" resume_cmds=""
+enable_cmds="" disable_cmds="" restart_cmds="" pause_cmds="" resume_cmds="" restore_cmds=""
 for n in "${names[@]}"; do
   enable_cmds+="${enable_cmds:+, }$SYSTEMCTL enable --now psi-tunnel@${n}.service"
   disable_cmds+="${disable_cmds:+, }$SYSTEMCTL disable --now psi-tunnel@${n}.service"
   restart_cmds+="${restart_cmds:+, }$SYSTEMCTL restart psi-tunnel@${n}.service"
   pause_cmds+="${pause_cmds:+, }$SYSTEMCTL stop psi-tunnel@${n}.service"
   resume_cmds+="${resume_cmds:+, }$SYSTEMCTL start psi-tunnel@${n}.service"
+  restore_cmds+="${restore_cmds:+, }$SYSTEMCTL enable psi-tunnel@${n}.service, $SYSTEMCTL disable psi-tunnel@${n}.service, $SYSTEMCTL enable --runtime psi-tunnel@${n}.service"
 done
 
 tmp=$(mktemp)
@@ -237,12 +290,13 @@ tmp=$(mktemp)
   echo "Cmnd_Alias REGIONHOP_TUNNEL_RESTART = $restart_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_PAUSE = $pause_cmds"
   echo "Cmnd_Alias REGIONHOP_TUNNEL_RESUME = $resume_cmds"
+  echo "Cmnd_Alias REGIONHOP_TUNNEL_RESTORE = $restore_cmds"
   echo "Cmnd_Alias REGIONHOP_PANEL_RESTART = $SYSTEMCTL restart psi-panel"
   echo "Cmnd_Alias REGIONHOP_SELF_UPDATE = $ADMIN_DIR/self-update.sh"
   echo "Cmnd_Alias REGIONHOP_SUDOERS_REFRESH = $ADMIN_DIR/refresh-sudoers.sh"
   echo "Cmnd_Alias REGIONHOP_CERT = $ADMIN_DIR/install-cert.sh *"
-  echo "Cmnd_Alias REGIONHOP_UPSTREAM = $SYSTEMCTL enable --now regionhop-upstream.service, $SYSTEMCTL disable --now regionhop-upstream.service, $SYSTEMCTL restart regionhop-upstream.service"
-  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_TUNNEL_PAUSE, REGIONHOP_TUNNEL_RESUME, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
+  echo "Cmnd_Alias REGIONHOP_UPSTREAM = $SYSTEMCTL enable --now regionhop-upstream.service, $SYSTEMCTL disable --now regionhop-upstream.service, $SYSTEMCTL restart regionhop-upstream.service, $SYSTEMCTL stop regionhop-upstream.service, $SYSTEMCTL start regionhop-upstream.service, $SYSTEMCTL enable regionhop-upstream.service, $SYSTEMCTL disable regionhop-upstream.service, $SYSTEMCTL enable --runtime regionhop-upstream.service"
+  echo "$SERVICE_USER ALL=(root) NOPASSWD: REGIONHOP_TUNNEL_ENABLE, REGIONHOP_TUNNEL_DISABLE, REGIONHOP_TUNNEL_RESTART, REGIONHOP_TUNNEL_PAUSE, REGIONHOP_TUNNEL_RESUME, REGIONHOP_TUNNEL_RESTORE, REGIONHOP_PANEL_RESTART, REGIONHOP_SELF_UPDATE, REGIONHOP_SUDOERS_REFRESH, REGIONHOP_CERT, REGIONHOP_UPSTREAM"
 } > "$tmp"
 
 if visudo -c -f "$tmp" &>/dev/null; then
@@ -1127,13 +1181,29 @@ ensure_admin_dir() {
 
 lock_update() {
   ensure_admin_dir || return 1
-  if [[ ! /proc/$$/fd/9 -ef "$ADMIN_DIR/update.lock" ]]; then
+  if [[ ! /proc/$BASHPID/fd/9 -ef "$ADMIN_DIR/update.lock" ]]; then
     exec 9>>"$ADMIN_DIR/update.lock"
   fi
   flock -n 9 || { echo "Another RegionHop release operation is in progress." >&2; return 1; }
 }
 
-self_update() {
+# Run the selected release's implementation as a separate process, with
+# the same inherited lock. The persistent checkout is activated only as
+# the last step of the operational transaction.
+run_selected_release() (
+  lock_update || return 1
+  local tag="$1" stage rc=0
+  stage=$(new_source_stage) || return 1
+  if ! prepare_release_checkout "$tag" "$stage"; then
+    finish_source_stage "$stage" 1
+    return 1
+  fi
+  bash "$SRC_DIR/install.sh" apply-release "$tag" "$stage" || rc=$?
+  finish_source_stage "$stage" "$rc"
+  return "$rc"
+)
+
+self_update() (
   lock_update || return 1
   echo "Checking for updates..."
   local latest installed
@@ -1147,12 +1217,8 @@ self_update() {
     echo "Latest release $latest is older than installed $installed; refusing an implicit downgrade." >&2
     return 1
   fi
-  echo "Updating checkout to $latest..."
-  prepare_release_checkout "$latest" || return 1
-  # Execute the installer from the selected release, not the bootstrap script
-  # from master. This also picks up any new upgrade steps in that release.
-  exec bash "$SRC_DIR/install.sh" apply-release "$latest"
-}
+  run_selected_release "$latest"
+)
 
 # The existing panel is stopped before replacing release-managed files.
 # Keep the operational data in place: running location processes may still
@@ -1211,12 +1277,23 @@ remove_new_firewall_chain() {
 
 apply_release() {
   lock_update || return 1
-  local tag="$1" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
+  local tag="$1" source_stage="${2:-}" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
+  local installed
   local firewall4_present=0 firewall6_present=0
   local -a destinations
-  SRC_DIR="$CHECKOUT_DIR"
+  if [[ -n "$source_stage" ]]; then
+    verify_source_stage "$source_stage" || return 1
+    SRC_DIR="$source_stage/source"
+  else
+    SRC_DIR="$CHECKOUT_DIR"
+  fi
   if [[ "v$(repo_version)" != "$tag" ]]; then
     echo "Release source and requested version disagree." >&2
+    return 1
+  fi
+  installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || echo "0.0.0")
+  if version_lt "${tag#v}" "$installed"; then
+    echo "Selected release is older than installed; refusing an implicit downgrade." >&2
     return 1
   fi
   if [[ ! -s "$PANEL_ENV" || ! -d "$PREFIX/core" || ! -d "$PREFIX/panel" ]]; then
@@ -1266,6 +1343,7 @@ apply_release() {
       wait_panel_ready
     fi
     mark_installed_version
+    activate_release_source "$source_stage"
   )
   rc=$?
   set -e
@@ -1295,6 +1373,14 @@ apply_release() {
     else
       recovery_failed=1
     fi
+    if [[ -n "$source_stage" && -d "$source_stage/previous" && -d "$source_stage/source" ]]; then
+      if [[ ! -e "$CHECKOUT_DIR" ]]; then
+        mv -T -- "$source_stage/previous" "$CHECKOUT_DIR" || recovery_failed=1
+      else
+        recovery_failed=1
+      fi
+    fi
+    if [[ -n "$source_stage" ]] && ! verify_source_stage "$source_stage"; then recovery_failed=1; fi
     if [[ "$recovery_failed" == 0 ]]; then
       echo "Previous release restored." >&2
       rm -rf -- "$stage"
@@ -1304,6 +1390,7 @@ apply_release() {
     return "$rc"
   fi
   rm -rf -- "$stage"
+  SRC_DIR="$CHECKOUT_DIR"
   echo "Updated core + panel to $(repo_version)."
   echo "Note: already-running tunnel processes keep using the old core binary until their next restart."
 }
@@ -1341,6 +1428,63 @@ uninstall_all() {
   echo "Removed."
 }
 
+# Menu Full setup and Reinstall share the exact same existing-install
+# transaction and release lock. Fresh setup remains a separate initial
+# provisioning path; it has no previous operational release to restore.
+install_or_replace() (
+  lock_update || return 1
+  local mode="$1" source_stage="${MENU_SOURCE_STAGE:-}" tag
+  tag="v$(repo_version)"
+  if [[ -n "$source_stage" ]]; then verify_source_stage "$source_stage" || return 1; fi
+  if [[ -s "$PANEL_ENV" && -d "$PREFIX/core" && -d "$PREFIX/panel" ]]; then
+    if [[ "$mode" == full ]]; then install_packages; fi
+    if [[ -n "$source_stage" || "$SRC_DIR" == "$CHECKOUT_DIR" ]]; then
+      # Child Bash enforces its own errexit and reuses the lock FD.
+      bash "$SRC_DIR/install.sh" apply-release "$tag" "$source_stage"
+    else
+      run_selected_release "$tag"
+    fi
+    return
+  fi
+  if [[ "$mode" != full ]]; then
+    echo "No installed RegionHop panel found; use Full setup." >&2
+    return 1
+  fi
+  install_packages; ensure_user; ensure_dirs
+  install_release; install_units; setup_firewall; setup_sudo_control
+  first_time_panel_setup; start_panel; install_psictl; mark_installed_version
+  activate_release_source "$source_stage"
+)
+
+start_installed_panel() (
+  lock_update || return 1
+  start_panel
+  wait_panel_ready
+)
+
+install_installed_cli() (
+  lock_update || return 1
+  local installed
+  installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || true)
+  if [[ -z "$installed" ]]; then echo "Use Full setup before installing the CLI." >&2; return 1; fi
+  if [[ "$(repo_version)" == "$installed" ]]; then
+    install_psictl
+  elif [[ -f "$CHECKOUT_DIR/install.sh" && "$(cat "$CHECKOUT_DIR/VERSION")" == "$installed" ]]; then
+    # Use the actual installed release's helper, not the newer menu source.
+    bash -c 'source "$1"; SRC_DIR="$2"; install_psictl' _ "$CHECKOUT_DIR/install.sh" "$CHECKOUT_DIR"
+  else
+    echo "Matching installed release source unavailable; use Reinstall to repair the CLI." >&2
+    return 1
+  fi
+)
+
+refresh_menu_source() {
+  if [[ -n "$MENU_SOURCE_STAGE" && ! -d "$MENU_SOURCE_STAGE/source" ]]; then
+    SRC_DIR="$CHECKOUT_DIR"
+    MENU_SOURCE_STAGE=""
+  fi
+}
+
 menu() {
   PS3=$'\nSelect an option: '
   options=(
@@ -1359,19 +1503,15 @@ menu() {
   )
   select opt in "${options[@]}"; do
     case $REPLY in
-      1)
-        install_packages; ensure_user; ensure_dirs
-        install_release; install_units; setup_firewall; setup_sudo_control
-        first_time_panel_setup; start_panel; install_psictl; mark_installed_version
-        ;;
-      2) ensure_user; install_release; install_units; setup_firewall; setup_sudo_control; systemctl restart psi-panel; systemctl is-active --quiet psi-panel; mark_installed_version ;;
+      1) install_or_replace full; refresh_menu_source ;;
+      2) install_or_replace reinstall; refresh_menu_source ;;
       3) set_psiphon_ids ;;
       4) set_panel_password; systemctl restart psi-panel 2>/dev/null || true ;;
-      5) install_units; setup_firewall; setup_sudo_control; start_panel ;;
-      6) install_psictl ;;
+      5) start_installed_panel ;;
+      6) install_installed_cli ;;
       7) status_all ;;
       8) check_update || true ;;
-      9) self_update ;;
+      9) self_update; return ;;
       10) uninstall_all ;;
       11) panel_address || true ;;
       12) break ;;
@@ -1390,12 +1530,22 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
     update) self_update; exit 0 ;;
     check-update) check_update; exit $? ;;
-    apply-release) apply_release "${2:?missing release tag}"; exit 0 ;;
+    apply-release) apply_release "${2:?missing release tag}" "${3:-}"; exit 0 ;;
+    menu-source)
+      MENU_SOURCE_STAGE="${2:?missing source stage}"
+      SRC_DIR="$MENU_SOURCE_STAGE/source"
+      verify_source_stage "$MENU_SOURCE_STAGE" || exit 1
+      menu
+      exit 0
+      ;;
   esac
   resolve_source || exit 1
   # A standalone bootstrap delegates the actual menu to the selected source.
   if [[ "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)" != "$SRC_DIR" ]]; then
-    exec bash "$SRC_DIR/install.sh"
+    rc=0
+    bash "$SRC_DIR/install.sh" menu-source "$MENU_SOURCE_STAGE" || rc=$?
+    finish_source_stage "$MENU_SOURCE_STAGE" "$rc"
+    exit "$rc"
   fi
   menu
 fi

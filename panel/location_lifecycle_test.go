@@ -17,16 +17,18 @@ import (
 )
 
 type locationFixture struct {
-	manager locationManager
-	states  map[string]string
-	fail    string
-	calls   []string
+	manager   locationManager
+	states    map[string]string
+	enabled   map[string]string
+	fail      string
+	failAfter string
+	calls     []string
 }
 
 func newLocationFixture(t *testing.T) *locationFixture {
 	t.Helper()
 	dir := t.TempDir()
-	f := &locationFixture{states: map[string]string{}}
+	f := &locationFixture{states: map[string]string{}, enabled: map[string]string{}}
 	for _, sub := range []string{"configs", "data"} {
 		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
 			t.Fatal(err)
@@ -38,21 +40,59 @@ func newLocationFixture(t *testing.T) *locationFixture {
 			f.fail = ""
 			return errors.New("injected " + action + " failure")
 		}
+		if action == "start" {
+			f.enabled[id] = "enabled"
+		} else if action == "stop" {
+			f.enabled[id] = "disabled"
+		}
 		switch action {
 		case "start", "resume", "restart":
 			f.states[id] = "active"
 		case "stop", "pause":
 			f.states[id] = "inactive"
 		}
+		if f.failAfter == action {
+			f.failAfter = ""
+			return errors.New("injected failure after " + action)
+		}
 		return nil
 	}
 	f.manager = locationManager{registry: filepath.Join(dir, "data", "tunnels.json"), configs: filepath.Join(dir, "configs"), data: filepath.Join(dir, "data"),
 		creds: psiphonCreds{ConfigJSON: `{"SponsorId":"fixture"}`},
-		state: func(id string) string {
-			if s := f.states[id]; s != "" {
-				return s
+
+		runtime: func(id string) (serviceRuntime, error) {
+			state := f.states[id]
+			if state == "" {
+				state = "inactive"
 			}
-			return "inactive"
+			enablement := f.enabled[id]
+			if enablement == "" {
+				enablement = "disabled"
+			}
+			return serviceRuntime{Active: state, Enablement: enablement, Invocation: "fixture-invocation", PID: 123}, nil
+		},
+		restore: func(id string, before serviceRuntime, restart bool) error {
+			f.calls = append(f.calls, "restore:"+id)
+			read := func() (serviceRuntime, error) { return f.manager.runtime(id) }
+			mutate := func(args ...string) error {
+				switch args[0] {
+				case "enable":
+					f.enabled[id] = "enabled"
+					if len(args) > 1 && args[1] == "--runtime" {
+						f.enabled[id] = "enabled-runtime"
+					}
+				case "disable":
+					f.enabled[id] = "disabled"
+				case "stop":
+					f.states[id] = "inactive"
+				case "start", "restart":
+					f.states[id] = "active"
+				default:
+					return fmt.Errorf("unexpected restore operation")
+				}
+				return nil
+			}
+			return reconcileServiceRuntime(before, restart, read, mutate)
 		},
 		refresh: func() error { return step("refresh", "") },
 		start:   func(id string) error { return step("start", id) }, stop: func(id string) error { return step("stop", id) },

@@ -492,7 +492,7 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 			mode, label = "google", "🔎 Checking Google/Gemini…"
 		}
 		a.showDetail(c, name, label)
-		go func() { a.showDetail(c, name, probeNote(mode, name)) }()
+		go func() { a.showDetail(c, name, a.probeNote(mode, name)) }()
 	case "x":
 		t, _ := locationInfo(name)
 		c.show("🗑 <b>Remove "+tgFlag(t.Region)+" "+html.EscapeString(name)+"?</b>\nThis stops it and deletes the location.",
@@ -506,16 +506,8 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 	}
 }
 
-func probeNote(mode, name string) string {
-	t, ok := locationInfo(name)
-	if !ok {
-		return ""
-	}
-	endpoint, err := t.endpoint()
-	if err != nil {
-		return html.EscapeString(err.Error())
-	}
-	r := runProbe(mode, endpoint)
+func (a *app) probeNote(mode, name string) string {
+	r := a.probeLocation(mode, name)
 	ip := ""
 	if r.IP != "" {
 		ip = " · exit IP <code>" + html.EscapeString(r.IP) + "</code>"

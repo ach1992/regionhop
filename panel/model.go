@@ -10,19 +10,28 @@ import (
 )
 
 // Tunnel is one location/region entry managed by the panel.
+// LegacyHTTP records the effective unmanaged, local-only HTTP setting
+// independently of the global deployment JSON. Nil means an older record
+// whose effective setting must be read from its installed config.
+type LegacyHTTP struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port"`
+}
+
 type Tunnel struct {
-	Name            string   `json:"name"`
-	Region          string   `json:"region"`
-	SocksPort       int      `json:"socks_port"`
-	HTTPPort        int      `json:"http_port,omitempty"`
-	Protocols       []string `json:"protocols,omitempty"`
-	DisplayName     string   `json:"display_name,omitempty"`
-	Access          string   `json:"network_access,omitempty"`
-	ListenInterface string   `json:"listen_interface,omitempty"`
-	AllowedCIDRs    []string `json:"allowed_cidrs,omitempty"`
-	AuthRequired    bool     `json:"auth_required,omitempty"`
-	SocksUsername   string   `json:"socks_username,omitempty"`
-	SocksPassword   string   `json:"socks_password,omitempty"`
+	Name            string      `json:"name"`
+	Region          string      `json:"region"`
+	SocksPort       int         `json:"socks_port"`
+	HTTPPort        int         `json:"http_port,omitempty"`
+	LegacyHTTP      *LegacyHTTP `json:"legacy_http,omitempty"`
+	Protocols       []string    `json:"protocols,omitempty"`
+	DisplayName     string      `json:"display_name,omitempty"`
+	Access          string      `json:"network_access,omitempty"`
+	ListenInterface string      `json:"listen_interface,omitempty"`
+	AllowedCIDRs    []string    `json:"allowed_cidrs,omitempty"`
+	AuthRequired    bool        `json:"auth_required,omitempty"`
+	SocksUsername   string      `json:"socks_username,omitempty"`
+	SocksPassword   string      `json:"socks_password,omitempty"`
 }
 
 // Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.

@@ -165,7 +165,9 @@ func (a *app) autoRestartTick(now time.Time) {
 // because the registry is re-read under the lock each time, a location
 // removed mid-wave is skipped instead of being started again.
 func (a *app) restartAllRunning(s autoRestartSettings) {
-	list, err := loadRegistry(registryPath)
+	a.mu.Lock()
+	list, err := loadRegistry(a.locations().registry)
+	a.mu.Unlock()
 	if err != nil {
 		log.Printf("auto-restart: cannot read the location list: %v", err)
 		return
@@ -177,7 +179,7 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 			continue
 		}
 		covered++
-		endpoint, err := t.endpoint()
+		endpoint, err := a.diagnosticEndpoint(t.Name)
 		if err != nil {
 			log.Printf("auto-restart: %s: %v", t.Name, err)
 			continue
@@ -192,32 +194,18 @@ func (a *app) restartAllRunning(s autoRestartSettings) {
 	log.Printf("auto-restart: restarted %d of %d covered locations", restarted, covered)
 }
 
-func (a *app) restartIfRunning(name string, expected proxyEndpoint) bool {
+func (a *app) restartIfRunning(name string, expected proxyEndpoint) (proxyEndpoint, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	current, err := loadRegistry(registryPath)
-	if err != nil {
-		return false
-	}
-	still := false
-	for _, t := range current {
-		if t.Name == name {
-			endpoint, err := t.endpoint()
-			still = err == nil && endpoint == expected
-			break
-		}
-	}
-	if !still {
-		return false
-	}
-	if st := tunnelStatus(name); st != "active" && st != "activating" {
-		return false
+	if expected.guard == nil || !expected.guard.currentLocked() {
+		return proxyEndpoint{}, false
 	}
 	if err := a.locations().action(name, "restart"); err != nil {
 		log.Printf("auto-restart: %s: %v", name, err)
-		return false
+		return proxyEndpoint{}, false
 	}
-	return true
+	current, err := a.diagnosticEndpointLocked(name)
+	return current, err == nil && current.guard.expected.spec == expected.guard.expected.spec
 }
 
 func formatScheduleTime(unix int64) string {

@@ -359,7 +359,7 @@ contains your Psiphon config, so only add admins you trust.
 ```bash
 psictl list                 # show all location units
 psictl locations            # location settings (no passwords)
-psictl show de-1            # single location JSON, suitable for editing
+psictl show de-1            # effective location JSON (password omitted), suitable for editing
 psictl add < location.json  # create through the local control socket
 psictl edit de-1 < location.json
 psictl remove de-1
@@ -456,10 +456,17 @@ On the server, everything lives under `/opt/psi-panel/`:
   managed HTTP rejects direct URL relay and uses the same access/authentication
   policy as SOCKS5. Both protocols relay TCP; UDP ASSOCIATE and native regional
   UDP/QUIC are not claimed. An existing unmanaged local HTTP configuration
-  is retained on upgrade until an explicit protocol selection replaces it.
+  is retained on upgrade, unrelated edits, CLI inspection and backup/restore.
+  An explicit managed protocol selection (or changed access/authentication
+  policy) can replace it. Backup format 3 records the effective legacy HTTP
+  setting separately from global deployment JSON; formats 1 and 2 remain
+  importable.
 - Access changes update only managed per-port IPv4/IPv6 firewall rules. Allowed
   traffic returns to the host firewall rather than overriding its policy.
   Ports in use by unrelated processes are not claimed by RegionHop.
+  Local diagnostics verify the current systemd invocation, listener and
+  accepted socket ownership before any proxy authentication bytes are sent;
+  conflicting or stale endpoints are rejected.
 - Public access without credentials requires explicit confirmation. Prefer an
   allowlist with authentication for external nodes. SOCKS5 and HTTP Basic
   credentials are not transport encryption; use a trusted/private network.
@@ -484,11 +491,11 @@ On the server, everything lives under `/opt/psi-panel/`:
 - The panel process runs as an unprivileged `psipanel` system user. It has
   no standing root access. Everything it can do as root goes through one
   narrowly-scoped `sudoers` rule limited to exactly
-  `systemctl {enable --now|disable --now|restart}` on each location's own
-  unit by its exact name (enumerated explicitly, not a `psi-tunnel@*`
+  the required systemctl start/stop/restart and separate enable/disable
+  operations on each location's own unit by its exact name (enumerated explicitly, not a `psi-tunnel@*`
   wildcard — some `sudo` builds are compiled without wildcard support and
-  reject one outright), `systemctl restart psi-panel`, and executing two
-  fixed, root-owned scripts (no arguments, exact paths): `self-update.sh`
+  reject one outright), `systemctl restart psi-panel`, the dedicated upstream service, and executing
+  fixed, root-owned management helpers: `self-update.sh`
   for the **Update now** button, and `refresh-sudoers.sh`, which
   regenerates that same per-location allowlist whenever a location is
   added or removed — nothing else on the box, and no open shell access, is

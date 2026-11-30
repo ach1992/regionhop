@@ -147,7 +147,7 @@ func (a *app) handleEdit(w http.ResponseWriter, r *http.Request, id string) {
 		input, err := parseLocationForm(w, r, id)
 		code := 400
 		if err == nil {
-			code, err = a.saveLocation(input, id)
+			code, err = a.saveLocationForm(input, id)
 		}
 		if err != nil {
 			// The existing password is never serialized to the view.

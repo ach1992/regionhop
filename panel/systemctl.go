@@ -120,36 +120,44 @@ func resumeTunnel(name string) error {
 func waitLocationListener(t Tunnel) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		out, err := runSystemctl("show", "-p", "Id", "-p", "ActiveState", "-p", "InvocationID", unitName(t.Name))
+		state, err := readServiceRuntime(unitName(t.Name))
 		if err != nil {
-			return fmt.Errorf("read unit state: %w", err)
+			return err
 		}
-		st := parseUnitStates(out)[t.Name]
-		if st.Active == "failed" || st.Active == "inactive" {
-			return fmt.Errorf("unit %s", st.Active)
+		if !state.running() {
+			return fmt.Errorf("unit %s", state.Active)
 		}
-		if st.Active == "active" && st.InvocationID != "" {
-			journal := journalGrep(st.InvocationID, `"noticeType":"Listening(Socks|Http)ProxyPort"`)
-			socksOK, httpOK := !t.socksEnabled(), !t.httpEnabled()
+		if state.live() {
+			journal := journalGrep(state.Invocation, `"noticeType":"Listening(Socks|Http)ProxyPort"`)
+			httpExpected, httpPort := t.httpEnabled(), t.HTTPPort
+			if t.Protocols == nil && t.LegacyHTTP != nil {
+				httpExpected, httpPort = t.LegacyHTTP.Enabled, t.LegacyHTTP.Port
+			}
+			socksOK, httpOK := !t.socksEnabled(), !httpExpected
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			for _, line := range strings.Split(journal, "\n") {
 				n, ok := parseNoticeLine(line)
 				if !ok {
 					continue
 				}
-				if n.NoticeType == "ListeningSocksProxyPort" && n.Data.Port == t.SocksPort {
+				if n.NoticeType == "ListeningSocksProxyPort" && n.Data.Port == t.SocksPort && listenerOwned(ctx, state.PID, n.Data.Port) {
 					socksOK = true
 				}
-				if n.NoticeType == "ListeningHttpProxyPort" && n.Data.Port == t.HTTPPort {
+				if n.NoticeType == "ListeningHttpProxyPort" && (n.Data.Port == httpPort || (httpPort == 0 && n.Data.Port > 0)) && listenerOwned(ctx, state.PID, n.Data.Port) {
 					httpOK = true
 				}
 			}
+			cancel()
 			if socksOK && httpOK {
-				return nil
+				after, err := readServiceRuntime(unitName(t.Name))
+				if err == nil && after == state {
+					return nil
+				}
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	return fmt.Errorf("expected proxy listeners did not report readiness")
+	return fmt.Errorf("expected owned proxy listeners did not report readiness")
 }
 
 func restartTunnel(name string) error {

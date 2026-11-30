@@ -43,6 +43,14 @@ func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
 			t.DisplayName = ""
 		}
 	}
+	if t.LegacyHTTP != nil {
+		if t.Protocols != nil || t.accessMode() != accessLocal || t.AuthRequired {
+			return t, fmt.Errorf("legacy HTTP requires an unmanaged local-only location without authentication")
+		}
+		if t.LegacyHTTP.Port < 0 || t.LegacyHTTP.Port > 65535 || (!t.LegacyHTTP.Enabled && t.LegacyHTTP.Port != 0) {
+			return t, fmt.Errorf("invalid legacy HTTP port")
+		}
+	}
 	if t.Protocols != nil {
 		seen := map[string]bool{}
 		for _, protocol := range t.Protocols {
@@ -77,6 +85,9 @@ func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
 		}
 	} else {
 		t.HTTPPort = 0
+	}
+	if t.LegacyHTTP != nil && t.LegacyHTTP.Enabled && t.LegacyHTTP.Port > 0 && t.LegacyHTTP.Port == t.SocksPort {
+		return t, fmt.Errorf("SOCKS and legacy HTTP must use different ports")
 	}
 	if t.SocksPort != 0 && t.SocksPort == t.HTTPPort {
 		return t, fmt.Errorf("SOCKS and HTTP must use different ports")
@@ -178,6 +189,9 @@ func (t Tunnel) ports() []int {
 	if t.httpEnabled() && t.HTTPPort != 0 {
 		ports = append(ports, t.HTTPPort)
 	}
+	if t.Protocols == nil && t.LegacyHTTP != nil && t.LegacyHTTP.Enabled && t.LegacyHTTP.Port > 0 && t.LegacyHTTP.Port != t.SocksPort {
+		ports = append(ports, t.LegacyHTTP.Port)
+	}
 	return ports
 }
 
@@ -220,6 +234,7 @@ type proxyEndpoint struct {
 	Address  string
 	Username string
 	Password string
+	guard    *diagnosticGuard
 }
 
 func (t Tunnel) endpoint() (proxyEndpoint, error) {
