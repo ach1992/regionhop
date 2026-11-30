@@ -55,10 +55,23 @@ require_host() {
   fi
 }
 
+# A release source must contain only its committed inputs. Ignored files
+# can still affect a compiler, and index flags can conceal local edits.
+# Refuse rather than clean or overwrite an operator's working tree.
+verify_clean_release_tree() {
+  local checkout="$1" status flags
+  status=$(git -C "$checkout" status --porcelain --untracked-files=all --ignored=matching) || return 1
+  flags=$(git -C "$checkout" ls-files -v) || return 1
+  if [[ -n "$status" ]] || grep -qE '^[a-zS] ' <<<"$flags"; then
+    echo "RegionHop source checkout has local/extra files or hidden index entries; preserve or reconcile them before installing a release." >&2
+    return 1
+  fi
+}
+
 # Read-only identity of the existing checkout. Preserve its actual branch,
 # refs and remote configuration; never replace a dirty or unrelated checkout.
 checkout_identity() {
-  local origin_url status head ref config_digest refs_digest root_path
+  local origin_url head ref config_digest refs_digest root_path
   if [[ ! -e "$CHECKOUT_DIR" && ! -L "$CHECKOUT_DIR" ]]; then
     printf 'absent\n'
     return
@@ -74,11 +87,7 @@ checkout_identity() {
     "$REPO_URL"|"https://github.com/${REPO}"|https://github.com/freeb5d/regionhop.git|https://github.com/freeb5d/regionhop) ;;
     *) echo "Unexpected RegionHop checkout origin; reconcile the configured remote." >&2; return 1 ;;
   esac
-  status=$(git -C "$CHECKOUT_DIR" status --porcelain) || return 1
-  if [[ -n "$status" ]]; then
-    echo "RegionHop source checkout has local changes; preserve or reconcile them before updating." >&2
-    return 1
-  fi
+  verify_clean_release_tree "$CHECKOUT_DIR" || return 1
   head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD) || return 1
   ref=$(git -C "$CHECKOUT_DIR" symbolic-ref -q HEAD || printf 'detached')
   config_digest=$(sha256sum < "$CHECKOUT_DIR/.git/config") || return 1
@@ -92,12 +101,25 @@ new_source_stage() {
   mktemp -d "$(dirname "$CHECKOUT_DIR")/.regionhop-release.XXXXXX"
 }
 
-prepare_release_checkout() {
-  local tag="$1" stage="$2" identity selected_version
+# A remote Git tag alone is not a published release. The anonymous
+# GitHub releases/tags endpoint only exposes published releases; require
+# it even when the architecture will build from source rather than assets.
+fetch_published_release() {
+  local tag="$1" checkout="$2"
   if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-ach\.[1-9][0-9]*)?$ ]]; then
-    echo "Invalid RegionHop release tag: $tag" >&2
+    echo "Invalid RegionHop release tag." >&2
     return 1
   fi
+  if ! curl -fsSL "https://api.github.com/repos/${REPO}/releases/tags/${tag}" -o /dev/null; then
+    echo "Cannot verify published RegionHop release $tag; installed release unchanged." >&2
+    return 1
+  fi
+  git -C "$checkout" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
+  git -C "$checkout" rev-parse --verify 'FETCH_HEAD^{commit}'
+}
+
+prepare_release_checkout() {
+  local tag="$1" stage="$2" expected_head="${3:-}" identity selected_version commit
   identity=$(checkout_identity) || return 1
   printf '%s\n' "$identity" > "$stage/original.identity" || return 1
   mkdir "$stage/source" || return 1
@@ -109,23 +131,63 @@ prepare_release_checkout() {
     git init -q "$stage/source" &&
       git -C "$stage/source" remote add origin "$REPO_URL" || return 1
   fi
-  git -C "$stage/source" fetch --depth 1 --no-tags "$REPO_URL" "refs/tags/$tag" || return 1
-  selected_version=$(git -C "$stage/source" show FETCH_HEAD:VERSION | tr -d ' \t\r\n') || return 1
+  commit=$(fetch_published_release "$tag" "$stage/source") || return 1
+  # A reinstall explicitly selected from the persistent checkout must
+  # identify that exact release, not just share its VERSION string.
+  if [[ -n "$expected_head" && "$commit" != "$expected_head" ]]; then
+    echo "Local checkout is not the selected published release; use Update to select a published version." >&2
+    return 1
+  fi
+  selected_version=$(git -C "$stage/source" show "$commit:VERSION" | tr -d ' \t\r\n') || return 1
   if [[ "v$selected_version" != "$tag" ]]; then
     echo "Release tag and VERSION disagree; refusing to install mismatched source." >&2
     return 1
   fi
-  git -C "$stage/source" -c core.worktree="$stage/source" -c core.hooksPath=/dev/null checkout --detach --quiet FETCH_HEAD &&
+  git -C "$stage/source" -c core.worktree="$stage/source" -c core.hooksPath=/dev/null checkout --detach --quiet "$commit" &&
     git -C "$stage/source" remote set-url origin "$REPO_URL" || return 1
+  printf '%s\n' "$tag" "$commit" > "$stage/release.identity" || return 1
+  verify_source_stage "$stage" "$tag" || return 1
   SRC_DIR="$stage/source"
 }
 
 verify_source_stage() {
-  local stage="$1" current
-  [[ -d "$stage/source/.git" && -f "$stage/original.identity" ]] || return 1
+  local stage="$1" tag="${2:-}" current head version origin root_path
+  local -a selected
+  [[ -n "$stage" && -d "$stage/source/.git" && -f "$stage/original.identity" && -f "$stage/release.identity" ]] || {
+    echo "A qualified published release source stage is required." >&2
+    return 1
+  }
   current=$(checkout_identity) || return 1
   if [[ "$current" != "$(cat "$stage/original.identity")" ]]; then
     echo "Installed checkout changed since release selection; select the release again." >&2
+    return 1
+  fi
+  mapfile -t selected < "$stage/release.identity" || return 1
+  [[ ${#selected[@]} == 2 ]] || return 1
+  if [[ -n "$tag" && "$tag" != "${selected[0]}" ]]; then
+    echo "Requested release does not match the selected source stage." >&2
+    return 1
+  fi
+  root_path=$(git -C "$stage/source" rev-parse --show-toplevel) || return 1
+  [[ "$root_path" -ef "$stage/source" ]] || { echo "Selected release uses a different work tree." >&2; return 1; }
+  verify_clean_release_tree "$stage/source" || return 1
+  head=$(git -C "$stage/source" rev-parse HEAD) || return 1
+  origin=$(git -C "$stage/source" remote get-url origin) || return 1
+  version=$(tr -d ' \t\r\n' < "$stage/source/VERSION") || return 1
+  if [[ "$head" != "${selected[1]}" || "$origin" != "$REPO_URL" || "v$version" != "${selected[0]}" ]]; then
+    echo "Selected release source is modified or no longer matches its qualified identity." >&2
+    return 1
+  fi
+}
+
+# The bootstrap menu may remain open while the selected release changes.
+# Recheck the current public release/tag before executing its staged script.
+refresh_release_selection() {
+  local stage="$1" tag="$2" commit
+  verify_source_stage "$stage" "$tag" || return 1
+  commit=$(fetch_published_release "$tag" "$stage/source") || return 1
+  if [[ "$commit" != "$(git -C "$stage/source" rev-parse HEAD)" ]]; then
+    echo "Published release identity changed; select the release again." >&2
     return 1
   fi
 }
@@ -1192,13 +1254,13 @@ lock_update() {
 # the last step of the operational transaction.
 run_selected_release() (
   lock_update || return 1
-  local tag="$1" stage rc=0
+  local tag="$1" expected_head="${2:-}" mode="${3:-reinstall}" stage rc=0
   stage=$(new_source_stage) || return 1
-  if ! prepare_release_checkout "$tag" "$stage"; then
+  if ! prepare_release_checkout "$tag" "$stage" "$expected_head"; then
     finish_source_stage "$stage" 1
     return 1
   fi
-  bash "$SRC_DIR/install.sh" apply-release "$tag" "$stage" || rc=$?
+  bash "$SRC_DIR/install.sh" apply-release "$tag" "$stage" "$mode" || rc=$?
   finish_source_stage "$stage" "$rc"
   return "$rc"
 )
@@ -1277,29 +1339,31 @@ remove_new_firewall_chain() {
 
 apply_release() {
   lock_update || return 1
-  local tag="$1" source_stage="${2:-}" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
+  local tag="$1" source_stage="${2:-}" mode="${3:-reinstall}" stage rc=0 panel_active=0 upstream_active=0 firewall_enabled=0 recovery_failed=0
   local installed
   local firewall4_present=0 firewall6_present=0
   local -a destinations
-  if [[ -n "$source_stage" ]]; then
-    verify_source_stage "$source_stage" || return 1
-    SRC_DIR="$source_stage/source"
-  else
-    SRC_DIR="$CHECKOUT_DIR"
-  fi
-  if [[ "v$(repo_version)" != "$tag" ]]; then
-    echo "Release source and requested version disagree." >&2
-    return 1
-  fi
+  [[ "$mode" == reinstall || "$mode" == full ]] || return 1
+  verify_source_stage "$source_stage" "$tag" || return 1
+  SRC_DIR="$source_stage/source"
   installed=$([[ -f "$VERSION_FILE" ]] && cat "$VERSION_FILE" || echo "0.0.0")
   if version_lt "${tag#v}" "$installed"; then
     echo "Selected release is older than installed; refusing an implicit downgrade." >&2
     return 1
   fi
   if [[ ! -s "$PANEL_ENV" || ! -d "$PREFIX/core" || ! -d "$PREFIX/panel" ]]; then
-    echo "No installed RegionHop panel found; use Full setup." >&2
-    return 1
+    if [[ "$mode" != full ]]; then
+      echo "No installed RegionHop panel found; use Full setup." >&2
+      return 1
+    fi
+    # Fresh provisioning has no previous operational release to restore.
+    install_packages; ensure_user; ensure_dirs
+    install_release; install_units; setup_firewall; setup_sudo_control
+    first_time_panel_setup; start_panel; install_psictl; mark_installed_version
+    activate_release_source "$source_stage"
+    return
   fi
+  if [[ "$mode" == full ]]; then install_packages; fi
   stage=$(mktemp -d "$ADMIN_DIR/upgrade.XXXXXX") || return 1
   if ! stage_release "$stage"; then
     rm -rf -- "$stage"
@@ -1428,32 +1492,23 @@ uninstall_all() {
   echo "Removed."
 }
 
-# Menu Full setup and Reinstall share the exact same existing-install
-# transaction and release lock. Fresh setup remains a separate initial
-# provisioning path; it has no previous operational release to restore.
+# All menu release replacements use the same qualified source selection
+# and transaction. A direct installed-checkout invocation is not a
+# development-build escape hatch.
 install_or_replace() (
   lock_update || return 1
-  local mode="$1" source_stage="${MENU_SOURCE_STAGE:-}" tag
+  local mode="$1" source_stage="${MENU_SOURCE_STAGE:-}" tag expected_head=""
   tag="v$(repo_version)"
-  if [[ -n "$source_stage" ]]; then verify_source_stage "$source_stage" || return 1; fi
-  if [[ -s "$PANEL_ENV" && -d "$PREFIX/core" && -d "$PREFIX/panel" ]]; then
-    if [[ "$mode" == full ]]; then install_packages; fi
-    if [[ -n "$source_stage" || "$SRC_DIR" == "$CHECKOUT_DIR" ]]; then
-      # Child Bash enforces its own errexit and reuses the lock FD.
-      bash "$SRC_DIR/install.sh" apply-release "$tag" "$source_stage"
-    else
-      run_selected_release "$tag"
+  if [[ -n "$source_stage" ]]; then
+    refresh_release_selection "$source_stage" "$tag" || return 1
+    # Child Bash enforces its own errexit and reuses the lock FD.
+    bash "$source_stage/source/install.sh" apply-release "$tag" "$source_stage" "$mode"
+  else
+    if [[ "$SRC_DIR" -ef "$CHECKOUT_DIR" ]]; then
+      expected_head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD) || return 1
     fi
-    return
+    run_selected_release "$tag" "$expected_head" "$mode"
   fi
-  if [[ "$mode" != full ]]; then
-    echo "No installed RegionHop panel found; use Full setup." >&2
-    return 1
-  fi
-  install_packages; ensure_user; ensure_dirs
-  install_release; install_units; setup_firewall; setup_sudo_control
-  first_time_panel_setup; start_panel; install_psictl; mark_installed_version
-  activate_release_source "$source_stage"
 )
 
 start_installed_panel() (
@@ -1530,7 +1585,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
     update) self_update; exit 0 ;;
     check-update) check_update; exit $? ;;
-    apply-release) apply_release "${2:?missing release tag}" "${3:-}"; exit 0 ;;
+    apply-release) apply_release "${2:?missing release tag}" "${3:-}" "${4:-reinstall}"; exit 0 ;;
     menu-source)
       MENU_SOURCE_STAGE="${2:?missing source stage}"
       SRC_DIR="$MENU_SOURCE_STAGE/source"

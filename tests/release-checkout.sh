@@ -18,6 +18,14 @@ git commit -qam fork && git tag v1.28.0-ach.1
 printf '1.28.0-ach.2\n' > VERSION
 git commit -qam next-unreleased
 REPO_URL="file://$root/source"
+curl() {
+  [[ "$1" == -fsSL && "$3" == -o && "$4" == /dev/null ]] || return 1
+  # Missing-tag and VERSION mismatch tests exercise the real Git checks.
+  case "$2" in
+    "https://api.github.com/repos/$REPO/releases/tags/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 old_head=$(git -C "$CHECKOUT_DIR" rev-parse HEAD)
 git -C "$CHECKOUT_DIR" switch -q -c local-maintenance
 git -C "$CHECKOUT_DIR" branch preserve-ref "$old_head"

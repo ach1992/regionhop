@@ -412,10 +412,16 @@ or, without `psictl` installed:
 bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/install.sh) update
 ```
 
-All three use the maintained fork's published releases. The updater verifies
-and stages the release before stopping the panel, snapshots release-managed
-files, and checks readiness before recording the new installed version. On an
-update failure it attempts to restore the preceding release; if restoration
+All three use the maintained fork's published releases. Full setup and
+Reinstall use the same release-source qualification, including when the menu
+is opened from the installed checkout. A Git tag alone or a matching local
+`VERSION` does not qualify a source tree; the release must be published and
+the selected source must match its exact commit. Local edits and extra files
+are preserved by refusing the replacement until the operator reconciles them.
+The updater verifies and stages the release before stopping the panel,
+snapshots release-managed files, and checks readiness before recording the
+new installed version. On an update failure it attempts to restore the
+preceding release; if restoration
 fails, the root-only recovery snapshot is retained and reported. The panel
 button starts a separate systemd update unit so that restarting the panel
 does not terminate its updater. Inspect its result with:
