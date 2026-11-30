@@ -41,8 +41,8 @@ for cmd in iptables ip6tables; do
   grep -q -- '--dport 29101' <<<"$rules"
   grep -q -- '--dport 29102' <<<"$rules"
   grep -q -- '--dport 29103' <<<"$rules"
-  ! grep -q -- '--dport 29104' <<<"$rules"
-  ! grep -q -- '--dport 29199' <<<"$rules"
+  if grep -q -- '--dport 29104' <<<"$rules"; then echo "public port has managed rules" >&2; exit 1; fi
+  if grep -q -- '--dport 29199' <<<"$rules"; then echo "unrelated port has managed rules" >&2; exit 1; fi
   test "$("$cmd" -S INPUT | grep -c -- '-j REGIONHOP-SOCKS')" = 1
   "$cmd" -C INPUT -p tcp --dport 29199 -j DROP
 done
@@ -102,14 +102,14 @@ PY
 printf '[{"name":"conflict","socks_port":29102}]\n' > "$work/tunnels.json"
 "$work/sync.sh"
 for cmd in iptables ip6tables; do
-  ! "$cmd" -S REGIONHOP-SOCKS | grep -q -- '--dport 29102'
+  if "$cmd" -S REGIONHOP-SOCKS | grep -q -- '--dport 29102'; then echo "competing listener was claimed" >&2; exit 1; fi
   "$cmd" -C INPUT -p tcp --dport 29199 -j DROP
 done
 kill "$server"; wait "$server" 2>/dev/null || true; server=""
 "$work/sync.sh"
 for cmd in iptables ip6tables; do
   "$cmd" -S REGIONHOP-SOCKS | grep -q -- '--dport 29102'
-  ! "$cmd" -S REGIONHOP-SOCKS | grep -q -- '--dport 29101'
+  if "$cmd" -S REGIONHOP-SOCKS | grep -q -- '--dport 29101'; then echo "removed port still has rules" >&2; exit 1; fi
 done
 # Invalid registry must not flush already committed rules.
 printf '[{"name":"broken","socks_port":99999}]\n' > "$work/tunnels.json"

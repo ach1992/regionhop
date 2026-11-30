@@ -123,7 +123,7 @@ jobs:
           cat c.pem c2.pem > chain.pem; sudo bash h.sh chain.pem k.pem >/dev/null
           [ "$(grep -c 'BEGIN CERTIFICATE' pfx/data/ssl/cert.pem)" = 2 ]
           sed 's/$/\r/' c.pem > crlf.pem; sudo bash h.sh crlf.pem k.pem >/dev/null
-          ! grep -q $'\r' pfx/data/ssl/cert.pem
+          if grep -q $'\r' pfx/data/ssl/cert.pem; then echo 'CRLF was not normalized' >&2; exit 1; fi
           sudo bash h.sh link.pem linkk.pem >/dev/null   # leave a known pair installed
           # Everything else must be refused and leave the installed pair alone.
           before=$(sha256sum pfx/data/ssl/cert.pem)
