@@ -202,7 +202,9 @@ clients behind a shared NAT: ordinary SOCKS5 datagrams are not individually
 cryptographically authenticated.
 
 Domain destinations use provider-side DNS through the carrier; explicitly
-addressed UDP DNS traffic goes to its requested destination. QUIC datagrams
+addressed UDP DNS traffic goes to its requested destination (the native Packet
+Tunnel may rewrite a configured resolver’s reply address, which the relay
+restores for that flow). QUIC datagrams
 can transit this path, but the underlying Psiphon carrier may use a reliable
 stream, so native QUIC transport performance is not implied. Upstream udpgw
 has a 32768-byte datagram payload limit; the pinned Packet Tunnel uses a

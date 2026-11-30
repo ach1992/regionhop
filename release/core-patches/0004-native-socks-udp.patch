@@ -661,10 +661,10 @@ index 0000000..3a8cac5
 +}
 diff --git a/psiphon/regionhop_udp_test.go b/psiphon/regionhop_udp_test.go
 new file mode 100644
-index 0000000..d13b9a5
+index 0000000..cca1e59
 --- /dev/null
 +++ b/psiphon/regionhop_udp_test.go
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,623 @@
 +//go:build linux || darwin || android
 +
 +/*
@@ -1255,12 +1255,45 @@ index 0000000..d13b9a5
 +		}
 +	}
 +}
++
++// The pinned server rewrites responses from its own configured resolvers
++// to the transparent DNS address. Restore only an existing DNS flow's
++// original endpoint, without relaxing ordinary endpoint matching.
++func TestRegionHopUDPPacketDNSRewrite(t *testing.T) {
++	for _, tc := range []struct {
++		source, local, expected, want netip.AddrPort
++	}{
++		{regionHopDNS4, netip.AddrPortFrom(regionHopPacketSource4, 17), netip.MustParseAddrPort("192.0.2.2:53"), netip.MustParseAddrPort("192.0.2.2:53")},
++		{regionHopDNS6, netip.AddrPortFrom(regionHopPacketSource6, 19), netip.MustParseAddrPort("[2001:db8::2]:53"), netip.MustParseAddrPort("[2001:db8::2]:53")},
++		{regionHopDNS4, netip.AddrPortFrom(regionHopPacketSource4, 23), netip.MustParseAddrPort("192.0.2.2:443"), regionHopDNS4},
++		{regionHopDNS4, netip.AddrPortFrom(regionHopPacketSource4, 29), netip.MustParseAddrPort("[2001:db8::2]:53"), regionHopDNS4},
++	} {
++		b := &regionHopBufferConn{}
++		p := newRegionHopUDPPacket(b)
++		packet, err := regionHopSerializeUDP(tc.source, tc.local, []byte("reply"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := p.Channel.WritePacket(packet); err != nil {
++			t.Fatal(err)
++		}
++		got, err := p.readFrame(func(id uint16) netip.AddrPort {
++			if id != tc.local.Port() {
++				t.Fatalf("unexpected flow ID %d", id)
++			}
++			return tc.expected
++		})
++		if err != nil || got.target != tc.want || string(got.payload) != "reply" {
++			t.Fatalf("unexpected rewritten DNS frame: %v, %v", got, err)
++		}
++	}
++}
 diff --git a/psiphon/regionhop_udp_transport.go b/psiphon/regionhop_udp_transport.go
 new file mode 100644
-index 0000000..4c26df9
+index 0000000..db71a0a
 --- /dev/null
 +++ b/psiphon/regionhop_udp_transport.go
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,351 @@
 +/*
 + * Copyright (c) 2026, RegionHop contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
@@ -1520,7 +1553,7 @@ index 0000000..4c26df9
 +	return netip.AddrPortFrom(from, sp), netip.AddrPortFrom(to, dp), b[offset+8:], true
 +}
 +
-+func (p *regionHopUDPPacket) readFrame(_ func(uint16) netip.AddrPort) (regionHopUDPFrame, error) {
++func (p *regionHopUDPPacket) readFrame(expectedTarget func(uint16) netip.AddrPort) (regionHopUDPFrame, error) {
 +	for {
 +		b, err := p.Channel.ReadPacket()
 +		if err != nil {
@@ -1529,6 +1562,18 @@ index 0000000..4c26df9
 +		src, dst, data, ok := regionHopParseUDPPacket(b)
 +		if !ok || (dst.Addr() != regionHopPacketSource4 && dst.Addr() != regionHopPacketSource6) {
 +			continue
++		}
++		// The upstream server rewrites downstream packets from any of its
++		// configured DNS resolvers to the transparent DNS address, even
++		// when the client addressed the resolver explicitly. Recover the
++		// original destination from this channel's exclusive flow ID.
++		// Other endpoints (including non-DNS ports) must match exactly.
++		if expectedTarget != nil && (src == regionHopDNS4 || src == regionHopDNS6) {
++			expected := expectedTarget(dst.Port())
++			if expected.IsValid() && expected.Port() == 53 &&
++				expected.Addr().BitLen() == src.Addr().BitLen() {
++				src = expected
++			}
 +		}
 +		return regionHopUDPFrame{id: dst.Port(), target: src, payload: data}, nil
 +	}
