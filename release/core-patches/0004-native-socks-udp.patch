@@ -19,10 +19,10 @@ index fc6a745..dc26118 100644
  
 diff --git a/psiphon/regionhop_udp_proxy.go b/psiphon/regionhop_udp_proxy.go
 new file mode 100644
-index 0000000..98c4dda
+index 0000000..9a03425
 --- /dev/null
 +++ b/psiphon/regionhop_udp_proxy.go
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,865 @@
 +/*
 + * Copyright (c) 2026, RegionHop contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
@@ -31,6 +31,7 @@ index 0000000..98c4dda
 +package psiphon
 +
 +import (
++	"bytes"
 +	"context"
 +	"encoding/binary"
 +	"errors"
@@ -59,7 +60,8 @@ index 0000000..98c4dda
 +	mu          sync.Mutex
 +	closed      bool
 +	session     *regionHopUDPSession
-+	packetPorts *regionHopPacketPorts
++	packetPorts *regionHopUDPIDs
++	now         func() time.Time
 +}
 +
 +func newRegionHopUDPProxy(config *Config, source regionHopUDPSource) *regionHopUDPProxy {
@@ -69,7 +71,7 @@ index 0000000..98c4dda
 +		timeout = snapshot.Duration(parameters.TunnelPortForwardDialTimeout)
 +		snapshot.Close()
 +	}
-+	return &regionHopUDPProxy{source: source, timeout: timeout}
++	return &regionHopUDPProxy{source: source, timeout: timeout, now: time.Now}
 +}
 +
 +func (p *regionHopUDPProxy) acquire(a *regionHopUDPAssociation) (*regionHopUDPSession, error) {
@@ -85,14 +87,19 @@ index 0000000..98c4dda
 +	if err != nil {
 +		return nil, err
 +	}
-+	var ports *regionHopPacketPorts
++	// Packet server NAT/flow state survives replacement of an SSH channel.
++	// udpgw closes its old sockets when replacing the channel, so its
++	// allocator is local to the carrier. Both reclaim retired identities.
++	var ids *regionHopUDPIDs
 +	if _, ok := t.(*regionHopUDPPacket); ok {
 +		if p.packetPorts == nil {
-+			p.packetPorts = &regionHopPacketPorts{}
++			p.packetPorts = newRegionHopUDPIDs(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)
 +		}
-+		ports = p.packetPorts
++		ids = p.packetPorts
++	} else {
++		ids = newRegionHopUDPIDs(tun.FLOW_IDLE_EXPIRY)
 +	}
-+	s := newRegionHopUDPSession(t, ports)
++	s := newRegionHopUDPSession(t, ids, p.now)
 +	if !s.add(a) {
 +		s.Close()
 +		return nil, fmt.Errorf("UDP channel closed during initialization")
@@ -112,55 +119,115 @@ index 0000000..98c4dda
 +	}
 +}
 +
-+// The native packet server retains the assigned IP and flow/NAT state
-+// when an SSH packet channel is replaced. Keep virtual UDP source-port
-+// allocation across channels, not just for the current channel. Like
-+// ordinary UDP port reuse, retired ports become available again after
-+// a quiet period. Use the upstream default packet session lease, not a
-+// cumulative quota on user traffic. This is not a guarantee against
-+// arbitrarily delayed UDP packets or custom server retention policies.
-+type regionHopPacketPorts struct {
-+	mu     sync.Mutex
-+	next   uint16
-+	leases map[uint16]time.Time // zero expiry means an active flow
++// UDP has no remote end-of-flow acknowledgement. Use upstream's native
++// flow idle interval for local activity-based reclamation. Retire identities
++// for the appropriate carrier lease before reuse; like ordinary UDP port
++// reuse, this cannot guarantee isolation from arbitrarily delayed packets
++// or a provider with longer custom retention. Never count historical flows
++// as active capacity, nor disconnect other associations on exhaustion.
++const regionHopUDPFlowIdle = tun.FLOW_IDLE_EXPIRY
++
++type regionHopUDPLease struct {
++	target  netip.AddrPort
++	expires time.Time // zero means currently reserved
 +}
 +
-+var errRegionHopPacketPortsExhausted = errors.New("all packet UDP source ports are active or retiring")
++type regionHopUDPIDs struct {
++	mu         sync.Mutex
++	next       uint16
++	leases     map[uint16]regionHopUDPLease
++	reuseDelay time.Duration
++}
 +
-+func (p *regionHopPacketPorts) reserve(now time.Time) (uint16, error) {
++var errRegionHopUDPIDsExhausted = errors.New("all UDP wire identities are active or retiring")
++
++func newRegionHopUDPIDs(reuseDelay time.Duration) *regionHopUDPIDs {
++	return &regionHopUDPIDs{leases: make(map[uint16]regionHopUDPLease), reuseDelay: reuseDelay}
++}
++
++// Prefer unused IDs and retired IDs whose previous wire target differs
++// unambiguously. Legacy udpgw replies may omit the IPv6 flag, so even
++// different-family addresses can have identical initial address/port bytes.
++func regionHopUDPAmbiguousTarget(a, b netip.AddrPort) bool {
++	if !a.IsValid() || !b.IsValid() {
++		return false
++	}
++	x := a.Addr().Unmap().AsSlice()
++	y := b.Addr().Unmap().AsSlice()
++	x = append(x, byte(a.Port()>>8), byte(a.Port()))
++	y = append(y, byte(b.Port()>>8), byte(b.Port()))
++	return bytes.Equal(x[:min(len(x), len(y))], y[:min(len(x), len(y))])
++}
++
++func (p *regionHopUDPIDs) reserve(now time.Time, target netip.AddrPort) (uint16, error) {
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
-+	if p.leases == nil {
-+		p.leases = make(map[uint16]time.Time)
-+	}
++	var alternate uint16
 +	for range 65535 {
 +		p.next++
 +		if p.next == 0 {
 +			p.next++
 +		}
-+		if expiry, ok := p.leases[p.next]; !ok || (!expiry.IsZero() && !now.Before(expiry)) {
-+			p.leases[p.next] = time.Time{}
-+			return p.next, nil
++		lease, ok := p.leases[p.next]
++		if ok && (lease.expires.IsZero() || now.Before(lease.expires)) {
++			continue
 +		}
++		if ok && regionHopUDPAmbiguousTarget(lease.target, target) {
++			// Avoid same-target/prefix reuse when another wire identity
++			// is available, even after retirement. If the whole actual
++			// pool is under pressure, expired leases are reusable.
++			if alternate == 0 {
++				alternate = p.next
++			}
++			continue
++		}
++		p.leases[p.next] = regionHopUDPLease{target: target}
++		return p.next, nil
 +	}
-+	return 0, errRegionHopPacketPortsExhausted
++	if alternate != 0 {
++		p.next = alternate
++		p.leases[alternate] = regionHopUDPLease{target: target}
++		return alternate, nil
++	}
++	return 0, errRegionHopUDPIDsExhausted
 +}
 +
-+func (p *regionHopPacketPorts) retire(id uint16, now time.Time) {
++func (p *regionHopUDPIDs) retire(id uint16, now time.Time) {
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
-+	if expiry, ok := p.leases[id]; ok && expiry.IsZero() {
-+		p.leases[id] = now.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)
++	if lease, ok := p.leases[id]; ok && lease.expires.IsZero() {
++		lease.expires = now.Add(p.reuseDelay)
++		p.leases[id] = lease
 +	}
++}
++
++// A delayed reply observed during retirement restarts that identity's
++// quiet period. In particular, a provider may retain an idle socket
++// longer than its default lease. Unknown IDs allocate no local state.
++func (p *regionHopUDPIDs) noteRetiredReply(id uint16, now time.Time) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if lease, ok := p.leases[id]; ok && !lease.expires.IsZero() {
++		lease.expires = now.Add(p.reuseDelay)
++		p.leases[id] = lease
++	}
++}
++
++type regionHopUDPFlowKey struct {
++	target netip.AddrPort
++	dns    bool
 +}
 +
 +type regionHopUDPFlow struct {
-+	owner   *regionHopUDPAssociation
-+	id      uint16
-+	target  netip.AddrPort
-+	dns     bool
-+	deliver func([]byte)
-+	writing bool // protected by the session mutex
++	owner        *regionHopUDPAssociation
++	id           uint16
++	key          regionHopUDPFlowKey
++	deliver      func([]byte)
++	replies      chan []byte // internal DNS only
++	lastActivity time.Time
++	holds        int // caller and queued/in-flight writer references, under session mutex
++	started      bool
++	written      bool
 +}
 +
 +type regionHopUDPWrite struct {
@@ -169,30 +236,31 @@ index 0000000..98c4dda
 +}
 +
 +type regionHopUDPSession struct {
-+	transport   regionHopUDPTransport
-+	mu          sync.Mutex
-+	closed      bool
-+	done        chan struct{}
-+	owners      map[*regionHopUDPAssociation]struct{}
-+	flows       map[uint16]*regionHopUDPFlow
-+	nextID      uint32
-+	packetPorts *regionHopPacketPorts
-+	out         chan regionHopUDPWrite
++	transport regionHopUDPTransport
++	mu        sync.Mutex
++	closed    bool
++	done      chan struct{}
++	owners    map[*regionHopUDPAssociation]struct{}
++	flows     map[uint16]*regionHopUDPFlow
++	ids       *regionHopUDPIDs
++	now       func() time.Time
++	out       chan regionHopUDPWrite
 +}
 +
-+func newRegionHopUDPSession(t regionHopUDPTransport, ports *regionHopPacketPorts) *regionHopUDPSession {
++func newRegionHopUDPSession(t regionHopUDPTransport, ids *regionHopUDPIDs, now func() time.Time) *regionHopUDPSession {
 +	s := &regionHopUDPSession{
-+		transport:   t,
-+		packetPorts: ports,
-+		done:        make(chan struct{}),
-+		owners:      make(map[*regionHopUDPAssociation]struct{}),
-+		flows:       make(map[uint16]*regionHopUDPFlow),
-+		// Backpressure is handled by the OS UDP receive buffer. Do not
-+		// build an unbounded application datagram queue.
++		transport: t,
++		ids:       ids,
++		now:       now,
++		done:      make(chan struct{}),
++		owners:    make(map[*regionHopUDPAssociation]struct{}),
++		flows:     make(map[uint16]*regionHopUDPFlow),
++		// Backpressure is handled by the OS UDP receive buffer.
 +		out: make(chan regionHopUDPWrite),
 +	}
 +	go s.readLoop()
 +	go s.writeLoop()
++	go s.reapLoop()
 +	return s
 +}
 +
@@ -206,47 +274,103 @@ index 0000000..98c4dda
 +	return true
 +}
 +
-+func (s *regionHopUDPSession) register(a *regionHopUDPAssociation, target netip.AddrPort, internalDNS bool, deliver func([]byte)) (*regionHopUDPFlow, error) {
++// Acquire the flow under the same lock as reclamation, keeping it alive
++// through the caller's send (and, for DNS, through the response wait).
++func (s *regionHopUDPSession) acquireFlow(a *regionHopUDPAssociation, key regionHopUDPFlowKey, deliver func([]byte)) (*regionHopUDPFlow, error) {
++	if !regionHopUDPValidTarget(key.target) {
++		return nil, errRegionHopUDPDatagram
++	}
 +	s.mu.Lock()
++	defer s.mu.Unlock()
 +	if _, ok := s.owners[a]; s.closed || !ok {
-+		s.mu.Unlock()
 +		return nil, net.ErrClosed
 +	}
-+	var id uint16
-+	if s.packetPorts != nil {
-+		var err error
-+		id, err = s.packetPorts.reserve(time.Now())
++	now := s.now()
++	if f := a.flows[key]; f != nil {
++		f.holds++
++		f.lastActivity = now
++		return f, nil
++	}
++	id, err := s.ids.reserve(now, key.target)
++	if err != nil {
++		s.reapLocked(now)
++		id, err = s.ids.reserve(now, key.target)
 +		if err != nil {
-+			s.mu.Unlock()
 +			return nil, err
 +		}
-+	} else {
-+		// The upstream udpgw handler disposes of its old UDP sockets
-+		// before reusing the channel. Do not reuse an ID within a channel.
-+		if s.nextID == 65535 {
-+			s.mu.Unlock()
-+			s.Close()
-+			return nil, fmt.Errorf("udpgw wire flow space exhausted; re-associate")
-+		}
-+		s.nextID++
-+		id = uint16(s.nextID)
 +	}
-+	f := &regionHopUDPFlow{owner: a, id: id, target: target, dns: internalDNS, deliver: deliver}
-+	s.flows[f.id] = f
-+	s.mu.Unlock()
++	f := &regionHopUDPFlow{owner: a, id: id, key: key, deliver: deliver, lastActivity: now, holds: 1}
++	if key.dns {
++		f.replies = make(chan []byte, 1)
++		f.deliver = func(data []byte) {
++			select {
++			case f.replies <- append([]byte(nil), data...):
++			default:
++			}
++		}
++	}
++	s.flows[id] = f
++	if a.flows == nil {
++		a.flows = make(map[regionHopUDPFlowKey]*regionHopUDPFlow)
++	}
++	a.flows[key] = f
 +	return f, nil
++}
++
++func (s *regionHopUDPSession) removeFlowLocked(f *regionHopUDPFlow, now time.Time) {
++	delete(s.flows, f.id)
++	delete(f.owner.flows, f.key)
++	if len(f.owner.flows) == 0 {
++		f.owner.flows = nil
++	}
++	if f.holds == 0 {
++		s.ids.retire(f.id, now)
++	}
++}
++
++func (s *regionHopUDPSession) releaseFlow(f *regionHopUDPFlow) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.releaseFlowLocked(f)
++}
++
++func (s *regionHopUDPSession) releaseFlowLocked(f *regionHopUDPFlow) {
++	f.holds--
++	if f.holds == 0 && s.flows[f.id] != f {
++		// A removal may race an in-flight write or a DNS waiter. The
++		// identity cannot be reused until all those references drain.
++		s.ids.retire(f.id, s.now())
++	}
++}
++
++func (s *regionHopUDPSession) reapLocked(now time.Time) {
++	for _, f := range s.flows {
++		if f.holds == 0 && now.Sub(f.lastActivity) >= regionHopUDPFlowIdle {
++			s.removeFlowLocked(f, now)
++		}
++	}
++}
++
++func (s *regionHopUDPSession) reapLoop() {
++	ticker := time.NewTicker(regionHopUDPFlowIdle / 2)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-s.done:
++			return
++		case <-ticker.C:
++			s.mu.Lock()
++			s.reapLocked(s.now())
++			s.mu.Unlock()
++		}
++	}
 +}
 +
 +func (s *regionHopUDPSession) remove(a *regionHopUDPAssociation) {
 +	s.mu.Lock()
 +	delete(s.owners, a)
-+	for id, f := range s.flows {
-+		if f.owner == a {
-+			delete(s.flows, id)
-+			if s.packetPorts != nil && !f.writing {
-+				s.packetPorts.retire(id, time.Now())
-+			}
-+		}
++	for _, f := range a.flows {
++		s.removeFlowLocked(f, s.now())
 +	}
 +	closeTransport := !s.closed && len(s.owners) == 0
 +	if closeTransport {
@@ -269,12 +393,8 @@ index 0000000..98c4dda
 +	close(s.done)
 +	owners := s.owners
 +	s.owners = nil
-+	if s.packetPorts != nil {
-+		for id, f := range s.flows {
-+			if !f.writing {
-+				s.packetPorts.retire(id, time.Now())
-+			}
-+		}
++	for _, f := range s.flows {
++		s.removeFlowLocked(f, s.now())
 +	}
 +	s.flows = nil
 +	s.mu.Unlock()
@@ -285,32 +405,48 @@ index 0000000..98c4dda
 +}
 +
 +func (s *regionHopUDPSession) send(ctx context.Context, f *regionHopUDPFlow, data []byte) error {
-+	if len(data) > s.transport.maxPayload(f.target.Addr()) {
-+		return fmt.Errorf("UDP datagram exceeds selected carrier payload size")
++	frame := regionHopUDPFrame{id: f.id, target: f.key.target, dns: f.key.dns, payload: append([]byte(nil), data...)}
++	if err := regionHopUDPValidateFrame(s.transport, frame); err != nil {
++		return err
 +	}
-+	frame := regionHopUDPFrame{id: f.id, target: f.target, dns: f.dns, payload: append([]byte(nil), data...)}
++	s.mu.Lock()
++	if s.closed || s.flows[f.id] != f {
++		s.mu.Unlock()
++		return net.ErrClosed
++	}
++	// The queued writer owns its own hold until the write completes or
++	// is discarded. Association closure cannot retire the ID early.
++	f.holds++
++	f.lastActivity = s.now()
++	s.mu.Unlock()
++	var err error
 +	select {
 +	case <-f.owner.done:
-+		return net.ErrClosed
++		err = net.ErrClosed
 +	case <-s.done:
-+		return net.ErrClosed
++		err = net.ErrClosed
 +	case <-ctx.Done():
-+		return ctx.Err()
++		err = ctx.Err()
 +	case s.out <- regionHopUDPWrite{flow: f, frame: frame}:
 +		return nil
 +	}
++	s.releaseFlow(f)
++	return err
 +}
 +
 +func (s *regionHopUDPSession) readLoop() {
 +	defer s.Close()
 +	firstReply := true
 +	for {
++		var expected *regionHopUDPFlow
 +		frame, err := s.transport.readFrame(func(id uint16) netip.AddrPort {
 +			s.mu.Lock()
 +			defer s.mu.Unlock()
-+			if f := s.flows[id]; f != nil {
-+				return f.target
++			expected = s.flows[id]
++			if expected != nil {
++				return expected.key.target
 +			}
++			s.ids.noteRetiredReply(id, s.now())
 +			return netip.AddrPort{}
 +		})
 +		if err != nil {
@@ -319,10 +455,12 @@ index 0000000..98c4dda
 +		}
 +		s.mu.Lock()
 +		f := s.flows[frame.id]
-+		s.mu.Unlock()
-+		if f == nil || f.target != frame.target {
++		if f == nil || f != expected || !f.started || f.key.target != frame.target {
++			s.mu.Unlock()
 +			continue
 +		}
++		f.lastActivity = s.now()
++		s.mu.Unlock()
 +		select {
 +		case <-f.owner.done:
 +			continue
@@ -343,33 +481,42 @@ index 0000000..98c4dda
 +		case <-s.done:
 +			return
 +		case write := <-s.out:
++			f := write.flow
 +			s.mu.Lock()
-+			f := s.flows[write.frame.id]
-+			if f != write.flow {
-+				f = nil
-+			}
-+			if f != nil {
++			current := s.flows[f.id] == f
++			if current {
 +				select {
 +				case <-f.owner.done:
-+					f = nil
++					current = false
 +				default:
-+					f.writing = true
 +				}
 +			}
++			// The upstream discard/rebind flag synchronously closes the
++			// old UDP socket and its downstream relay before opening a
++			// replacement. Old frames already in flight are handled by
++			// retirement and exact endpoint matching.
++			write.frame.rebind = !f.written
++			if current {
++				f.started = true
++			}
 +			s.mu.Unlock()
-+			if f == nil {
-+				continue
++			var err error
++			if current {
++				err = s.transport.writeFrame(write.frame)
 +			}
-+			err := s.transport.writeFrame(write.frame)
 +			s.mu.Lock()
-+			f.writing = false
-+			if s.packetPorts != nil && s.flows[f.id] != f {
-+				// A removed flow may have had a write in flight. Start its
-+				// retirement only after that write has actually returned.
-+				s.packetPorts.retire(f.id, time.Now())
++			if current && err == nil {
++				f.written = true
++				f.lastActivity = s.now()
++			} else if current && errors.Is(err, errRegionHopUDPDatagram) && !f.written {
++				f.started = false
 +			}
++			s.releaseFlowLocked(f)
 +			s.mu.Unlock()
 +			if err != nil {
++				if errors.Is(err, errRegionHopUDPDatagram) {
++					continue // no bytes written; isolate the datagram
++				}
 +				NoticeInfo("RegionHop UDP send channel closed")
 +				return
 +			}
@@ -386,8 +533,7 @@ index 0000000..98c4dda
 +	timeout  time.Duration
 +	once     sync.Once
 +	done     chan struct{}
-+	flows    map[netip.AddrPort]*regionHopUDPFlow
-+	dnsFlows map[netip.AddrPort]*regionHopDNSFlow
++	flows    map[regionHopUDPFlowKey]*regionHopUDPFlow // protected by session.mu
 +	cache    *lru.Cache
 +}
 +
@@ -435,8 +581,7 @@ index 0000000..98c4dda
 +	}
 +	a := &regionHopUDPAssociation{
 +		tcp: conn, udp: socket, peer: peer, portHint: portHint, timeout: p.timeout,
-+		done: make(chan struct{}), flows: make(map[netip.AddrPort]*regionHopUDPFlow),
-+		dnsFlows: make(map[netip.AddrPort]*regionHopDNSFlow),
++		done: make(chan struct{}),
 +		// Bounded cache, not a restriction on the number of domains a
 +		// client may request. Entries expire according to the DNS TTL.
 +		cache: lru.New(256),
@@ -489,36 +634,37 @@ index 0000000..98c4dda
 +		if !ok {
 +			continue
 +		}
++		if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
++			continue
++		}
 +		if !client.IsValid() {
 +			client = src
 +		}
 +		addr, err := a.resolve(host)
 +		if err != nil {
-+			// RFC1928 has no per-datagram error response. The failure is
-+			// isolated to the datagram; the TCP proxy remains available.
 +			continue
 +		}
 +		target := netip.AddrPortFrom(addr, port)
-+		if len(data) > a.session.transport.maxPayload(addr) {
++		if !regionHopUDPValidTarget(target) || len(data) > a.session.transport.maxPayload(addr) {
 +			continue
 +		}
-+		f := a.flows[target]
-+		if f == nil {
-+			recipient := client
-+			f, err = a.session.register(a, target, false, func(payload []byte) {
-+				_ = a.udp.SetWriteDeadline(time.Now().Add(a.timeout))
-+				_, _ = a.udp.WriteToUDPAddrPort(regionHopEncodeSocksUDP(target, payload), recipient)
-+			})
-+			if errors.Is(err, errRegionHopPacketPortsExhausted) {
-+				// Physical wire-space pressure must not close existing flows.
-+				continue
-+			}
-+			if err != nil {
-+				return err
-+			}
-+			a.flows[target] = f
++		recipient := client
++		f, err := a.session.acquireFlow(a, regionHopUDPFlowKey{target: target}, func(payload []byte) {
++			_ = a.udp.SetWriteDeadline(time.Now().Add(a.timeout))
++			_, _ = a.udp.WriteToUDPAddrPort(regionHopEncodeSocksUDP(target, payload), recipient)
++		})
++		if errors.Is(err, errRegionHopUDPIDsExhausted) || errors.Is(err, errRegionHopUDPDatagram) {
++			continue // actual temporary wire pressure or invalid datagram
 +		}
-+		if err = a.session.send(context.Background(), f, data); err != nil {
++		if err != nil {
++			return err
++		}
++		err = a.session.send(context.Background(), f, data)
++		a.session.releaseFlow(f)
++		if errors.Is(err, errRegionHopUDPDatagram) {
++			continue
++		}
++		if err != nil {
 +			return err
 +		}
 +	}
@@ -579,11 +725,6 @@ index 0000000..98c4dda
 +	return b
 +}
 +
-+type regionHopDNSFlow struct {
-+	flow    *regionHopUDPFlow
-+	replies chan []byte
-+}
-+
 +type regionHopDNSCacheEntry struct {
 +	addr    netip.Addr
 +	expires time.Time
@@ -599,6 +740,9 @@ index 0000000..98c4dda
 +// internal transparent DNS flow is only for SOCKS domain-name addresses.
 +func (a *regionHopUDPAssociation) resolve(host string) (netip.Addr, error) {
 +	if addr, err := netip.ParseAddr(host); err == nil {
++		if addr.Zone() != "" {
++			return netip.Addr{}, errRegionHopUDPDatagram
++		}
 +		return addr.Unmap(), nil
 +	}
 +	name := strings.ToLower(dns.Fqdn(host))
@@ -650,25 +794,15 @@ index 0000000..98c4dda
 +}
 +
 +func (a *regionHopUDPAssociation) dnsQuery(ctx context.Context, endpoint netip.AddrPort, name string, qtype uint16) (*dns.Msg, error) {
-+	df := a.dnsFlows[endpoint]
-+	if df == nil {
-+		df = &regionHopDNSFlow{replies: make(chan []byte, 1)}
-+		f, err := a.session.register(a, endpoint, true, func(data []byte) {
-+			select {
-+			case df.replies <- append([]byte(nil), data...):
-+			default:
-+			}
-+		})
-+		if err != nil {
-+			return nil, err
-+		}
-+		df.flow = f
-+		a.dnsFlows[endpoint] = df
++	f, err := a.session.acquireFlow(a, regionHopUDPFlowKey{target: endpoint, dns: true}, nil)
++	if err != nil {
++		return nil, err
 +	}
++	defer a.session.releaseFlow(f)
 +	// The association resolves one name at a time. Match transaction ID
 +	// AND question so a delayed reply cannot be used for another name.
 +	select {
-+	case <-df.replies:
++	case <-f.replies:
 +	default:
 +	}
 +	query := new(dns.Msg).SetQuestion(name, qtype)
@@ -677,7 +811,7 @@ index 0000000..98c4dda
 +	if err != nil {
 +		return nil, err
 +	}
-+	if err := a.session.send(ctx, df.flow, wire); err != nil {
++	if err := a.session.send(ctx, f, wire); err != nil {
 +		return nil, err
 +	}
 +	for {
@@ -686,7 +820,7 @@ index 0000000..98c4dda
 +			return nil, ctx.Err()
 +		case <-a.done:
 +			return nil, net.ErrClosed
-+		case data := <-df.replies:
++		case data := <-f.replies:
 +			resp := new(dns.Msg)
 +			if resp.Unpack(data) != nil || !resp.Response || resp.Id != query.Id || len(resp.Question) != 1 ||
 +				resp.Question[0].Qtype != qtype || resp.Question[0].Qclass != dns.ClassINET ||
@@ -756,10 +890,10 @@ index 0000000..98c4dda
 +}
 diff --git a/psiphon/regionhop_udp_test.go b/psiphon/regionhop_udp_test.go
 new file mode 100644
-index 0000000..6d0f553
+index 0000000..1368727
 --- /dev/null
 +++ b/psiphon/regionhop_udp_test.go
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,1052 @@
 +//go:build linux || darwin || android
 +
 +/*
@@ -774,6 +908,7 @@ index 0000000..6d0f553
 +	"context"
 +	"crypto/x509"
 +	"encoding/binary"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net"
@@ -783,6 +918,7 @@ index 0000000..6d0f553
 +	"testing"
 +	"time"
 +
++	socks "github.com/Psiphon-Labs/goptlib"
 +	tls "github.com/Psiphon-Labs/psiphon-tls"
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
@@ -803,6 +939,8 @@ index 0000000..6d0f553
 +	dnsQueries  atomic.Int64
 +	mu          sync.Mutex
 +	channels    []net.Conn
++	replyMu     sync.Mutex
++	rebinds     atomic.Int64
 +}
 +
 +func (f *regionHopUDPFixture) openRegionHopUDPTransport() (regionHopUDPTransport, error) {
@@ -834,16 +972,20 @@ index 0000000..6d0f553
 +	defer conn.Close()
 +	var gateway *regionHopUDPGW
 +	var packet *tun.Channel
-+	var writeMu sync.Mutex
 +	if f.mode == "packet" {
 +		packet = tun.NewChannel(conn, tun.DEFAULT_MTU)
 +	} else {
 +		gateway = &regionHopUDPGW{conn}
 +	}
-+	flows := make(map[uint16]*net.UDPConn)
++	type peerFlow struct {
++		conn   *net.UDPConn
++		target netip.AddrPort
++		done   chan struct{}
++	}
++	flows := make(map[uint16]peerFlow)
 +	defer func() {
-+		for _, c := range flows {
-+			c.Close()
++		for _, f := range flows {
++			f.conn.Close()
 +		}
 +	}()
 +	for {
@@ -871,8 +1013,8 @@ index 0000000..6d0f553
 +		// Capture frame identity, not the reusable packet read buffer.
 +		id, target := frame.id, frame.target
 +		writeReply := func(data []byte) error {
-+			writeMu.Lock()
-+			defer writeMu.Unlock()
++			f.replyMu.Lock()
++			defer f.replyMu.Unlock()
 +			if gateway != nil {
 +				return gateway.writeFrame(regionHopUDPFrame{id: id, target: target, payload: data})
 +			}
@@ -881,6 +1023,14 @@ index 0000000..6d0f553
 +				return err
 +			}
 +			return packet.WritePacket(b)
++		}
++		if frame.rebind {
++			f.rebinds.Add(1)
++		}
++		if old, ok := flows[id]; ok && (frame.rebind || old.target != target) {
++			old.conn.Close()
++			<-old.done
++			delete(flows, id)
 +		}
 +		if frame.dns {
 +			f.dnsQueries.Add(1)
@@ -913,28 +1063,53 @@ index 0000000..6d0f553
 +		if !target.Addr().IsLoopback() {
 +			continue
 +		}
-+		c := flows[id]
-+		if c == nil {
-+			var err error
-+			c, err = net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(target))
++		flow, ok := flows[id]
++		if !ok {
++			c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(target))
 +			if err != nil {
 +				continue
 +			}
-+			flows[id] = c
-+			go func(c *net.UDPConn, reply func([]byte) error) {
++			flow = peerFlow{conn: c, target: target, done: make(chan struct{})}
++			flows[id] = flow
++			go func(f peerFlow, reply func([]byte) error) {
++				defer close(f.done)
 +				b := make([]byte, 65535)
 +				for {
-+					n, err := c.Read(b)
++					n, err := f.conn.Read(b)
 +					if err != nil || reply(b[:n]) != nil {
 +						return
 +					}
 +				}
-+			}(c, writeReply)
++			}(flow, writeReply)
 +		}
-+		if _, err := c.Write(frame.payload); err != nil {
++		if _, err := flow.conn.Write(frame.payload); err != nil {
 +			return
 +		}
 +	}
++}
++
++func (f *regionHopUDPFixture) lateReply(frame regionHopUDPFrame) error {
++	f.mu.Lock()
++	if len(f.channels) == 0 {
++		f.mu.Unlock()
++		return net.ErrClosed
++	}
++	c := f.channels[len(f.channels)-1]
++	f.mu.Unlock()
++	f.replyMu.Lock()
++	defer f.replyMu.Unlock()
++	if f.mode == "udpgw" {
++		return (&regionHopUDPGW{c}).writeFrame(frame)
++	}
++	local := regionHopPacketSource4
++	if frame.target.Addr().Is6() {
++		local = regionHopPacketSource6
++	}
++	packet, err := regionHopSerializeUDP(frame.target, netip.AddrPortFrom(local, frame.id), frame.payload)
++	if err != nil {
++		return err
++	}
++	return tun.NewChannel(c, tun.DEFAULT_MTU).WritePacket(packet)
 +}
 +
 +type regionHopUDPTestClient struct {
@@ -1143,6 +1318,25 @@ index 0000000..6d0f553
 +			regionHopUDPExchange(t, a, origin4, []byte("alpha"))
 +			regionHopUDPExchange(t, b, origin4, []byte("beta"))
 +			regionHopUDPExchange(t, a, origin6, bytes.Repeat([]byte{7}, 1200))
++
++			// Unsupported scoped addresses and oversized datagrams must
++			// not reach either shared carrier or affect other associations.
++			beforeInvalid := f.frames.Load()
++			scoped := "fe80::1%fixture"
++			invalid := append([]byte{0, 0, 0, 3, byte(len(scoped))}, scoped...)
++			invalid = append(invalid, 0, 53, 'x')
++			if _, err := a.WriteToUDPAddrPort(invalid, a.relay); err != nil {
++				t.Fatal(err)
++			}
++			tooLarge := bytes.Repeat([]byte{7}, regionHopUDPGWMaxPayload+1)
++			if _, err := a.WriteTo(tooLarge, origin4); err != nil {
++				t.Fatal(err)
++			}
++			regionHopUDPExchange(t, a, origin4, []byte("valid after rejected datagrams"))
++			regionHopUDPExchange(t, b, origin4, []byte("unrelated association still valid"))
++			if f.frames.Load() != beforeInvalid+2 || f.opens.Load() != 1 {
++				t.Fatal("invalid input reached or replaced the shared carrier")
++			}
 +
 +			// A SOCKS domain target is resolved through the carrier, never
 +			// by the host resolver. CNAME and cache behavior are exercised.
@@ -1386,44 +1580,378 @@ index 0000000..6d0f553
 +
 +func TestRegionHopPacketPortsAcrossChannels(t *testing.T) {
 +	now := time.Now()
-+	pool := &regionHopPacketPorts{}
-+	first, err := pool.reserve(now)
++	delay := time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second
++	pool := newRegionHopUDPIDs(delay)
++	target := netip.MustParseAddrPort("192.0.2.2:443")
++	other := netip.MustParseAddrPort("192.0.2.3:443")
++	first, err := pool.reserve(now, target)
 +	if err != nil || first == 0 {
 +		t.Fatalf("first reservation: %d %v", first, err)
 +	}
 +	pool.retire(first, now)
-+	// A replacement channel shares the allocator; even after wrapping
-+	// the cursor, the old flow's port cannot be immediately reused.
 +	pool.next = first - 1
-+	second, err := pool.reserve(now)
++	second, err := pool.reserve(now, other)
 +	if err != nil || second == first {
 +		t.Fatalf("retired port reused: %d %v", second, err)
 +	}
 +	pool.next = first - 1
-+	later := now.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)
-+	reused, err := pool.reserve(later)
++	later := now.Add(delay)
++	reused, err := pool.reserve(later, other)
 +	if err != nil || reused != first {
 +		t.Fatalf("expired retirement imposed permanent quota: %d %v", reused, err)
 +	}
-+	// Exhaustion must reflect actual active/retiring wire IDs, not
-+	// the total number of flows ever created.
++	// Actual active/retiring wire IDs, not lifetime allocations.
 +	for id := 1; id <= 65535; id++ {
-+		pool.leases[uint16(id)] = time.Time{}
++		pool.leases[uint16(id)] = regionHopUDPLease{target: target}
 +	}
-+	if _, err := pool.reserve(later); err != errRegionHopPacketPortsExhausted {
++	if _, err := pool.reserve(later, target); !errors.Is(err, errRegionHopUDPIDsExhausted) {
 +		t.Fatalf("expected actual port exhaustion, got %v", err)
 +	}
 +	pool.retire(42, later)
-+	if id, err := pool.reserve(later.Add(time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second)); err != nil || id != 42 {
++	if id, err := pool.reserve(later.Add(delay), target); err != nil || id != 42 {
 +		t.Fatalf("wire capacity did not recover: %d %v", id, err)
++	}
++}
++
++type regionHopUDPTestClock struct {
++	base   time.Time
++	offset atomic.Int64
++}
++
++func (c *regionHopUDPTestClock) now() time.Time          { return c.base.Add(time.Duration(c.offset.Load())) }
++func (c *regionHopUDPTestClock) advance(d time.Duration) { c.offset.Add(int64(d)) }
++
++func regionHopWaitUDP(t *testing.T, condition func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for !condition() {
++		if time.Now().After(deadline) {
++			t.Fatal("UDP lifecycle condition timed out")
++		}
++		time.Sleep(time.Millisecond)
++	}
++}
++
++func regionHopTestAssociation(t *testing.T, s *regionHopUDPSession, c *regionHopUDPTestClient) *regionHopUDPAssociation {
++	t.Helper()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for a := range s.owners {
++		if a.udp.LocalAddr().(*net.UDPAddr).AddrPort() == c.relay {
++			return a
++		}
++	}
++	t.Fatal("missing SOCKS association")
++	return nil
++}
++
++func TestRegionHopUDPFlowReclamation(t *testing.T) {
++	for _, mode := range []string{"udpgw", "packet"} {
++		t.Run(mode, func(t *testing.T) {
++			p, fixture := regionHopUDPProxyFixture(t, mode)
++			clock := &regionHopUDPTestClock{base: time.Now()}
++			p.udp.mu.Lock()
++			p.udp.now = clock.now
++			p.udp.mu.Unlock()
++			address := fmt.Sprintf("127.0.0.1:%d", p.listener.Addr().(*net.TCPAddr).Port)
++			a := newRegionHopUDPTestClient(t, address)
++			b := newRegionHopUDPTestClient(t, address)
++			historical := newRegionHopUDPTestClient(t, address)
++			oldOrigin := regionHopUDPEcho(t, "udp4", "127.0.0.1")
++			activeOrigin := regionHopUDPEcho(t, "udp4", "127.0.0.1")
++			newOrigin := regionHopUDPEcho(t, "udp4", "127.0.0.1")
++			otherOrigin := regionHopUDPEcho(t, "udp4", "127.0.0.1")
++			regionHopUDPExchange(t, a, oldOrigin, []byte("initial flow"))
++			regionHopUDPExchange(t, b, activeOrigin, []byte("active flow"))
++			regionHopUDPExchange(t, historical, oldOrigin, []byte("historical association flow"))
++			p.udp.mu.Lock()
++			s := p.udp.session
++			p.udp.mu.Unlock()
++			aa := regionHopTestAssociation(t, s, a)
++			bb := regionHopTestAssociation(t, s, b)
++			hh := regionHopTestAssociation(t, s, historical)
++			oldKey := regionHopUDPFlowKey{target: oldOrigin.AddrPort()}
++			activeKey := regionHopUDPFlowKey{target: activeOrigin.AddrPort()}
++			s.mu.Lock()
++			old := aa.flows[oldKey]
++			active := bb.flows[activeKey]
++			retired := hh.flows[oldKey]
++			s.mu.Unlock()
++			// Populate the actual 16-bit identity space through the same
++			// association lifecycle, without 65k real outbound sockets.
++			// All fixture endpoints are loopback-only.
++			loopback := netip.MustParseAddr("127.0.0.1")
++			for port := 1; port <= 32; port++ {
++				f, err := s.acquireFlow(hh, regionHopUDPFlowKey{target: netip.AddrPortFrom(loopback, uint16(port))}, func([]byte) {})
++				if err != nil {
++					t.Fatal(err)
++				}
++				s.releaseFlow(f)
++			}
++			// Exercise internal DNS flow retirement under the same lock.
++			d, err := s.acquireFlow(aa, regionHopUDPFlowKey{target: regionHopDNS4, dns: true}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			s.releaseFlow(d)
++			for port := 1; port <= 65535; port++ {
++				key := regionHopUDPFlowKey{target: netip.AddrPortFrom(loopback, uint16(port))}
++				flow, err := s.acquireFlow(aa, key, func([]byte) {})
++				if errors.Is(err, errRegionHopUDPIDsExhausted) {
++					break
++				}
++				if err != nil {
++					t.Fatal(err)
++				}
++				s.releaseFlow(flow)
++			}
++			s.mu.Lock()
++			flowCount := len(s.flows)
++			s.mu.Unlock()
++			if flowCount != 65535 {
++				t.Fatalf("did not exercise actual wire capacity: %d", flowCount)
++			}
++			historical.Close()
++			regionHopWaitUDP(t, func() bool {
++				s.mu.Lock()
++				defer s.mu.Unlock()
++				_, ok := s.owners[hh]
++				return !ok && len(hh.flows) == 0
++			})
++			// The closed association's old identities remain quarantined;
++			// they are not a cumulative allocation counter.
++			regionHopUDPExchange(t, b, activeOrigin, []byte("capacity pressure preserves active"))
++			// Downstream activity alone keeps an otherwise idle flow live.
++			clock.advance(regionHopUDPFlowIdle / 2)
++			if err := fixture.lateReply(regionHopUDPFrame{id: active.id, target: active.key.target, payload: []byte("downstream only")}); err != nil {
++				t.Fatal(err)
++			}
++			b.SetReadDeadline(time.Now().Add(3 * time.Second))
++			buf := make([]byte, 64)
++			n, src, err := b.ReadFrom(buf)
++			if err != nil || src.String() != activeOrigin.String() || string(buf[:n]) != "downstream only" {
++				t.Fatalf("downstream activity: %q %v", buf[:n], err)
++			}
++			b.SetReadDeadline(time.Time{})
++			clock.advance(regionHopUDPFlowIdle/2 + time.Second)
++			s.mu.Lock()
++			s.reapLocked(clock.now())
++			ownerCount, sessionCount, stillActive := len(aa.flows), len(s.flows), bb.flows[activeKey] == active
++			s.mu.Unlock()
++			if ownerCount != 0 || sessionCount != 1 || !stillActive {
++				t.Fatalf("idle flow reclamation failed: owner=%d session=%d", ownerCount, sessionCount)
++			}
++			// During retirement a late reply for the old ID has no owner
++			// and restarts the quiet interval from the observed response.
++			clock.advance(s.ids.reuseDelay / 2)
++			regionHopUDPExchange(t, b, activeOrigin, []byte("refresh during retirement"))
++			if err := fixture.lateReply(regionHopUDPFrame{id: old.id, target: old.key.target, payload: []byte("retired response")}); err != nil {
++				t.Fatal(err)
++			}
++			// A valid subsequent reply proves the stale frame was consumed
++			// before the fake clock advances.
++			regionHopUDPExchange(t, b, activeOrigin, []byte("late retired frame discarded"))
++			s.ids.mu.Lock()
++			quietUntil := s.ids.leases[old.id].expires
++			s.ids.mu.Unlock()
++			if !quietUntil.Equal(clock.now().Add(s.ids.reuseDelay)) {
++				t.Fatal("late reply did not renew quiet interval")
++			}
++			clock.advance(s.ids.reuseDelay + time.Second)
++			regionHopUDPExchange(t, b, activeOrigin, []byte("refresh before reuse"))
++			// Reuse an identity from the closed association, keeping both
++			// surviving authenticated control connections open.
++			s.ids.mu.Lock()
++			s.ids.next = retired.id - 1
++			s.ids.mu.Unlock()
++			regionHopUDPExchange(t, a, newOrigin, []byte("new flow after reclamation"))
++			s.mu.Lock()
++			reused := aa.flows[regionHopUDPFlowKey{target: newOrigin.AddrPort()}]
++			s.mu.Unlock()
++			if reused == nil || reused.id != retired.id {
++				t.Fatal("closed association identity was not reused")
++			}
++			if err := fixture.lateReply(regionHopUDPFrame{id: reused.id, target: retired.key.target, payload: []byte("previous association response")}); err != nil {
++				t.Fatal(err)
++			}
++			regionHopUDPExchange(t, a, newOrigin, []byte("valid after former owner response"))
++			// Wrap the real allocator and reuse a reclaimed idle flow ID.
++			s.ids.mu.Lock()
++			s.ids.next = 65535
++			s.ids.mu.Unlock()
++			regionHopUDPExchange(t, a, otherOrigin, []byte("wrapped wire identity"))
++			s.mu.Lock()
++			wrapped := aa.flows[regionHopUDPFlowKey{target: otherOrigin.AddrPort()}]
++			stillActive = bb.flows[activeKey] == active
++			s.mu.Unlock()
++			if wrapped == nil || wrapped.id != old.id || !stillActive {
++				t.Fatal("wire wrap or active identity failed")
++			}
++			// A late frame from an old target sharing a reused ID must
++			// not reach the new client flow (including udpgw rebind).
++			if err := fixture.lateReply(regionHopUDPFrame{id: wrapped.id, target: old.key.target, payload: []byte("stale previous destination")}); err != nil {
++				t.Fatal(err)
++			}
++			regionHopUDPExchange(t, a, otherOrigin, []byte("valid after stale response"))
++			regionHopUDPExchange(t, b, activeOrigin, []byte("unrelated flow still active"))
++			if fixture.opens.Load() != 1 {
++				t.Fatal("historical capacity replaced shared carrier")
++			}
++			if mode == "udpgw" && fixture.rebinds.Load() < 4 {
++				t.Fatal("missing native rebind flag")
++			}
++		})
++	}
++}
++
++func regionHopTestOwner(t *testing.T) *regionHopUDPAssociation {
++	t.Helper()
++	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	c, peer := net.Pipe()
++	a := &regionHopUDPAssociation{tcp: &socks.SocksConn{Conn: c}, udp: u, done: make(chan struct{})}
++	t.Cleanup(func() { a.Close(); peer.Close() })
++	return a
++}
++
++func TestRegionHopUDPInFlightRetirement(t *testing.T) {
++	for _, mode := range []string{"udpgw", "packet"} {
++		t.Run(mode, func(t *testing.T) {
++			client, peer := net.Pipe()
++			defer peer.Close()
++			var transport regionHopUDPTransport = &regionHopUDPGW{client}
++			var remote regionHopUDPTransport = &regionHopUDPGW{peer}
++			delay := regionHopUDPFlowIdle
++			if mode == "packet" {
++				transport = newRegionHopUDPPacket(client)
++				remote = newRegionHopUDPPacket(peer)
++				delay = time.Duration(tun.DEFAULT_IDLE_SESSION_EXPIRY_SECONDS) * time.Second
++			}
++			clock := &regionHopUDPTestClock{base: time.Now()}
++			ids := newRegionHopUDPIDs(delay)
++			s := newRegionHopUDPSession(transport, ids, clock.now)
++			defer s.Close()
++			a, b := regionHopTestOwner(t), regionHopTestOwner(t)
++			if !s.add(a) || !s.add(b) {
++				t.Fatal("session closed")
++			}
++			key := regionHopUDPFlowKey{target: netip.MustParseAddrPort("127.0.0.1:443")}
++			f, err := s.acquireFlow(a, key, func([]byte) {})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := s.send(context.Background(), f, []byte("blocked write")); err != nil {
++				t.Fatal(err)
++			}
++			s.releaseFlow(f)
++			regionHopWaitUDP(t, func() bool {
++				s.mu.Lock()
++				defer s.mu.Unlock()
++				return f.started
++			})
++			// net.Pipe keeps the real frame write in flight until the
++			// peer reads it. Reap and remove must not recycle its ID.
++			clock.advance(regionHopUDPFlowIdle + delay)
++			s.mu.Lock()
++			s.reapLocked(clock.now())
++			stillHeld := s.flows[f.id] == f
++			s.mu.Unlock()
++			if !stillHeld {
++				t.Fatal("idle reaper removed a held flow")
++			}
++			s.remove(a)
++			clock.advance(delay)
++			ids.mu.Lock()
++			lease := ids.leases[f.id]
++			ids.mu.Unlock()
++			if !lease.expires.IsZero() {
++				t.Fatal("identity retired before in-flight write returned")
++			}
++			peer.SetReadDeadline(time.Now().Add(3 * time.Second))
++			// Packet fixture reads the upstream packet directly.
++			if mode == "packet" {
++				raw, err := remote.(*regionHopUDPPacket).Channel.ReadPacket()
++				if err != nil {
++					t.Fatal(err)
++				}
++				_, dst, payload, ok := regionHopParseUDPPacket(raw)
++				if !ok || dst != key.target || string(payload) != "blocked write" {
++					t.Fatal("unexpected packet")
++				}
++			} else {
++				got, err := remote.readFrame(nil)
++				if err != nil || !got.rebind || got.id != f.id || string(got.payload) != "blocked write" {
++					t.Fatalf("unexpected rebind frame: %v %v", got, err)
++				}
++			}
++			regionHopWaitUDP(t, func() bool {
++				ids.mu.Lock()
++				defer ids.mu.Unlock()
++				return !ids.leases[f.id].expires.IsZero()
++			})
++			ids.mu.Lock()
++			expires := ids.leases[f.id].expires
++			ids.mu.Unlock()
++			if !expires.Equal(clock.now().Add(delay)) {
++				t.Fatal("retirement did not start after write completed")
++			}
++			s.remove(b)
++		})
++	}
++}
++
++func TestRegionHopUDPInvalidFrameIsLocal(t *testing.T) {
++	for _, mode := range []string{"udpgw", "packet"} {
++		t.Run(mode, func(t *testing.T) {
++			b := &regionHopBufferConn{}
++			var carrier regionHopUDPTransport = &regionHopUDPGW{b}
++			if mode == "packet" {
++				carrier = newRegionHopUDPPacket(b)
++			}
++			scoped := netip.MustParseAddrPort("[fe80::1%fixture]:53")
++			for _, f := range []regionHopUDPFrame{
++				{id: 1, target: scoped, payload: []byte("bad")},
++				{id: 1, target: netip.MustParseAddrPort("127.0.0.1:0")},
++				{id: 1, target: netip.MustParseAddrPort("127.0.0.1:53"), payload: make([]byte, carrier.maxPayload(netip.IPv4Unspecified())+1)},
++			} {
++				if err := carrier.writeFrame(f); !errors.Is(err, errRegionHopUDPDatagram) || b.Len() != 0 {
++					t.Fatalf("local frame error wrote to carrier: %v, bytes=%d", err, b.Len())
++				}
++			}
++		})
++	}
++}
++
++func TestRegionHopUDPGWStaleFamilyFrame(t *testing.T) {
++	b := &regionHopBufferConn{}
++	g := &regionHopUDPGW{b}
++	v4 := netip.MustParseAddrPort("192.0.2.5:443")
++	v6 := netip.MustParseAddrPort("[2001:db8::5]:443")
++	if err := g.writeFrame(regionHopUDPFrame{id: 7, target: v4, payload: []byte("old")}); err != nil {
++		t.Fatal(err)
++	}
++	if err := g.writeFrame(regionHopUDPFrame{id: 7, target: v6, payload: []byte("new")}); err != nil {
++		t.Fatal(err)
++	}
++	frame, err := g.readFrame(func(uint16) netip.AddrPort { return v6 })
++	if err != nil || frame.target != v6 || string(frame.payload) != "new" {
++		t.Fatalf("stale family frame affected stream: %v %v", frame, err)
++	}
++	// A legacy IPv6 reply with an omitted flag can have an identical
++	// wire prefix to a v4 endpoint; prefer a different retired slot.
++	prefix := netip.MustParseAddrPort("[c000:205:01bb::1]:9999")
++	if !regionHopUDPAmbiguousTarget(v4, prefix) || regionHopUDPAmbiguousTarget(v4, v6) {
++		t.Fatal("wire endpoint ambiguity classification failed")
 +	}
 +}
 diff --git a/psiphon/regionhop_udp_transport.go b/psiphon/regionhop_udp_transport.go
 new file mode 100644
-index 0000000..db71a0a
+index 0000000..1a3a0c7
 --- /dev/null
 +++ b/psiphon/regionhop_udp_transport.go
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,385 @@
 +/*
 + * Copyright (c) 2026, RegionHop contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
@@ -1433,6 +1961,7 @@ index 0000000..db71a0a
 +
 +import (
 +	"encoding/binary"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net"
@@ -1454,6 +1983,7 @@ index 0000000..db71a0a
 +	target  netip.AddrPort
 +	payload []byte
 +	dns     bool // internal, provider-side transparent DNS resolution only
++	rebind  bool // udpgw: replace the previous server-side socket on first write
 +}
 +
 +type regionHopUDPTransport interface {
@@ -1473,6 +2003,7 @@ index 0000000..db71a0a
 +const (
 +	regionHopDefaultUDPGateway = "127.0.0.1:7300"
 +	regionHopUDPGWKeepalive    = 1 << 0
++	regionHopUDPGWRebind       = 1 << 1
 +	regionHopUDPGWDNS          = 1 << 2
 +	regionHopUDPGWIPv6         = 1 << 3
 +	regionHopUDPGWMaxPayload   = 32768
@@ -1488,6 +2019,22 @@ index 0000000..db71a0a
 +	regionHopDNS6          = netip.MustParseAddrPort("[fd19:ca83:e6d5:1c44::2]:53")
 +)
 +
++// Only errors before writing any bytes may be treated as a local datagram
++// rejection. A failed/partial channel write still tears down the session.
++var errRegionHopUDPDatagram = errors.New("invalid or unrepresentable UDP datagram")
++
++func regionHopUDPValidTarget(target netip.AddrPort) bool {
++	return target.IsValid() && target.Port() != 0 && target.Addr().Zone() == ""
++}
++
++func regionHopUDPValidateFrame(t regionHopUDPTransport, f regionHopUDPFrame) error {
++	if !regionHopUDPValidTarget(f.target) || f.id == 0 ||
++		len(f.payload) > t.maxPayload(f.target.Addr().Unmap()) {
++		return errRegionHopUDPDatagram
++	}
++	return nil
++}
++
 +type regionHopUDPGW struct {
 +	io.ReadWriteCloser
 +}
@@ -1495,11 +2042,11 @@ index 0000000..db71a0a
 +func (*regionHopUDPGW) maxPayload(netip.Addr) int { return regionHopUDPGWMaxPayload }
 +
 +func (g *regionHopUDPGW) writeFrame(f regionHopUDPFrame) error {
++	if err := regionHopUDPValidateFrame(g, f); err != nil {
++		return err
++	}
 +	addr := f.target.Addr().Unmap()
 +	ip := addr.AsSlice()
-+	if !addr.IsValid() || addr.Zone() != "" || f.target.Port() == 0 || len(f.payload) > g.maxPayload(addr) {
-+		return fmt.Errorf("invalid udpgw datagram")
-+	}
 +	n := 7 + len(ip)
 +	b := make([]byte, n+len(f.payload))
 +	binary.LittleEndian.PutUint16(b[:2], uint16(len(b)-2))
@@ -1508,6 +2055,9 @@ index 0000000..db71a0a
 +	}
 +	if f.dns {
 +		b[2] |= regionHopUDPGWDNS
++	}
++	if f.rebind {
++		b[2] |= regionHopUDPGWRebind
 +	}
 +	binary.LittleEndian.PutUint16(b[3:5], f.id)
 +	copy(b[5:], ip)
@@ -1547,27 +2097,36 @@ index 0000000..db71a0a
 +		addrSize := 4
 +		if b[0]&regionHopUDPGWIPv6 != 0 {
 +			addrSize = 16
-+		} else if expectedTarget != nil {
-+			// Pinned Psiphon server/udp.go relayDownstream writes flags=0
-+			// even for IPv6. The immutable flow ID determines the expected
-+			// family. The session separately verifies the entire address
-+			// and port before delivering anything to a client.
-+			if expected.Addr().Is6() {
-+				addrSize = 16
-+			}
++		} else if expectedTarget != nil && expected.Addr().Is6() {
++			// Pinned server omits the IPv6 flag on replies. Decode using
++			// the current flow's expected family and verify its endpoint.
++			addrSize = 16
 +		}
 +		start := 3 + addrSize + 2
 +		if n < start || n-start > regionHopUDPGWMaxPayload {
++			// The frame is already consumed. A late reply for an old
++			// address family or invalid datagram cannot desynchronize
++			// the stream, and must not kill unrelated associations.
++			if expectedTarget != nil {
++				continue
++			}
 +			return regionHopUDPFrame{}, fmt.Errorf("invalid udpgw address or payload length")
 +		}
 +		addr, ok := netip.AddrFromSlice(b[3 : 3+addrSize])
 +		port := binary.BigEndian.Uint16(b[start-2 : start])
 +		if !ok || port == 0 {
++			if expectedTarget != nil {
++				continue
++			}
 +			return regionHopUDPFrame{}, fmt.Errorf("invalid udpgw endpoint")
 +		}
++		target := netip.AddrPortFrom(addr.Unmap(), port)
++		if expectedTarget != nil && target != expected {
++			continue
++		}
 +		return regionHopUDPFrame{
-+			id: id, target: netip.AddrPortFrom(addr.Unmap(), port),
-+			payload: b[start:], dns: b[0]&regionHopUDPGWDNS != 0,
++			id: id, target: target, payload: b[start:],
++			dns: b[0]&regionHopUDPGWDNS != 0, rebind: b[0]&regionHopUDPGWRebind != 0,
 +		}, nil
 +	}
 +}
@@ -1606,23 +2165,23 @@ index 0000000..db71a0a
 +}
 +
 +func (p *regionHopUDPPacket) writeFrame(f regionHopUDPFrame) error {
-+	addr := f.target.Addr().Unmap()
-+	if len(f.payload) > p.maxPayload(addr) || f.id == 0 {
-+		return fmt.Errorf("datagram exceeds packet tunnel MTU or has invalid flow")
++	if err := regionHopUDPValidateFrame(p, f); err != nil {
++		return err
 +	}
++	addr := f.target.Addr().Unmap()
 +	src := regionHopPacketSource4
 +	if addr.Is6() {
 +		src = regionHopPacketSource6
 +	}
 +	packet, err := regionHopSerializeUDP(netip.AddrPortFrom(src, f.id), f.target, f.payload)
 +	if err != nil {
-+		return err
++		return fmt.Errorf("%w: %v", errRegionHopUDPDatagram, err)
 +	}
 +	return p.Channel.WritePacket(packet)
 +}
 +
 +func regionHopSerializeUDP(src, dst netip.AddrPort, payload []byte) ([]byte, error) {
-+	if !src.IsValid() || !dst.IsValid() || src.Addr().BitLen() != dst.Addr().BitLen() || src.Port() == 0 || dst.Port() == 0 {
++	if !regionHopUDPValidTarget(src) || !regionHopUDPValidTarget(dst) || src.Addr().BitLen() != dst.Addr().BitLen() {
 +		return nil, fmt.Errorf("invalid UDP packet endpoints")
 +	}
 +	var network gopacket.SerializableLayer
@@ -1698,10 +2257,13 @@ index 0000000..db71a0a
 +		// when the client addressed the resolver explicitly. Recover the
 +		// original destination from this channel's exclusive flow ID.
 +		// Other endpoints (including non-DNS ports) must match exactly.
-+		if expectedTarget != nil && (src == regionHopDNS4 || src == regionHopDNS6) {
++		if expectedTarget != nil {
 +			expected := expectedTarget(dst.Port())
-+			if expected.IsValid() && expected.Port() == 53 &&
-+				expected.Addr().BitLen() == src.Addr().BitLen() {
++			if !expected.IsValid() {
++				continue
++			}
++			if (src == regionHopDNS4 || src == regionHopDNS6) &&
++				expected.Port() == 53 && expected.Addr().BitLen() == src.Addr().BitLen() {
 +				src = expected
 +			}
 +		}

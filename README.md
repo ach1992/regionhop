@@ -179,9 +179,21 @@ local UDP socket or host DNS fallback. If neither channel opens, UDP ASSOCIATE
 fails without stopping the TCP listener. An accepted channel alone does not prove
 that a particular destination or UDP port is permitted or reachable. The Core
 logs the selected carrier and its first actual datagram response. A dropped
-carrier closes its UDP associations; a new association can open a fresh carrier. Packet Tunnel source ports are allocated
-across channel replacements and retired briefly using the native default session
-lease, reducing stale-datagram collisions without a permanent flow quota.
+carrier closes its UDP associations; a new association can open a fresh carrier.
+Inactive individual UDP flows are reclaimed without closing the SOCKS control
+connection. Activity in either direction, queued/in-flight writes and pending
+internal DNS requests protect live flows. Idle reclamation follows the pinned
+Core's 60-second flow idle interval. Retired identities become reusable after
+a quiet interval (60 seconds for udpgw, the native default 300-second session
+lease for Packet Tunnel); an observed late reply restarts that interval.
+Packet identities persist across channel replacements. udpgw uses its native
+discard/rebind flag for a new binding and prefers distinct, unambiguous wire
+targets on reuse. Responses must match the current flow and endpoint. As with
+ordinary UDP port reuse, the wire protocol cannot distinguish arbitrarily delayed
+same-endpoint responses after a quiet interval, and custom server retention may
+differ. Actual wire-ID pressure drops only the affected new datagram, not
+unrelated associations. Invalid or unrepresentable local datagrams do not
+terminate the shared carrier.
 
 For deployments that need an explicit choice, the existing **Psiphon config**
 JSON accepts these optional Core settings:
