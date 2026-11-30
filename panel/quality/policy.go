@@ -50,10 +50,23 @@ func (p Pair) Valid() bool {
 		!math.IsInf(p.LatencyMs, 0) && valid(p.Download) && valid(p.Upload)
 }
 
-func (s Settings) Below(p Pair) bool {
-	return p.Valid() && ((s.DownloadMbps > 0 && *p.Download.Mbps < s.DownloadMbps) ||
-		(s.UploadMbps > 0 && *p.Upload.Mbps < s.UploadMbps))
+// Unmet identifies valid measured objectives that still need improvement.
+// Invalid measurements do not establish either success or failure.
+func (s Settings) Unmet(p Pair) []Direction {
+	if !p.Valid() {
+		return nil
+	}
+	var unmet []Direction
+	if s.DownloadMbps > 0 && *p.Download.Mbps < s.DownloadMbps {
+		unmet = append(unmet, Download)
+	}
+	if s.UploadMbps > 0 && *p.Upload.Mbps < s.UploadMbps {
+		unmet = append(unmet, Upload)
+	}
+	return unmet
 }
+
+func (s Settings) Below(p Pair) bool { return len(s.Unmet(p)) > 0 }
 
 // History requires consecutive comparable, complete observations. A failed
 // origin, changed route, or healthy sample breaks the degradation streak.

@@ -26,12 +26,17 @@ done
 
 # The same compiled server also validates exact quality promotion, draining
 # and rollback of live TCP/UDP flows without contacting a provider.
-sudo unshare -n -m --propagation private bash -c '
-  set -euo pipefail
-  [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
-  ip link set lo up
-  ip addr add 192.0.2.2/32 dev lo
-  ip -6 addr add 2001:db8::2/128 dev lo nodad
-  export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_SMART_SERVER=1
-  exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartSelection$" -test.timeout=180s
-' _ "$work" "$parent"
+for spec in rollback:udpgw drain:udpgw cancel-incumbent:udpgw cancel-candidate:udpgw cancel-establishment:udpgw no-improvement:udpgw invalid:udpgw drain:mixed drain:reverse-mixed; do
+  scenario=${spec%:*}
+  carrier=${spec#*:}
+  sudo unshare -n -m --propagation private bash -c '
+    set -euo pipefail
+    [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
+    ip link set lo up
+    for n in 2 3 4; do ip addr add "192.0.2.$n/32" dev lo; done
+    ip -6 addr add 2001:db8::2/128 dev lo nodad
+    export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_SMART_SERVER=1
+    export REGIONHOP_NATIVE_SMART_SCENARIO="$3" REGIONHOP_NATIVE_SMART_CARRIER="$4"
+    exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartSelection$" -test.timeout=180s
+  ' _ "$work" "$parent" "$scenario" "$carrier"
+done

@@ -91,6 +91,7 @@ type app struct {
 	mu                sync.Mutex
 	throughputMu      sync.Mutex
 	smartSchedule     map[string]smartDue
+	smartActive       *smartOperation
 	sessions          *sessionStore
 	adminHash         string
 	creds             psiphonCreds
@@ -621,9 +622,7 @@ func (a *app) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid mode", 400)
 			return
 		}
-		result := a.probeLocationContext(r.Context(), mode, name)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
+		a.respondProbe(w, r, mode, name)
 		return
 	case "start":
 		if r.Method != http.MethodPost {

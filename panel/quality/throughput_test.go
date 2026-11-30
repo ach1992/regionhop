@@ -123,6 +123,9 @@ func TestInvalidTransfersNeverBecomeSpeed(t *testing.T) {
 			if r.OK || r.Mbps != nil || r.Error == "" {
 				t.Fatalf("invalid sample accepted: %+v", r)
 			}
+			if tc.mode.Direction == Upload && (r.Bytes != 0 || r.Confirmation != "") {
+				t.Fatalf("failed upload presented as delivered: %+v", r)
+			}
 			if tc.name == "redirect" && dials.Load() != 1 {
 				t.Fatal("redirect followed")
 			}
@@ -177,6 +180,57 @@ func TestUploadWaitsForWriteConfirmation(t *testing.T) {
 		cancel()
 		if got.n != 32768 || (got.err != nil) != fail {
 			t.Fatalf("fail=%v sample=%+v", fail, got)
+		}
+	}
+}
+
+func TestCanceledMeasurementWaitsForDialCleanup(t *testing.T) {
+	b := DefaultBudget()
+	b.Timeout = 5 * time.Second
+	entered, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Measure(ctx, b, Mode{Direction: Download}, func(ctx context.Context, _ string) (net.Conn, error) {
+			close(entered)
+			<-ctx.Done()
+			<-release // native open cannot always be interrupted immediately
+			return nil, ctx.Err()
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("dial not entered")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("measurement returned before actual dial cleanup")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case got := <-done:
+		if got.OK || got.Mbps != nil {
+			t.Fatal(got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup not acknowledged")
+	}
+}
+
+func TestUploadRejectedAndPartialAccounting(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusOK} {
+		b, dial, tlsConfig, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			// Reject or prematurely acknowledge without an exact receipt.
+			_, _ = io.CopyN(io.Discard, r.Body, 1024)
+			w.WriteHeader(code)
+		})
+		got := measure(context.Background(), b, Mode{Direction: Upload}, dial, tlsConfig)
+		if got.OK || got.Mbps != nil || got.Bytes != 0 || got.Confirmation != "" || got.AttemptedBytes <= 0 || got.AttemptedBytes > b.UploadBytes {
+			t.Fatalf("unconfirmed upload %+v", got)
 		}
 	}
 }

@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"psi-panel/quality"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -54,53 +55,35 @@ type throughputResult struct {
 	quality.Result
 	Direction     quality.Direction `json:"direction"`
 	ProxyProtocol string            `json:"proxyProtocol,omitempty"`
-	CoreProtocol  string            `json:"coreProtocol,omitempty"`
-	Region        string            `json:"region,omitempty"` // provider-reported, not IP geolocation
+	Aggregate     bool              `json:"aggregate"`
 }
 
-// A single active tunnel can be attributed only if its registration,
-// protocol and region notices agree and remain unchanged. An aggregate
-// pool, missing diagnostics or a failure/removal notice is ambiguous.
-type measuredRoute struct {
-	protocol, region, id, stamp string
+// These requests have their own configured diagnostic budget. The shared
+// HTTP server's ordinary write deadline must not truncate a legitimate slow
+// measurement. Only the authenticated diagnostic handler changes its
+// deadline, and the final response receives a fresh bounded write window.
+func (a *app) respondProbe(w http.ResponseWriter, r *http.Request, mode, name string) {
+	writeProbeResult(w, mode, func() probeResult { return a.probeLocationContext(r.Context(), mode, name) })
 }
-
-func parseMeasuredRoute(out string) measuredRoute {
-	var count, active, region psiphonNotice
-	for _, line := range strings.Split(out, "\n") {
-		n, ok := parseNoticeLine(line)
-		if !ok || n.Timestamp == "" {
-			continue
+func writeProbeResult(w http.ResponseWriter, mode string, probe func() probeResult) {
+	if _, speed := quality.ParseMode(mode); speed {
+		controller := http.NewResponseController(w)
+		if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+			http.Error(w, "cannot set diagnostic response deadline", http.StatusInternalServerError)
+			return
 		}
-		switch n.NoticeType {
-		case "Tunnels":
-			if n.Timestamp > count.Timestamp {
-				count = n
-			}
-		case "ActiveTunnel":
-			if n.Timestamp > active.Timestamp {
-				active = n
-			}
-		case "ConnectedServerRegion":
-			if n.Timestamp > region.Timestamp {
-				region = n
-			}
-		}
+		result := probe()
+		_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+		return
 	}
-	if count.Data.Count != 1 || count.Timestamp == "" || active.Timestamp < count.Timestamp ||
-		region.Timestamp < active.Timestamp || active.Data.Protocol == "" ||
-		active.Data.DiagnosticID == "" || !validRegionCode(region.Data.Region) {
-		return measuredRoute{}
-	}
-	return measuredRoute{active.Data.Protocol, region.Data.Region, active.Data.DiagnosticID, count.Timestamp + "|" + active.Timestamp + "|" + region.Timestamp}
-}
-
-func readMeasuredRoute(invocation string) measuredRoute {
-	return parseMeasuredRoute(journalGrep(invocation, `"noticeType":"(Tunnels|ActiveTunnel|ConnectedServerRegion)"`))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(probe())
 }
 
 func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name string) throughputResult {
-	r := throughputResult{Direction: mode.Direction}
+	r := throughputResult{Direction: mode.Direction, Aggregate: mode.Aggregate}
 	// Share a single heavy-test slot across browser, CLI, Telegram and
 	// scheduled optimization. This never restricts user proxy traffic.
 	if !a.throughputMu.TryLock() {
@@ -123,7 +106,6 @@ func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name strin
 		return r
 	}
 	r.ProxyProtocol = e.kind()
-	before := readMeasuredRoute(e.guard.expected.runtime.Invocation)
 	r.Result = quality.Measure(ctx, b, mode, func(ctx context.Context, addr string) (net.Conn, error) {
 		host, rawPort, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -135,12 +117,11 @@ func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name strin
 		}
 		return proxyConnect(ctx, e, host, port)
 	})
-	after := readMeasuredRoute(e.guard.expected.runtime.Invocation)
 	if !e.guard.valid() {
 		r.OK, r.Mbps = false, nil
 		r.Error = "location changed or proxy ownership was lost during diagnostics"
-	} else if before == after && before.id != "" {
-		r.CoreProtocol, r.Region = before.protocol, before.region
 	}
+	// A proxy connection carries no authoritative native generation metadata.
+	// Never infer the route of the measured bytes from asynchronous notices.
 	return r
 }

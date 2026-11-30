@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,10 @@ import (
 	"path/filepath"
 	"psi-panel/quality"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSmartLocationRoundTrip(t *testing.T) {
@@ -105,16 +109,142 @@ func TestQualityPeerOwnership(t *testing.T) {
 	}
 }
 
-func TestMeasuredRouteAttribution(t *testing.T) {
-	good := `{"noticeType":"ConnectedServerRegion","timestamp":"2026-01-01T00:00:03Z","data":{"serverRegion":"US"}}
-{"noticeType":"ActiveTunnel","timestamp":"2026-01-01T00:00:02Z","data":{"diagnosticID":"route","protocol":"SSH"}}
-{"noticeType":"Tunnels","timestamp":"2026-01-01T00:00:01Z","data":{"count":1}}`
-	if r := parseMeasuredRoute(good); r.region != "US" || r.protocol != "SSH" || r.id != "route" {
-		t.Fatalf("route=%+v", r)
-	}
-	for _, out := range []string{strings.Replace(good, `"count":1`, `"count":2`, 1), strings.Replace(good, `"count":1`, `"count":0`, 1), strings.Replace(good, "00:00:03Z", "00:00:00Z", 1)} {
-		if r := parseMeasuredRoute(out); r.id != "" {
-			t.Fatalf("ambiguous route=%+v", r)
-		}
+// Exercise the real private HTTP exchange, peer verification and shared
+// diagnostic slot, with an explicit fake systemd generation boundary.
+func TestSmartLifecycleCancellation(t *testing.T) {
+	for _, action := range []string{"cancel-only", "stop", "edit", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			oldAvailable := portAvailable
+			portAvailable = func(int) bool { return true }
+			t.Cleanup(func() { portAvailable = oldAvailable })
+			a, f, loc, state := diagnosticFixture(t, "socks5", 18080)
+			loc.Smart = &quality.Settings{Enabled: true, DownloadMbps: 200, IntervalMinutes: 1}
+			if err := saveRegistry(f.manager.registry, []Tunnel{loc}); err != nil {
+				t.Fatal(err)
+			}
+			body, err := renderTunnelConfig(f.manager.data, loc, f.manager.creds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = installTunnelConfig(f.manager.configs, f.manager.data, loc, body); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(f.manager.data, loc.Name, "quality.sock")
+			l, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan string, 1)
+			idleSeen := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			var canceled atomic.Bool
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/check":
+					started <- r.Header.Get("X-RegionHop-Check-ID")
+					<-release
+					json.NewEncoder(w).Encode(map[string]string{"outcome": "check canceled; retained"})
+				case "/cancel":
+					canceled.Store(true)
+					w.WriteHeader(204)
+				case "/idle":
+					select {
+					case idleSeen <- struct{}{}:
+					default:
+					}
+					select {
+					case <-release:
+						w.WriteHeader(204)
+					default:
+						w.WriteHeader(409)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			})}
+			go srv.Serve(l)
+			defer func() { unblock(); srv.Close(); l.Close() }()
+			mutate := func(string) error {
+				if !canceled.Load() {
+					return fmt.Errorf("lifecycle mutation before native cancel")
+				}
+				state.Active = "inactive"
+				state.PID = 0
+				state.Invocation = ""
+				return nil
+			}
+			f.manager.pause = mutate
+			f.manager.stop = mutate
+			f.manager.resume = func(string) error {
+				state.Active = "active"
+				state.PID = os.Getpid()
+				state.Invocation = "replacement"
+				return nil
+			}
+			now := time.Now()
+			a.smartTick(now)
+			a.smartTick(now.Add(time.Minute))
+			select {
+			case id := <-started:
+				if len(id) != 32 {
+					t.Fatal("missing operation identity")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("native check not started")
+			}
+			if a.throughputMu.TryLock() {
+				a.throughputMu.Unlock()
+				t.Fatal("slot released during active check")
+			}
+			switch action {
+			case "cancel-only":
+				a.mu.Lock()
+				a.cancelSmartLocked(loc.Name)
+				a.mu.Unlock()
+				select {
+				case <-idleSeen:
+				case <-time.After(3 * time.Second):
+					t.Fatal("cleanup not reconciled")
+				}
+				if a.throughputMu.TryLock() {
+					a.throughputMu.Unlock()
+					t.Fatal("slot released before actual idle")
+				}
+				unblock()
+			case "edit":
+				loc.Region = "NL"
+				if _, err := a.saveLocation(loc, loc.Name); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := a.locationAction(loc.Name, action); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !canceled.Load() {
+				t.Fatal("cancel not sent")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if a.throughputMu.TryLock() {
+					a.throughputMu.Unlock()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("slot not released after cleanup or generation replacement")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			a.mu.Lock()
+			if a.smartActive != nil {
+				t.Error("stale operation ownership")
+			}
+			if action == "edit" && state.Invocation != "replacement" {
+				t.Error("replacement generation not established")
+			}
+			a.mu.Unlock()
+		})
 	}
 }

@@ -1153,7 +1153,7 @@ control() (
 )
 cmd="${1:-}"
 case "$cmd" in
-  start|stop|restart|remove|logs|edit|show)
+  start|stop|restart|remove|logs|edit|show|test)
     if [[ ! "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,61}$ ]]; then
       echo "psictl $cmd: missing <name>" >&2
       usage

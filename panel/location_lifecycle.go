@@ -437,6 +437,9 @@ func (a *app) saveLocationForm(input Tunnel, editID string) (int, error) {
 	return a.saveLocationLocked(input, editID)
 }
 func (a *app) saveLocationLocked(input Tunnel, editID string) (int, error) {
+	if editID != "" {
+		a.cancelSmartLocked(editID)
+	}
 	code, err := a.locations().save(input, editID)
 	if err == nil {
 		delete(a.smartSchedule, editID)
@@ -452,6 +455,9 @@ func (a *app) saveLocationLocked(input Tunnel, editID string) (int, error) {
 func (a *app) locationAction(id, action string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if action == "stop" || action == "restart" || action == "remove" {
+		a.cancelSmartLocked(id)
+	}
 	err := a.locations().action(id, action)
 	if err == nil {
 		delete(a.smartSchedule, id)

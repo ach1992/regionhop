@@ -201,6 +201,7 @@ func (a *app) restartIfRunning(name string, expected proxyEndpoint) (proxyEndpoi
 	if expected.guard == nil || !expected.guard.currentLocked() {
 		return proxyEndpoint{}, false
 	}
+	a.cancelSmartLocked(name)
 	if err := a.locations().action(name, "restart"); err != nil {
 		log.Printf("auto-restart: %s: %v", name, err)
 		return proxyEndpoint{}, false

@@ -19,7 +19,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
+
 	"time"
 )
 
@@ -36,6 +37,18 @@ type Budget struct {
 
 func DefaultBudget() Budget {
 	return Budget{DefaultOrigin, 3 << 20, 2 << 20, 45 * time.Second, 3}
+}
+
+// CheckTimeout is the overall native quality operation budget: four pairs
+// of three requests, plus establishment/control overhead. Cleanup may
+// continue after cancellation, and must still be acknowledged separately.
+func (b Budget) CheckTimeout() time.Duration {
+	const overhead = 5 * time.Minute
+	const max = time.Duration(math.MaxInt64)
+	if b.Timeout > (max-overhead)/12 {
+		return max
+	}
+	return 12*b.Timeout + overhead
 }
 
 func (b Budget) origin() (*url.URL, error) {
@@ -97,14 +110,17 @@ func ParseMode(s string) (Mode, bool) {
 // A missing Mbps is intentional: partial transfers, early HTTP responses,
 // rejected requests and canceled diagnostics are not zero-speed samples.
 type Result struct {
-	OK            bool     `json:"ok"`
-	Mbps          *float64 `json:"mbps,omitempty"`
-	Bytes         int64    `json:"bytes"`
-	ExpectedBytes int64    `json:"expectedBytes"`
-	DurationMs    float64  `json:"durationMs"`
-	Flows         int      `json:"flows"`
-	Completed     int      `json:"completed"`
-	Error         string   `json:"error,omitempty"`
+	OK   bool     `json:"ok"`
+	Mbps *float64 `json:"mbps,omitempty"`
+	// Download: bytes received. Upload: bytes in completed, accepted flows;
+	// exact remote delivery is asserted only for a controlled receipt.
+	Bytes          int64   `json:"bytes"`
+	AttemptedBytes int64   `json:"attemptedBytes,omitempty"`
+	ExpectedBytes  int64   `json:"expectedBytes"`
+	DurationMs     float64 `json:"durationMs"`
+	Flows          int     `json:"flows"`
+	Completed      int     `json:"completed"`
+	Error          string  `json:"error,omitempty"`
 	// For uploads, a controlled origin returns an exact receipt. The
 	// public default supplies HTTP acceptance, not an exact remote count.
 	Confirmation string `json:"confirmation,omitempty"`
@@ -118,14 +134,35 @@ type sample struct {
 }
 
 type countReader struct {
-	r io.Reader
-	n atomic.Int64
+	mu     sync.Mutex
+	r      io.Reader
+	n      int64
+	closed bool
 }
 
 func (r *countReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := r.r.Read(p)
-	r.n.Add(int64(n))
+	r.n += int64(n)
 	return n, err
+}
+func (r *countReader) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	return nil
+}
+
+// Freeze consumption even if net/http's request writer has not exited.
+func (r *countReader) finish() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return r.n
 }
 
 // Measure uses whole-request elapsed time, including connection/TLS setup.
@@ -164,13 +201,29 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	addr := net.JoinHostPort(u.Hostname(), port)
 	// No environment proxies, redirects, compression, or connection reuse.
 	// Every TCP socket is obtained from the caller's exact tunnel.
+	var dialMu sync.Mutex
+	var dials sync.WaitGroup
+	finished := false
 	tr := &http.Transport{
 		DisableCompression: true, DisableKeepAlives: true, TLSClientConfig: tlsConfig,
 		DialContext: func(_ context.Context, network, target string) (net.Conn, error) {
 			if network != "tcp" || target != addr {
 				return nil, errors.New("unexpected speed test destination")
 			}
-			return dial(ctx, addr)
+			dialMu.Lock()
+			if finished || ctx.Err() != nil {
+				dialMu.Unlock()
+				return nil, context.Canceled
+			}
+			dials.Add(1)
+			dialMu.Unlock()
+			defer dials.Done()
+			c, err := dial(ctx, addr)
+			if ctx.Err() != nil && c != nil {
+				c.Close()
+				return nil, ctx.Err()
+			}
+			return c, err
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -178,12 +231,6 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 		return http.ErrUseLastResponse
 	}}
 	controlled := strings.TrimSuffix(b.Origin, "/") != DefaultOrigin
-	if m.Direction == Upload {
-		result.Confirmation = "http"
-		if controlled {
-			result.Confirmation = "receipt"
-		}
-	}
 	// Launch a single bounded batch, with a shared start and deadline.
 	done := make(chan sample)
 	start := time.Now()
@@ -196,7 +243,18 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	}
 	for i := 0; i < flows; i++ {
 		s := <-done
-		result.Bytes += s.n
+		if m.Direction == Upload {
+			result.AttemptedBytes += s.n
+			if s.err == nil {
+				result.Bytes += s.n
+				result.Confirmation = "http"
+				if controlled {
+					result.Confirmation = "receipt"
+				}
+			}
+		} else {
+			result.Bytes += s.n
+		}
 		if s.err == nil {
 			result.Completed++
 		} else if result.Error == "" {
@@ -214,6 +272,13 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	} else if result.Error == "" {
 		result.Error = "speed test did not complete"
 	}
+	// net/http may have returned a canceled request before its dial
+	// goroutine returns. Close admission before waiting for actual dials.
+	cancel()
+	dialMu.Lock()
+	finished = true
+	dialMu.Unlock()
+	dials.Wait()
 	return result
 }
 
@@ -256,7 +321,7 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 	resp, err := c.Do(req)
 	count := func() int64 {
 		if body != nil {
-			return body.n.Load()
+			return body.finish()
 		}
 		return 0
 	}
@@ -289,7 +354,7 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 	// Read a small acknowledgement to completion; an oversized/failed
 	// acknowledgement is not a completed upload.
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if err != nil || n == 64<<10 || count() != size {
+	if err != nil || n == 64<<10 {
 		return sample{count(), errors.New("incomplete upload or acknowledgement")}
 	}
 	// HTTP response completion and the write trace callback run in
@@ -302,6 +367,9 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 		}
 	case <-ctx.Done():
 		return sample{count(), errors.New("upload write confirmation timed out")}
+	}
+	if count() != size {
+		return sample{count(), errors.New("incomplete upload")}
 	}
 	if controlled && resp.Header.Get("X-RegionHop-Received-Bytes") != strconv.FormatInt(size, 10) {
 		return sample{count(), errors.New("upload receipt does not match requested bytes")}

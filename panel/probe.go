@@ -53,6 +53,8 @@ func proxyConnect(ctx context.Context, endpoint proxyEndpoint, host string, port
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	ok := false
 	defer func() {
 		if !ok {
@@ -80,6 +82,9 @@ func proxyConnect(ctx context.Context, endpoint proxyEndpoint, host string, port
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("HTTP CONNECT failed (status %d)", resp.StatusCode)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ok = true
 	return &proxyBufferedConn{Conn: conn, reader: reader}, nil
 }
@@ -101,6 +106,8 @@ func socks5Connect(ctx context.Context, endpoint proxyEndpoint, host string, por
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if dl, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(dl)
 	}
@@ -149,6 +156,10 @@ func socks5Connect(ctx context.Context, endpoint proxyEndpoint, host string, por
 		return nil, fmt.Errorf("SOCKS5 proxy returned an unknown address type")
 	}
 	if _, err := io.ReadFull(conn, make([]byte, addrLen+2)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		conn.Close()
 		return nil, err
 	}

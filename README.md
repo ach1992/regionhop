@@ -172,8 +172,11 @@ The location test toolbar measures Download or Upload using one flow, or
 Concurrent for aggregate throughput. A failed or incomplete transfer is
 reported as an error, not zero Mbps. Measured speed includes HTTPS setup
 and transfer time; short samples are not sustained capacity guarantees.
-The native Core protocol and provider-reported region appear only when
-the route is attributable. The public test origin confirms upload HTTP
+Manual proxy measurements do not assert Core protocol or region from
+asynchronous journal notices. Native automatic comparisons report the
+exact measured tunnel protocol and provider-reported region. Upload bytes
+are separated into attempted request-body bytes and completed/accepted
+flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
 
 Smart Optimization is off unless enabled for a location. Set the download
@@ -194,7 +197,11 @@ tunnel, not with a configured multi-tunnel pool, split/direct routing,
 light proxy, packet TUN mode, or explicit target server. It does not
 change the provider's protocol policy, available capacity, or server
 eligibility. The existing scheduler coordinates checks across locations;
-stopped locations are not started by optimization.
+stopped locations are not started by optimization. A canceled automatic
+check retains its diagnostic slot until the native worker and pending channel
+opens finish, or the original service instance exits. A normal stop, edit,
+restart or removal cancels the check without imposing a drain deadline on
+ordinary user connections.
 
 Trusted host-side diagnostic settings (environment of the panel):
 `REGIONHOP_SPEED_ORIGIN` (HTTPS origin, default

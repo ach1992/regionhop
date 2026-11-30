@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"psi-panel/quality"
 	"sort"
 	"strconv"
 	"strings"
@@ -367,8 +368,8 @@ Use the buttons, or these commands:
 /test <i>name</i> — delay and exit IP
 /google <i>name</i> — is Google/Gemini open from its IP
 /remove <i>name</i>
-/download <name> — download throughput
-/upload <name> — upload throughput
+/download <i>name</i> — download throughput
+/upload <i>name</i> — upload throughput
 /regions — region codes
 /backup — send the backup file here`
 
@@ -518,11 +519,23 @@ func (a *app) probeNote(mode, name string) string {
 		ip = " · exit IP <code>" + html.EscapeString(r.IP) + "</code>"
 	}
 	switch {
+	case r.Speed != nil:
+		sp := r.Speed
+		result := "❌ " + html.EscapeString(sp.Error)
+		if r.OK && sp.Mbps != nil {
+			result = fmt.Sprintf("✅ <b>%.2f Mbps</b>", *sp.Mbps)
+		}
+		delivery := fmt.Sprintf("%d/%d B", sp.Bytes, sp.ExpectedBytes)
+		if sp.Direction == quality.Upload {
+			label := "HTTP accepted"
+			if sp.Confirmation == "receipt" {
+				label = "Exact receipt"
+			}
+			delivery = fmt.Sprintf("%s: %s · attempted: %d B", label, delivery, sp.AttemptedBytes)
+		}
+		return fmt.Sprintf("%s · %s · %s · %.0f ms · %d/%d flows", result, html.EscapeString(string(sp.Direction)), delivery, sp.DurationMs, sp.Completed, sp.Flows)
 	case !r.OK:
 		return "❌ " + html.EscapeString(r.Error)
-	case r.Speed != nil && r.Speed.Mbps != nil:
-		sp := r.Speed
-		return fmt.Sprintf("✅ <b>%.2f Mbps</b> · %d B · %.0f ms · %d/%d flows · %s %s", *sp.Mbps, sp.Bytes, sp.DurationMs, sp.Completed, sp.Flows, html.EscapeString(sp.CoreProtocol), html.EscapeString(sp.Region))
 	case mode == "google" && r.Google == "blocked":
 		return "🚫 Google/Gemini is <b>blocked</b> from this IP" + ip + "\n<i>" + html.EscapeString(r.Detail) + "</i>\nTip: 🔄 New IP and test again."
 	case mode == "google":

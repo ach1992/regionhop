@@ -119,8 +119,7 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid mode", 400)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(a.probeLocationContext(r.Context(), mode, id))
+		a.respondProbe(w, r, mode, id)
 		return
 	}
 	if err := a.locationAction(id, action); err != nil {

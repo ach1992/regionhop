@@ -83,6 +83,9 @@ func t(lang, key string) string {
 
 var translations = map[string]map[string]string{
 	"en": {
+		"probe.attempted":      "Attempted",
+		"probe.receipt":        "Exact receipt",
+		"probe.accepted":       "HTTP accepted",
 		"probe.mode.download":  "Download",
 		"probe.mode.upload":    "Upload",
 		"probe.aggregate":      "Concurrent",
@@ -285,6 +288,9 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "Allow restoring public proxies without authentication.",
 	},
 	"fa": {
+		"probe.attempted":      "تلاش برای ارسال",
+		"probe.receipt":        "رسید دقیق مقصد",
+		"probe.accepted":       "پذیرش HTTP",
 		"probe.mode.download":  "دانلود",
 		"probe.mode.upload":    "آپلود",
 		"probe.aggregate":      "همزمان",
@@ -487,6 +493,9 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "اجازهٔ بازیابی پراکسی‌های عمومی بدون احراز هویت.",
 	},
 	"ar": {
+		"probe.attempted":      "محاولة الإرسال",
+		"probe.receipt":        "إيصال دقيق",
+		"probe.accepted":       "قبول HTTP",
 		"probe.mode.download":  "التنزيل",
 		"probe.mode.upload":    "الرفع",
 		"probe.aggregate":      "متزامن",
@@ -689,6 +698,9 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "السماح باستعادة الوكلاء العامين دون مصادقة.",
 	},
 	"ru": {
+		"probe.attempted":      "Попытка отправки",
+		"probe.receipt":        "Точная квитанция",
+		"probe.accepted":       "Принято HTTP",
 		"probe.mode.download":  "Загрузка",
 		"probe.mode.upload":    "Отправка",
 		"probe.aggregate":      "Параллельно",
@@ -891,6 +903,9 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "Разрешить восстановление публичных прокси без аутентификации.",
 	},
 	"zh": {
+		"probe.attempted":      "尝试发送",
+		"probe.receipt":        "精确回执",
+		"probe.accepted":       "HTTP 已接受",
 		"probe.mode.download":  "下载",
 		"probe.mode.upload":    "上传",
 		"probe.aggregate":      "并发",
