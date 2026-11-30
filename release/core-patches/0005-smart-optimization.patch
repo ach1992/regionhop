@@ -144,10 +144,10 @@ index 3aa858e..1416ef1 100644
  		// See comment in RecordClientEvent.
 diff --git a/psiphon/regionhop_smart.go b/psiphon/regionhop_smart.go
 new file mode 100644
-index 0000000..ec33be0
+index 0000000..910aad5
 --- /dev/null
 +++ b/psiphon/regionhop_smart.go
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,728 @@
 +// RegionHop quality optimization uses the native establishment pipeline and
 +// exact authenticated tunnel channels. It never introduces another listener
 +// for user traffic, another profile, or an untunneled fallback.
@@ -196,13 +196,14 @@ index 0000000..ec33be0
 +	Candidate         *quality.Pair       `json:"candidate,omitempty"`
 +	Protocol          string              `json:"protocol,omitempty"`
 +	CandidateProtocol string              `json:"candidate_protocol,omitempty"`
++	Repeated          bool                `json:"repeated,omitempty"`
 +	Unmet             []quality.Direction `json:"unmet_targets,omitempty"`
 +}
 +type regionHopMeasured struct {
 +	request                        *regionHopCheck
 +	initial                        bool
 +	current, candidate             quality.Pair
-+	repeatCurrent, repeatCandidate quality.Pair
++	repeatCurrent, repeatCandidate *quality.Pair
 +	candidateUDP                   bool
 +}
 +
@@ -464,9 +465,15 @@ index 0000000..ec33be0
 +			r.current = baseline
 +			r.candidate = s.measure(ctx, next)
 +			if s.settings.Prefer(r.current, r.candidate) {
-+				r.repeatCurrent = s.measure(ctx, old)
-+				r.repeatCandidate = s.measure(ctx, next)
-+				if s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && ctx.Err() == nil {
++				current := s.measure(ctx, old)
++				r.repeatCurrent = &current
++				// A healthy or invalid incumbent is already sufficient
++				// reason to retain it. Do not spend another bulk sample.
++				if s.settings.Below(current) && ctx.Err() == nil {
++					candidate := s.measure(ctx, next)
++					r.repeatCandidate = &candidate
++				}
++				if r.repeatCandidate != nil && s.settings.Prefer(current, *r.repeatCandidate) && ctx.Err() == nil {
 +					// Do not replace the native SOCKS UDP contract with
 +					// a TCP-only candidate. Probe the exact new carrier
 +					// without touching an existing association or sending
@@ -504,7 +511,12 @@ index 0000000..ec33be0
 +		s.complete()
 +		return
 +	}
-+	if s.ctx.Err() != nil || !s.current() {
++	if s.ctx.Err() != nil {
++		s.history = quality.History{}
++		s.finish(regionHopQualityReport{Outcome: "check canceled; retained"})
++		return
++	}
++	if !s.current() {
 +		s.history = quality.History{}
 +		s.finish(regionHopQualityReport{Outcome: "active route changed"})
 +		return
@@ -538,21 +550,47 @@ index 0000000..ec33be0
 +		s.controller.startEstablishing()
 +		return
 +	}
-+	report.Candidate = &r.candidate
-+	report.CandidateProtocol = regionHopProtocol(s.shadow)
-+	if s.settings.Prefer(r.current, r.candidate) && s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && r.candidateUDP && s.promote(r.request) {
-+		report.Current = &r.repeatCurrent
-+		report.Candidate = &r.repeatCandidate
-+		report.Outcome = "switched new flows to verified same-region tunnel"
-+		report.Unmet = s.settings.Unmet(r.repeatCandidate)
-+		s.history = quality.History{}
-+	} else {
-+		report.Outcome = "no consistently better candidate; retained"
-+		if s.settings.Prefer(r.current, r.candidate) && s.settings.Prefer(r.repeatCurrent, r.repeatCandidate) && !r.candidateUDP {
-+			report.Outcome = "candidate UDP carrier unverified; retained"
-+		}
++	report, preferred := s.comparison(r)
++	if preferred && r.candidateUDP && s.promote(r.request) {
++		s.recordSwitch(&report)
 +	}
 +	s.finish(report)
++}
++
++// Only a committed promotion can report the candidate as the selected
++// route. The previous measurements remain comparison evidence.
++func (s *regionHopSmart) recordSwitch(report *regionHopQualityReport) {
++	report.Outcome = "switched new flows to verified same-region tunnel"
++	report.Unmet = s.settings.Unmet(*report.Candidate)
++	s.history = quality.History{}
++}
++
++// Keep the decision evidence and degradation history aligned. A repeated
++// observation is the latest incumbent evidence even when invalid; a
++// missing repeat candidate means it was not needed, not zero throughput.
++func (s *regionHopSmart) comparison(r regionHopMeasured) (regionHopQualityReport, bool) {
++	report := regionHopQualityReport{
++		Outcome: "no consistently better candidate; retained",
++		Current: &r.current, Candidate: &r.candidate,
++		Protocol:          regionHopProtocol(s.incumbent),
++		CandidateProtocol: regionHopProtocol(s.shadow),
++	}
++	preferred := false
++	if r.repeatCurrent != nil {
++		report.Repeated = true
++		report.Current = r.repeatCurrent
++		report.Candidate = r.repeatCandidate
++		s.history.Observe(s.settings, regionHopRoute(s.incumbent), *r.repeatCurrent)
++		if r.repeatCandidate == nil {
++			report.CandidateProtocol = ""
++		}
++		preferred = s.settings.Prefer(r.current, r.candidate) && r.repeatCandidate != nil && s.settings.Prefer(*r.repeatCurrent, *r.repeatCandidate)
++	}
++	report.Unmet = s.settings.Unmet(*report.Current)
++	if preferred && !r.candidateUDP {
++		report.Outcome = "candidate UDP carrier unverified; retained"
++	}
++	return report, preferred
 +}
 +
 +// Intercept only a requested quality trial. Normal establishment is
@@ -721,7 +759,7 @@ index 0000000..ec33be0
 +	if s.ctx.Err() != nil {
 +		s.history = quality.History{}
 +	}
-+	if report.Current == nil && s.baseline.Valid() {
++	if report.Current == nil && s.baseline.Valid() && s.ctx.Err() == nil && s.current() {
 +		current := s.baseline
 +		report.Current = &current
 +		if s.incumbent != nil {
@@ -840,21 +878,23 @@ index 0000000..ec33be0
 +}
 diff --git a/psiphon/regionhop_smart_test.go b/psiphon/regionhop_smart_test.go
 new file mode 100644
-index 0000000..8f0fd1a
+index 0000000..7e6cf0c
 --- /dev/null
 +++ b/psiphon/regionhop_smart_test.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,193 @@
 +package psiphon
 +
 +import (
 +	"context"
 +	"errors"
 +	"net"
++	"reflect"
 +	"sync"
 +	"testing"
 +	"time"
 +
 +	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 +	quality "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/regionhopquality"
 +)
 +
@@ -866,6 +906,7 @@ index 0000000..8f0fd1a
 +		c, p := net.Pipe()
 +		t.Cleanup(func() { c.Close(); p.Close() })
 +		return &Tunnel{mutex: new(sync.Mutex), config: cfg, isActivated: true,
++			dialParams:               &DialParameters{TunnelProtocol: "SSH", ServerEntry: &protocol.ServerEntry{Region: "AT"}},
 +			conn:                     common.NewBurstMonitoredConn(c, false, 0, 0, 0, 0),
 +			regionHopReporterChanged: make(chan struct{}, 1)}
 +	}
@@ -967,6 +1008,72 @@ index 0000000..8f0fd1a
 +	if s.request != nil || s.finishing != nil || s.workerActive {
 +		t.Fatal("operation not released")
 +	}
++}
++
++func TestRegionHopRepeatComparisonEvidenceAndHistory(t *testing.T) {
++	pair := func(dl, ul float64) quality.Pair {
++		sample := func(m float64) quality.Result {
++			return quality.Result{OK: true, Mbps: &m, Bytes: 100, ExpectedBytes: 100, DurationMs: 10, Flows: 1, Completed: 1}
++		}
++		return quality.Pair{Download: sample(dl), Upload: sample(ul), LatencyMs: 50, Region: "AT"}
++	}
++	pointer := func(p quality.Pair) *quality.Pair { return &p }
++	initial, next := pair(50, 60), pair(100, 60)
++	cases := []struct {
++		name                           string
++		repeatCurrent, repeatCandidate *quality.Pair
++		preferred, switched            bool
++		unmet                          []quality.Direction
++		low                            int
++	}{
++		{"incumbent recovered", pointer(pair(220, 60)), nil, false, false, nil, 0},
++		{"incumbent invalid", pointer(quality.Pair{}), nil, false, false, nil, 0},
++		{"candidate fails repeat", pointer(pair(70, 60)), pointer(pair(71, 60)), false, false, []quality.Direction{quality.Download}, 2},
++		{"candidate invalid repeat", pointer(pair(70, 60)), pointer(quality.Pair{}), false, false, []quality.Direction{quality.Download}, 2},
++		{"consistent improvement still below target", pointer(pair(60, 60)), pointer(pair(180, 60)), true, true, []quality.Direction{quality.Download}, 0},
++		{"consistent improvement meets target", pointer(pair(60, 60)), pointer(pair(220, 60)), true, true, nil, 0},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			s, r, old, _ := regionHopStateFixture(t)
++			route := regionHopRoute(old)
++			s.history.Observe(s.settings, route, initial)
++			if !s.history.Observe(s.settings, route, initial) {
++				t.Fatal("fixture streak")
++			}
++			report, prefer := s.comparison(regionHopMeasured{request: r, current: initial, candidate: next, repeatCurrent: tc.repeatCurrent, repeatCandidate: tc.repeatCandidate, candidateUDP: true})
++			if prefer != tc.preferred || !report.Repeated || report.Current != tc.repeatCurrent || report.Candidate != tc.repeatCandidate {
++				t.Fatalf("comparison evidence %+v prefer=%v", report, prefer)
++			}
++			if tc.switched {
++				if s.commitPromotion(r) == nil {
++					t.Fatal("promotion rejected")
++				}
++				s.recordSwitch(&report)
++			}
++			wantOutcome := "no consistently better candidate; retained"
++			if tc.switched {
++				wantOutcome = "switched new flows to verified same-region tunnel"
++			}
++			if report.Outcome != wantOutcome || !reflect.DeepEqual(report.Unmet, tc.unmet) || s.history.Low != tc.low {
++				t.Fatalf("report=%+v history=%+v", report, s.history)
++			}
++			if tc.low == 0 && !tc.switched && s.history.Observe(s.settings, route, initial) {
++				t.Fatal("recovered/invalid observation did not break streak")
++			}
++			if tc.repeatCandidate == nil && report.CandidateProtocol != "" {
++				t.Fatal("unmeasured repeat candidate protocol reported")
++			}
++		})
++	}
++	t.Run("first comparison not repeated", func(t *testing.T) {
++		s, r, old, _ := regionHopStateFixture(t)
++		s.history.Observe(s.settings, regionHopRoute(old), initial)
++		report, prefer := s.comparison(regionHopMeasured{request: r, current: initial, candidate: pair(51, 60)})
++		if prefer || report.Repeated || report.Candidate == nil || s.history.Low != 1 {
++			t.Fatalf("%+v", report)
++		}
++	})
 +}
 diff --git a/psiphon/regionhop_udp_proxy.go b/psiphon/regionhop_udp_proxy.go
 index 9a03425..661fce6 100644

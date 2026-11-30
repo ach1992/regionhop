@@ -218,6 +218,7 @@ func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 		Current, Candidate *quality.Pair
 		Protocol           string
 		CandidateProtocol  string              `json:"candidate_protocol"`
+		Repeated           bool                `json:"repeated,omitempty"`
 		Unmet              []quality.Direction `json:"unmet_targets,omitempty"`
 	}
 	if json.Unmarshal(body, &report) != nil || report.Outcome == "" {
