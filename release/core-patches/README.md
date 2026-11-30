@@ -20,8 +20,13 @@ are produced from that patched tree.
   managed listeners, and preservation of buffered CONNECT payload. Legacy
   unmanaged HTTP listeners retain upstream behavior.
 
+- `0004-native-socks-udp.patch`: SOCKS5 UDP ASSOCIATE with native udpgw
+  and Packet Tunnel carriers, authenticated peer-scoped associations,
+  provider-side DNS, and UDP/QUIC tests. The IP packet framing uses the
+  existing upstream channel without a client-side TUN or new privilege.
+  Actual provider capability remains deployment-specific.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the
-remaining Location and provider acceptance. This patch does not implement
-UDP ASSOCIATE.
+remaining Location and provider acceptance.

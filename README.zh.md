@@ -280,7 +280,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 ## 安全模型
 
 - 默认仅本机访问。每条线路可显式设置 Allowlist 或 Public Access；无认证的公开访问需要显式确认。
-- SOCKS5 与 HTTP 转发 TCP；本版本未实现或验证地区代理的 UDP、DNS-over-UDP 和 QUIC 转发。
+- SOCKS5 支持 TCP 及 UDP ASSOCIATE（包括 DNS 和 QUIC），通过可用的 Psiphon 原生 UDP 通道转发；若服务器不支持 UDP，TCP 仍可使用。HTTP 仅转发 TCP。[配置及传输限制](README.md#socks5-udp-dns-and-quic)。
 - IPv4/IPv6 防火墙规则只管理相应端口，不绕过主机防火墙策略。诊断在发送代理凭据前验证服务和连接的归属。
 - SOCKS5/HTTP 凭据本身不提供传输加密。远程连接建议使用可信网络、白名单和认证。含凭据的配置和备份必须作为秘密妥善保管。
 - 面板以非特权用户 `psipanel` 运行，只能通过严格限定的 sudoers 执行指定管理操作。远程访问面板时请使用 HTTPS 或 SSH 隧道。

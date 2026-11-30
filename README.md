@@ -27,6 +27,7 @@ Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). Se
 - [Install](#install)
 - [Before you add a location](#before-you-add-a-location)
 - [Using it](#using-it)
+- [SOCKS5 UDP, DNS and QUIC](#socks5-udp-dns-and-quic)
 - [Available regions](#available-regions)
 - [Exit region](#exit-region)
 - [Upstream](#upstream)
@@ -44,7 +45,7 @@ Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). Se
 
 regionhop runs several [`psiphon-tunnel-core`](https://github.com/psiphon-labs/psiphon-tunnel-core)
 instances on one server, each configured to exit through a different Psiphon
-region. Each instance exposes SOCKS5, HTTP CONNECT/forward proxy, or both.
+region. Each instance exposes SOCKS5 (TCP and conditional UDP), HTTP CONNECT/forward proxy (TCP), or both.
 Local-only is the default; allowlisted or public access is explicit. A small Go web panel
 lets you add, remove, start/stop, and watch logs for each region and see
 which one is actually connected; the same actions are available over SSH via
@@ -52,6 +53,7 @@ a `psictl` command.
 
 - ⚡ **No Go install, one download** — the installer fetches one prebuilt file with everything already compiled (on `amd64`/`arm64`/`armv7`); nothing is built on your server, which matters a lot on slow or restricted networks where downloading a whole toolchain and compiling from source is the step most likely to fail
 - 🌍 **Multiple regions, one server** — spin up as many location tunnels as you want, each isolated in its own systemd unit
+- **Native UDP** — SOCKS5 UDP ASSOCIATE over the selected location’s upstream udpgw or Packet Tunnel when available; DNS and QUIC use the same datagram path, without an additional local TUN device or service
 - 🔒 **Access policy** — local-only by default, explicit IP/CIDR allowlists or public access, optional shared authentication, native listener enforcement and per-port IPv4/IPv6 firewall rules
 - 🖥 **Web panel** — bcrypt-hashed password, signed session cookies, login-attempt lockout, random listen port chosen at install time
 - 📡 **Real connection status** — the dashboard shows *connecting* vs. *active* based on the tunnel's own notices, plus the exit region and flag once it lands
@@ -163,6 +165,54 @@ Open the panel URL printed at the end of setup, sign in, and:
    location again, up to a "give up after N tries" limit (default 5, so a
    check that can never pass can't loop forever), then moves on to the next
    location. Outcomes are logged (`psictl panel-logs`).
+
+## SOCKS5 UDP, DNS and QUIC
+
+SOCKS5 includes UDP ASSOCIATE on the maintained Core. It is enabled by default
+on IP-based SOCKS listeners; no provider or country allowlist is built in.
+HTTP CONNECT/forward proxies remain TCP-only.
+
+The Core attempts to open the native upstream udpgw channel, then the native
+Packet Tunnel if the first channel cannot be opened. Both carry traffic through
+the selected location's authenticated Psiphon connection, never through a direct
+local UDP socket or host DNS fallback. If neither channel opens, UDP ASSOCIATE
+fails without stopping the TCP listener. An accepted channel alone does not prove
+that a particular destination or UDP port is permitted or reachable. The Core
+logs the selected carrier and its first actual datagram response. A dropped
+carrier closes its UDP associations; a new association can open a fresh carrier.
+
+For deployments that need an explicit choice, the existing **Psiphon config**
+JSON accepts these optional Core settings:
+
+| Setting | Values |
+|---|---|
+| `RegionHopUDPTransport` | `auto` (default), `udpgw`, `packet`, `disabled` |
+| `RegionHopUDPGatewayAddress` | The provider's udpgw interception endpoint; upstream generated configs default to `127.0.0.1:7300` |
+
+Existing SOCKS location configuration and TCP access policy are retained.
+After upgrading the Core, restart a running location to use the new capability.
+The UDP relay address/port is negotiated per SOCKS5 association; clients must
+honor the returned endpoint and keep the authenticated TCP control connection
+open. The relay binds to the TCP connection's local address, accepts UDP only
+from that control peer's IP and bound source port, and closes with the
+association. A remote client must be able to reach the negotiated UDP relay
+port under the host's firewall policy. RegionHop does not open a blanket UDP
+port range or override the host firewall. Use a trusted network, especially for
+clients behind a shared NAT: ordinary SOCKS5 datagrams are not individually
+cryptographically authenticated.
+
+Domain destinations use provider-side DNS through the carrier; explicitly
+addressed UDP DNS traffic goes to its requested destination. QUIC datagrams
+can transit this path, but the underlying Psiphon carrier may use a reliable
+stream, so native QUIC transport performance is not implied. Upstream udpgw
+has a 32768-byte datagram payload limit; the pinned Packet Tunnel uses a
+1500-byte IP MTU (1472-byte IPv4 / 1452-byte IPv6 UDP payloads with standard
+headers). Fragmented SOCKS5 messages are not supported. These are transport
+constraints, not RegionHop country, destination-port or user quotas.
+
+The isolated tests exercise actual UDP echo/DNS and QUIC streams. Actual
+provider policy, server capability and destination reachability remain separate
+deployment qualifications.
 
 ## Available regions
 
@@ -461,8 +511,9 @@ On the server, everything lives under `/opt/psi-panel/`:
 
 - Native managed listeners enforce local-only, allowlist or public policy;
   managed HTTP rejects direct URL relay and uses the same access/authentication
-  policy as SOCKS5. Both protocols relay TCP; UDP ASSOCIATE and native regional
-  UDP/QUIC are not claimed. An existing unmanaged local HTTP configuration
+  policy as SOCKS5. SOCKS5 UDP ASSOCIATE inherits the authenticated control
+  connection’s access policy; see [UDP forwarding](#socks5-udp-dns-and-quic).
+  An existing unmanaged local HTTP configuration
   is retained on upgrade, unrelated edits, CLI inspection and backup/restore.
   An explicit managed protocol selection (or changed access/authentication
   policy) can replace it. Backup format 3 records the effective legacy HTTP
