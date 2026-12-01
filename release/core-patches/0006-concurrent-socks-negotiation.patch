@@ -1,0 +1,281 @@
+diff --git a/psiphon/regionhop_socks_concurrency_test.go b/psiphon/regionhop_socks_concurrency_test.go
+new file mode 100644
+index 0000000..9a7c9f3
+--- /dev/null
++++ b/psiphon/regionhop_socks_concurrency_test.go
+@@ -0,0 +1,100 @@
++//go:build linux || darwin || android
++
++package psiphon
++
++import (
++	"context"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	xproxy "golang.org/x/net/proxy"
++)
++
++// A client awaiting its next SOCKS negotiation message must not hold up
++// another legitimate connection, and shutdown must interrupt pending negotiations.
++func TestRegionHopSocksConcurrentNegotiation(t *testing.T) {
++	for _, authenticated := range []bool{false, true} {
++		name := "legacy"
++		config := &Config{}
++		method := byte(0)
++		var auth *xproxy.Auth
++		if authenticated {
++			name = "authenticated"
++			config.RegionHopSocksUsername = "fixture-user"
++			config.RegionHopSocksPassword = "fixture-pass"
++			auth = &xproxy.Auth{User: config.RegionHopSocksUsername, Password: config.RegionHopSocksPassword}
++			method = 2
++		}
++		t.Run(name, func(t *testing.T) {
++			origin := startEchoOrigin(t)
++			server, err := NewSocksProxy(config, &directTunneler{}, "127.0.0.1")
++			if err != nil {
++				t.Fatal(err)
++			}
++			var closeOnce sync.Once
++			closeServer := func() { closeOnce.Do(server.Close) }
++			defer closeServer()
++			address := server.listener.Addr().String()
++			pending, err := net.DialTimeout("tcp", address, 2*time.Second)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer pending.Close()
++			if err := pending.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := pending.Write([]byte{5, 1, method}); err != nil {
++				t.Fatal(err)
++			}
++			var reply [2]byte
++			if _, err := io.ReadFull(pending, reply[:]); err != nil || reply != [2]byte{5, method} {
++				t.Fatalf("pending negotiation response %v: %v", reply, err)
++			}
++
++			// The first client is still waiting to finish its negotiation.
++			// A second client should be able to complete and relay data.
++			dialer, err := xproxy.SOCKS5("tcp", address, auth, &net.Dialer{})
++			if err != nil {
++				t.Fatal(err)
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			defer cancel()
++			conn, err := dialer.(xproxy.ContextDialer).DialContext(ctx, "tcp", origin)
++			if err != nil {
++				t.Fatalf("independent negotiation blocked: %v", err)
++			}
++			defer conn.Close()
++			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := conn.Write([]byte("echo")); err != nil {
++				t.Fatal(err)
++			}
++			var buf [4]byte
++			if _, err := io.ReadFull(conn, buf[:]); err != nil || string(buf[:]) != "echo" {
++				t.Fatalf("relay failed: %q: %v", buf, err)
++			}
++
++			done := make(chan struct{})
++			go func() { closeServer(); close(done) }()
++			select {
++			case <-done:
++			case <-time.After(2 * time.Second):
++				pending.Close()
++				<-done
++				t.Fatal("shutdown waited for pending negotiation")
++			}
++			if err := pending.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			if n, err := pending.Read(reply[:]); n != 0 || err == nil {
++				t.Fatalf("pending connection remains open: %d %v", n, err)
++			} else if e, ok := err.(net.Error); ok && e.Timeout() {
++				t.Fatalf("pending connection was not interrupted: %v", err)
++			}
++		})
++	}
++}
+diff --git a/psiphon/socksProxy.go b/psiphon/socksProxy.go
+index 822570b..eb34725 100644
+--- a/psiphon/socksProxy.go
++++ b/psiphon/socksProxy.go
+@@ -120,25 +120,19 @@ func NewSocksProxy(
+ 	return proxy, nil
+ }
+ 
+-// Close terminates the listener and waits for the accept loop
+-// goroutine to complete.
++// Close terminates the listener, interrupts all accepted connections and
++// waits for the accept loop and pending SOCKS negotiations to complete.
+ func (proxy *SocksProxy) Close() {
+ 	close(proxy.stopListeningBroadcast)
+ 	proxy.listener.Close()
+-	proxy.serveWaitGroup.Wait()
+ 	proxy.openConns.CloseAll()
++	proxy.serveWaitGroup.Wait()
+ 	if proxy.udp != nil {
+ 		proxy.udp.Close()
+ 	}
+ }
+ 
+ func (proxy *SocksProxy) socksConnectionHandler(localConn *socks.SocksConn) (err error) {
+-	defer localConn.Close()
+-	defer proxy.openConns.Remove(localConn)
+-
+-	if !proxy.openConns.Add(localConn) {
+-		return nil
+-	}
+ 	if localConn.Req.Command == socks.SocksCmdUDPAssociate {
+ 		if proxy.udp == nil {
+ 			return localConn.RejectReason(socks.SocksRepCommandNotSupported)
+@@ -182,7 +176,7 @@ func (proxy *SocksProxy) serve() {
+ loop:
+ 	for {
+ 		// Note: will be interrupted by listener.Close() call made by proxy.Close()
+-		socksConnection, err := proxy.listener.AcceptSocks()
++		socksConnection, err := proxy.listener.AcceptSocksTransport()
+ 		// Can't check for the exact error that Close() will cause in Accept(),
+ 		// (see: https://code.google.com/p/go/issues/detail?id=4373). So using an
+ 		// explicit stop signal to stop gracefully.
+@@ -204,12 +198,38 @@ loop:
+ 			proxy.tunneler.SignalComponentFailure()
+ 			break loop
+ 		}
+-		go func() {
+-			err := proxy.socksConnectionHandler(socksConnection)
+-			if err != nil {
+-				NoticeLocalProxyError(_SOCKS_PROXY_TYPE, errors.Trace(err))
+-			}
+-		}()
++		// Register accepted sockets before negotiation so Close can
++		// interrupt them, including clients still exchanging credentials.
++		if !proxy.openConns.Add(socksConnection) {
++			socksConnection.Close()
++			break loop
++		}
++		proxy.serveWaitGroup.Add(1)
++		go proxy.serveConnection(socksConnection)
+ 	}
+ 	NoticeInfo("SOCKS proxy stopped")
+ }
++
++// serveConnection negotiates independently of the listener and other clients.
++// Only negotiation is part of the serve wait group; established relays retain
++// the existing connection tracking and tunnel lifetime.
++func (proxy *SocksProxy) serveConnection(conn *socks.SocksConn) {
++	defer conn.Close()
++	defer proxy.openConns.Remove(conn)
++
++	err := proxy.listener.NegotiateSocks(conn)
++	proxy.serveWaitGroup.Done()
++
++	select {
++	case <-proxy.stopListeningBroadcast:
++		return
++	default:
++	}
++	if err != nil {
++		NoticeWarning("SOCKS proxy negotiation error: %s", err)
++		return
++	}
++	if err := proxy.socksConnectionHandler(conn); err != nil {
++		NoticeLocalProxyError(_SOCKS_PROXY_TYPE, errors.Trace(err))
++	}
++}
+diff --git a/vendor/github.com/Psiphon-Labs/goptlib/socks.go b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+index 5d794bd..bd2d8fd 100644
+--- a/vendor/github.com/Psiphon-Labs/goptlib/socks.go
++++ b/vendor/github.com/Psiphon-Labs/goptlib/socks.go
+@@ -218,6 +218,21 @@ func (ln *SocksListener) Accept() (net.Conn, error) {
+ // 		go handleConn(conn)
+ // 	}
+ func (ln *SocksListener) AcceptSocks() (*SocksConn, error) {
++	conn, err := ln.AcceptSocksTransport()
++	if err != nil {
++		return nil, err
++	}
++	if err := ln.NegotiateSocks(conn); err != nil {
++		return nil, err
++	}
++	return conn, nil
++}
++
++// AcceptSocksTransport accepts the transport, applies peer access policy and
++// starts the existing negotiation deadline without waiting for a SOCKS request.
++// The caller owns the returned connection and must successfully NegotiateSocks
++// before using its request.
++func (ln *SocksListener) AcceptSocksTransport() (*SocksConn, error) {
+ 	c, err := ln.Listener.Accept()
+ 	if err != nil {
+ 		return nil, err
+@@ -236,46 +251,50 @@ func (ln *SocksListener) AcceptSocks() (*SocksConn, error) {
+ 		return nil, err
+ 	}
+ 
++	return conn, nil
++}
++
++// NegotiateSocks completes the request on a connection returned by
++// AcceptSocksTransport. It closes the connection on error and clears the
++// negotiation deadline on success. Each connection is negotiated once.
++func (ln *SocksListener) NegotiateSocks(conn *SocksConn) error {
+ 	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+ 
+ 	// Determine which SOCKS version the client is using and branch on it.
+ 	if version, err := socksPeekByte(rw.Reader); err != nil {
+ 		conn.Close()
+ 		err = newTemporaryNetError("AcceptSocks: socksPeekByte() failed: %s", err.Error())
+-		return nil, err
++		return err
+ 	} else if version == socks4Version {
+ 		conn.socksVersion = socks4Version
+ 		if ln.VerifyCredentials != nil {
+ 			_ = conn.Reject()
+ 			conn.Close()
+-			return nil, newTemporaryNetError("SOCKS5 authentication required")
++			return newTemporaryNetError("SOCKS5 authentication required")
+ 		}
+ 		conn.Req, err = readSocks4aConnect(rw.Reader)
+ 		if err != nil {
+ 			conn.Close()
+-			return nil, err
++			return err
+ 		}
+ 	} else if version == socks5Version {
+ 		conn.socksVersion = socks5Version
+ 		conn.Req, err = socks5Handshake(rw, ln.VerifyCredentials, ln.AllowUDPAssociate)
+ 		if err != nil {
+ 			conn.Close()
+-			return nil, err
++			return err
+ 		}
+ 	} else {
+ 		conn.Close()
+ 		err = newTemporaryNetError("AcceptSocks: Illegal SOCKS version: 0x%02x", version)
+-		return nil, err
++		return err
+ 	}
+ 
+-	err = conn.SetDeadline(time.Time{})
+-	if err != nil {
++	if err := conn.SetDeadline(time.Time{}); err != nil {
+ 		conn.Close()
+-		err = newTemporaryNetError("AcceptSocks: conn.SetDeadline() #2 failed: %s", err.Error())
+-		return nil, err
+-
++		return newTemporaryNetError("AcceptSocks: conn.SetDeadline() #2 failed: %s", err.Error())
+ 	}
+-	return conn, nil
++	return nil
+ }
+ 
+ // Returns "socks5", suitable to be included in a call to Cmethod.
