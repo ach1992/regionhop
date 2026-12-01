@@ -18,12 +18,13 @@ type locationForm struct {
 	SocksPortMode, HTTPPortMode, SocksPortValue, HTTPPortValue                              string
 	SmartDownloadValue, SmartUploadValue, SmartIntervalValue                                string
 	SSHChannelWindowValue                                                                   string
+	SSHChannelWindowMax                                                                     int
 	Regions                                                                                 []regionOpt
 	Interfaces                                                                              []string
 }
 
 func locationFormFor(t Tunnel, editing bool) locationForm {
-	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region,
+	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize,
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}

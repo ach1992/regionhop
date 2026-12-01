@@ -524,8 +524,8 @@ for an allowlist, and optionally `listen_interface`, `auth_required`,
 protocols. To set the optional native channel window, include
 `"ssh_channel_window_size":8` inside `location`. Omit the field to inherit on
 create or preserve its existing setting on edit; send `0` to restore inheritance.
-The value is included in exported Location settings and backups when set. A blank password on an authenticated edit retains the current
-password. Public access without authentication additionally requires
+The value is included in exported Location settings and backups when set. A
+blank password on an authenticated edit retains the current password. Public access without authentication additionally requires
 `"confirm_public":true` at the top level. Keep input JSON containing secrets
 private. The control socket is available only to its service account/root;
 offline start/stop/restart remains available to root when the panel is stopped.

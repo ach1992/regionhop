@@ -637,18 +637,47 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   .set-head, .set-body, .set-foot { padding-inline: 1rem; }
 }
 
-/* Location settings follow the existing card and field design. */
-.location-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:.8rem; align-items:start; }
-.location-fieldset { border:1px solid var(--border); border-radius:var(--radius); margin:1rem 0; padding:1rem; min-width:0; }
-.location-fieldset legend { padding:0 .35rem; color:var(--text-muted); font-weight:600; }
-.location-grid .field { margin:0; min-width:0; }
+/* Shared Add/Edit layout; keep all conditional fields in the same form. */
+.location-form { display:grid; gap:1.1rem; }
+.location-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; align-items:start; }
+.location-identity:has([data-when="custom"]:not([hidden])) { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.location-fieldset { border:0; margin:0; padding:0; min-width:0; }
+.location-fieldset legend { padding:0; margin-bottom:.6rem; color:var(--text); font-size:.9rem; font-weight:600; }
+.location-form .field { margin:0; min-width:0; }
+.location-form .field > .note { display:block; margin-top:.3rem; overflow-wrap:anywhere; }
 .location-full { grid-column:1/-1; }
+.location-band { border-top:1px solid var(--border); padding-top:1rem; min-width:0; }
+.location-split { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.3rem; align-items:start; }
+.location-split > .location-fieldset + .location-fieldset { border-inline-start:1px solid var(--border); padding-inline-start:1.3rem; }
 .location-check { text-transform:none; letter-spacing:normal; display:flex; gap:.55rem; align-items:flex-start; margin:.25rem 0 .65rem; color:var(--text); }
+.location-form .location-check { margin:0 0 .55rem; font-size:.86rem; line-height:1.5; overflow-wrap:anywhere; }
 .location-check input { width:auto; margin-top:.25rem; flex-shrink:0; }
-
-.location-public-warning { border-inline-start:3px solid var(--warn); padding:.55rem .8rem; color:var(--warn); }
+.location-form .location-check input { margin-top:.2rem; }
+.location-protocol { min-width:0; border:1px solid var(--border); border-radius:var(--radius); padding:.7rem .85rem; }
+.location-protocol .location-check { font-weight:600; margin:0; }
+.location-ports { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); gap:.65rem; margin-top:.65rem; }
+.location-ports:has([hidden]) { grid-template-columns:minmax(0,1fr); }
+.location-allowlist:not([hidden]) { margin-top:.65rem; }
+.location-public-warning { border-inline-start:3px solid var(--warn); padding:.55rem .7rem; color:var(--warn); margin-top:.6rem; }
+.location-public-warning .location-check { color:var(--warn); margin:0; }
 .location-form textarea { min-height:4rem; }
-
+.location-form .card-sub { margin-top:.5rem; overflow-wrap:anywhere; }
+.location-form .more { margin-top:.25rem; }
+.location-form .more summary { color:var(--text); font-size:.85rem; line-height:1.6; overflow-wrap:anywhere; }
+.location-summary-state { color:var(--text-muted); font-size:.78rem; font-weight:400; margin-inline-start:.4rem; }
+.location-details, .smart-options > .location-grid { margin-top:.65rem; }
+.location-smart-inputs { grid-template-columns:repeat(3,minmax(0,1fr)); }
+@media (max-width:900px) {
+  .location-split { grid-template-columns:minmax(0,1fr); gap:.9rem; }
+  .location-split > .location-fieldset + .location-fieldset { border-inline-start:0; padding-inline-start:0; }
+  .location-split > .location-fieldset + .location-fieldset::before { content:""; display:block; height:1px; background:var(--border); margin-bottom:.65rem; }
+}
+@media (max-width:640px) {
+  .location-form { gap:.85rem; }
+  .location-grid, .location-identity:has([data-when="custom"]:not([hidden])), .location-smart-inputs { grid-template-columns:minmax(0,1fr); }
+  .location-ports { grid-template-columns:minmax(0,1fr) minmax(0,.7fr); }
+  .location-ports:has([hidden]) { grid-template-columns:minmax(0,1fr); }
+}
 
 /* Operator dashboard: keep one native table; on narrow screens all cells
    remain available in a stacked, labelled row instead of hiding endpoints. */
@@ -659,11 +688,9 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .add-location > summary::-webkit-details-marker { display: none; }
 .disclosure-mark::before { content: "+"; font-size: 1.15em; }
 .add-location[open] .disclosure-mark::before { content: "−"; }
-.add-location-card { max-width: 920px; margin: 0.75rem 0 0; }
-.location-main { max-width: 920px; }
-.location-form > .actions { padding-top: 0.25rem; }
-.smart-options { margin-top: 0.35rem; }
-.smart-options > .location-grid { margin-top: 0.75rem; }
+.add-location-card { margin: 0.75rem 0 0; }
+.location-main { max-width: 1280px; }
+.location-form > .actions { padding-top:1rem; border-top:1px solid var(--border); gap:.65rem; }
 .location-check input { accent-color: var(--accent); }
 .probe-aggregate { margin: 0; align-items: center; white-space: nowrap; }
 .probe-aggregate input { margin-top: 0; }
