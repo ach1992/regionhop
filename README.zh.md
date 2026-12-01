@@ -40,7 +40,7 @@ Web 面板 + SSH 命令行。原生 SOCKS5 和 HTTP，默认仅本机可访问�
 
 regionhop 在一台服务器上运行多个
 [`psiphon-tunnel-core`](https://github.com/psiphon-labs/psiphon-tunnel-core)
-实例，每个实例配置为从不同的 Psiphon 地区出口。每个实例支持 SOCKS5、HTTP
+实例，每个实例配置为从不同的 Psiphon 地区出口。每个实例支持 SOCKS5（TCP 及上游支持时的 UDP）、HTTP
 或两者。默认仅本机访问，Allowlist 和 Public Access 需显式设置。一个
 用 Go 编写的轻量 Web 面板可以添加、删除、启动/停止各条线路、查看日志，
 并实时查看哪条线路真正连接成功；同样的操作也可以通过 SSH 用 `psictl`
@@ -52,7 +52,7 @@ regionhop 在一台服务器上运行多个
 - 📡 **真实连接状态** — 面板依据隧道自身发出的通知区分 *connecting*（连接中）与 *active*（已连接），连接成功后还会显示出口地区和对应国旗
 - 🔀 **上游代理** — 在本机网络屏蔽 Psiphon 的服务器上，让所有隧道先经过 SOCKS/HTTP 代理或 V2Ray 链接（VLESS/VMess/Trojan/Shadowsocks，由内置的 Xray 运行）——见 [Upstream](#upstream)
 - 🤖 **Telegram 机器人** — 用按钮在 Telegram 里管理面板：添加线路、重启、测试、删除、获取备份
-- ⌨️ **SSH 端控制** — 喜欢命令行的话可以用 `psictl list|start|stop|restart|logs`
+- ⌨️ **SSH 端控制** — 喜欢命令行的话可以用 `psictl list|locations|show|add|edit|start|stop|restart|remove|test|logs`
 - ⚙️ **完全基于 systemd** — 每条隧道以及面板本身都是普通的 systemd 服务：`systemctl status`、`journalctl`、失败自动重启,一应俱全
 - 🔄 **自我更新** — 一条命令即可拉取最新版本并重启面板；有新版本时面板会自动提示
 
@@ -108,10 +108,14 @@ Psiphon 需要一份由 [Psiphon Inc.](https://psiphon.ca) 作为注册合作伙
 
 打开安装结束时打印出的面板地址，登录后：
 
-1. **Psiphon config**（右上角）——粘贴一次你的部署配置
-2. **Add location** ——选择名称、地区、SOCKS5 和/或 HTTP、自动或手动端口、访问策略和可选认证
+1. **Settings → Psiphon config**——粘贴一次你的部署配置
+2. 展开默认折叠的 **Add location** ——选择名称、地区、SOCKS5 和/或 HTTP、自动或手动端口、访问策略和可选认证
 3. 观察状态徽标从 **connecting** 变为 **active**，Flag 一列会显示 Psiphon 实际落地的地区
 4. 按需进行 **Edit** / **Restart** / **Stop** / **Remove** / **Logs** 操作。修改显示名称不会改变服务标识及数据。
+
+在 **Settings** 中展开所需设置区块。窄屏仍显示线路的地区、代理地址及操作。
+
+**测速与智能优化：** 选择 Download 或 Upload，需要时开启 Concurrent。传输失败不会被当作零速率。在 Add/Edit location 中启用 Smart Optimization，分别设置下载与上传目标及检查间隔后保存。该功能默认关闭，目标并非限速；同地区切换服务器可能改变出口 IP。实际速度和服务商支持不作保证。详见[测速与智能优化](README.md#throughput-diagnostics-and-smart-optimization)及 [UDP/DNS/QUIC](README.md#socks5-udp-dns-and-quic)。
 
 ## 可用地区
 
@@ -182,7 +186,7 @@ Psiphon 只能指定出口国家，不能指定具体城市。
 
 ## Upstream
 
-如果服务器自身的网络屏蔽或限速 Psiphon，可以在面板的 **Psiphon config** 页面设置上游。设置后每条线路都会先经过它再连接 Psiphon，正在运行的线路会被重启以应用变更：
+如果服务器自身的网络屏蔽或限速 Psiphon，可以在 **Settings → Upstream** 中设置上游。设置后每条线路都会先经过它再连接 Psiphon，正在运行的线路会被重启以应用变更：
 
 - **SOCKS / HTTP 代理** — 形如 `socks5://127.0.0.1:1080` 或 `http://user:pass@host:3128` 的地址（交给 Psiphon 自带的 `UpstreamProxyUrl`）。
 - **V2Ray** — 粘贴 `vless://`、`vmess://`、`trojan://` 或 `ss://` 链接，或 Xray 出站 JSON。regionhop 用内置的 Xray（`regionhop-upstream.service`）运行它，SOCKS 入口仅监听 `127.0.0.1:18999`，并在应用前用 `xray run -test` 检查配置。
@@ -229,6 +233,7 @@ psictl list                 # 列出所有线路对应的 systemd 服务
 psictl start de-1           # 启用并启动某条线路
 psictl stop de-1
 psictl restart de-1
+psictl test de-1 download   # 测量下载速度，也支持 upload 和 aggregate
 psictl logs de-1            # 最近 200 行日志
 psictl panel-url             # 再次显示面板地址（需 root 权限）
 psictl panel-restart
@@ -239,7 +244,7 @@ psictl update                # 将已安装版本更新到最新的已验证发�
 
 ## 更新
 
-面板上的 **Check for updates** 和 **Update now** 可用于检查及安装新版本。Update now 通过严格限定的 NOPASSWD `sudoers` 规则运行固定的、归 root 所有的更新脚本，而非开放 shell。
+面板每小时检查新发布版本，有更新时显示 **Update now**。即时检查可运行 `psictl check-update`。Update now 通过严格限定的 NOPASSWD `sudoers` 规则运行固定的、归 root 所有的更新脚本，而非开放 shell。
 
 通过 SSH 更新：
 
