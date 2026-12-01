@@ -17,6 +17,7 @@ type locationForm struct {
 	Socks, HTTP, Auth, HasPassword                                                          bool
 	SocksPortMode, HTTPPortMode, SocksPortValue, HTTPPortValue                              string
 	SmartDownloadValue, SmartUploadValue, SmartIntervalValue                                string
+	SSHChannelWindowValue                                                                   string
 	Regions                                                                                 []regionOpt
 	Interfaces                                                                              []string
 }
@@ -26,6 +27,9 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}
+	if t.SSHChannelWindowSize != nil && *t.SSHChannelWindowSize != 0 {
+		f.SSHChannelWindowValue = strconv.Itoa(*t.SSHChannelWindowSize)
+	}
 	if t.SocksPort != 0 {
 		f.SocksPortMode, f.SocksPortValue = "manual", strconv.Itoa(t.SocksPort)
 	}
@@ -92,6 +96,9 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 	}
 	f.SocksPortMode, f.SocksPortValue = get("socks_port_mode"), get("socks_port")
 	f.HTTPPortMode, f.HTTPPortValue = get("http_port_mode"), get("http_port")
+	if r.PostForm.Has("ssh_channel_window_size") {
+		f.SSHChannelWindowValue = get("ssh_channel_window_size")
+	}
 	f.Smart.Enabled = get("smart_enabled") == "on"
 	f.SmartDownloadValue, f.SmartUploadValue, f.SmartIntervalValue = get("smart_download"), get("smart_upload"), get("smart_interval")
 	return f
@@ -106,6 +113,19 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 		Access: r.PostForm.Get("network_access"), AuthRequired: r.PostForm.Get("require_auth") == "on",
 		SocksUsername: r.PostForm.Get("username"), SocksPassword: r.PostForm.Get("password"),
 		Protocols: append([]string{}, r.PostForm["protocol"]...)}
+	// Older form submissions omit this field; an explicitly blank field
+	// restores inheritance, rather than accidentally retaining the override.
+	if r.PostForm.Has("ssh_channel_window_size") {
+		size := 0
+		if raw := strings.TrimSpace(r.PostForm.Get("ssh_channel_window_size")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 || v > maxSSHChannelWindowSize {
+				return t, fmt.Errorf("SSH channel window must be 1–%d packets, or inherit (0)", maxSSHChannelWindowSize)
+			}
+			size = v
+		}
+		t.SSHChannelWindowSize = &size
+	}
 	if r.PostForm.Get("smart_present") == "1" {
 		settings := quality.Settings{Enabled: r.PostForm.Get("smart_enabled") == "on"}
 		t.Smart = &settings
@@ -230,6 +250,9 @@ func (a *app) handleEdit(w http.ResponseWriter, r *http.Request, id string) {
 			// The existing password is never serialized to the view.
 			input.Name = id
 			input.SocksPassword = old.SocksPassword
+			if !r.PostForm.Has("ssh_channel_window_size") {
+				input.SSHChannelWindowSize = old.SSHChannelWindowSize
+			}
 			a.renderLocationForm(w, r, input, true, code, err.Error())
 			return
 		}
