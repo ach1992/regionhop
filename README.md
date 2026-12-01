@@ -184,6 +184,12 @@ are separated into attempted request-body bytes and completed/accepted
 flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
 
+The maintained SOCKS listener negotiates accepted connections concurrently,
+so a slow client negotiation does not delay the next client. This improves
+connection establishment on high-latency paths; it does not guarantee a
+higher sustained transfer rate. Authentication, access policy and existing
+negotiation timeout remain unchanged. No tuning change is required.
+
 In **Add location** or **Edit**, open **Advanced tuning → SSH channel window**
 to optionally override the imported Psiphon `SSHChannelWindowSize` for that
 location only. Leave the field blank or enter 0 to restore inheritance. The unit is a maximum-sized
