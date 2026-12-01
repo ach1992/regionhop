@@ -250,7 +250,7 @@
                 <label class="check"><input type="radio" name="ar_scope" value="selected" {{if .ArSelected}}checked{{end}}> <span>{{t .Lang "autorestart.scope.selected"}}</span></label>
                 <div class="loc-grid" id="ar-names">
                   {{range .AutoRestartLocations}}
-                  <label class="check"><input type="checkbox" name="ar_name" value="{{.Name}}" {{if .Checked}}checked{{end}}> <span><span class="mono">{{.Name}}</span> <span class="muted">{{.Region}}</span></span></label>
+                  <label class="check"><input type="checkbox" name="ar_name" value="{{.Name}}" {{if .Checked}}checked{{end}}> <span><bdi class="mono" dir="ltr">{{.Name}}</bdi> <bdi class="muted">{{.Region}}</bdi></span></label>
                   {{else}}
                   <span class="hint" style="margin:0">{{t $.Lang "autorestart.nolocations"}}</span>
                   {{end}}
@@ -333,81 +333,134 @@
     });
   })();
 
-  // Upstream: show only the field the chosen mode needs; Test tries the form's current values.
+  // One result slot per settings section. A draft-dependent result belongs
+  // to the submitted form, not to whatever the operator is editing later.
+  // Saved-settings operations (3x-ui Sync) do not depend on the draft.
+  function settingsRequests(form, out) {
+    var latest = null;
+    function snapshot() { return new URLSearchParams(new FormData(form)).toString(); }
+    function invalidateDraft() {
+      if (latest && latest.draftBound) {
+        latest = null;
+        out.textContent = "";
+        out.className = "test-result";
+      }
+    }
+    form.addEventListener("input", invalidateDraft);
+    form.addEventListener("change", invalidateDraft);
+    return function run(btn, path, options) {
+      if (btn.disabled) return;
+      var request = {draftBound: options.draftBound};
+      var draft = request.draftBound ? snapshot() : null;
+      latest = request;
+      function current() {
+        if (latest !== request) return false;
+        // Also catch autofill or script-driven changes without an input event.
+        if (request.draftBound && snapshot() !== draft) {
+          invalidateDraft();
+          return false;
+        }
+        return true;
+      }
+      function failure(res) {
+        if (!current()) return;
+        out.className = "test-result err";
+        out.textContent = "✕ " + options.failure(res);
+      }
+      btn.disabled = true;
+      out.className = "test-result";
+      out.textContent = options.working;
+      fetch(path, {method: "POST", body: options.body || null, credentials: "same-origin"})
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (!current()) return;
+          if (!res.ok) { failure(res); return; }
+          out.className = "test-result ok";
+          out.textContent = "✓ " + options.success(res);
+        })
+        .catch(function () { failure({}); })
+        .finally(function () {
+          btn.disabled = false;
+          if (options.finished) options.finished();
+        });
+    };
+  }
+
+  // Upstream: the server already serializes tests. Keep its Test button busy
+  // until completion, even if the mode changes; ordinary editing stays free.
   (function () {
     var mode = $("upstream-mode"), proxyF = $("upstream-proxy-field"), v2F = $("upstream-v2ray-field");
-    var btn = $("upstream-test-btn"), out = $("upstream-test-result");
+    var form = $("upstream-form"), btn = $("upstream-test-btn");
+    var run = settingsRequests(form, $("upstream-test-result"));
+    var busy = false;
     function sync() {
       proxyF.hidden = mode.value !== "proxy";
       v2F.hidden = mode.value !== "v2ray";
-      btn.disabled = mode.value === "none";
-      out.textContent = ""; out.className = "test-result";
+      btn.disabled = busy || mode.value === "none";
     }
     mode.addEventListener("change", sync);
     sync();
     btn.addEventListener("click", function () {
-      var body = new URLSearchParams(new FormData($("upstream-form")));
-      btn.disabled = true;
-      out.className = "test-result";
-      out.textContent = {{t .Lang "upstream.testing"}};
-      fetch({{url "/settings/upstream/test"}}, { method: "POST", body: body, credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
-        .then(function (res) {
-          if (res.ok) {
-            out.className = "test-result ok";
-            out.textContent = "✓ " + {{t .Lang "upstream.test.ok"}} + " — " + {{t .Lang "upstream.test.exit"}} + " " + res.ip + " · " + res.latencyMs + " ms";
-          } else {
-            out.className = "test-result err";
-            out.textContent = "✕ " + {{t .Lang "upstream.test.fail"}} + ": " + (res.error || "?");
-          }
-        })
-        .catch(function () { out.className = "test-result err"; out.textContent = "✕ " + {{t .Lang "upstream.test.fail"}}; })
-        .finally(function () { btn.disabled = mode.value === "none"; });
+      if (btn.disabled) return;
+      busy = true;
+      run(btn, {{url "/settings/upstream/test"}}, {
+        draftBound: true,
+        body: new URLSearchParams(new FormData(form)),
+        working: {{t .Lang "upstream.testing"}},
+        success: function (res) {
+          return {{t .Lang "upstream.test.ok"}} + " — " + {{t .Lang "upstream.test.exit"}} + " " + res.ip + " · " + res.latencyMs + " ms";
+        },
+        failure: function (res) {
+          return {{t .Lang "upstream.test.fail"}} + (res.error ? ": " + res.error : "");
+        },
+        finished: function () { busy = false; sync(); }
+      });
     });
   })();
 
-  // 3x-ui: Test reads 3x-ui's config with the form's values; Sync pushes the outbounds now.
+  // 3x-ui: Test reads the current draft; Sync acts on saved configuration.
   (function () {
-    var out = $("xui-result"), tb = $("xui-test-btn"), sb = $("xui-sync-btn");
-    function run(btn, path, body, okText) {
-      btn.disabled = true;
-      out.className = "test-result";
-      out.textContent = {{t .Lang "xui.working"}};
-      fetch(path, { method: "POST", body: body, credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
-        .then(function (res) {
-          if (res.ok) { out.className = "test-result ok"; out.textContent = "✓ " + okText(res); }
-          else { out.className = "test-result err"; out.textContent = "✕ " + (res.error || "?"); }
-        })
-        .catch(function () { out.className = "test-result err"; out.textContent = "✕ " + {{t .Lang "xui.fail"}}; })
-        .finally(function () { btn.disabled = false; });
-    }
+    var form = $("xui-form"), tb = $("xui-test-btn"), sb = $("xui-sync-btn");
+    var run = settingsRequests(form, $("xui-result"));
+    function failure(res) { return res.error || {{t .Lang "xui.fail"}}; }
     tb.addEventListener("click", function () {
-      run(tb, {{url "/settings/xui/test"}}, new URLSearchParams(new FormData($("xui-form"))), function (res) { if (res.url) { $("xui-url").value = res.url; } return {{t .Lang "xui.ok"}}; });
+      run(tb, {{url "/settings/xui/test"}}, {
+        draftBound: true,
+        body: new URLSearchParams(new FormData(form)),
+        working: {{t .Lang "xui.working"}},
+        failure: failure,
+        success: function (res) {
+          if (res.url) $("xui-url").value = res.url;
+          return {{t .Lang "xui.ok"}};
+        }
+      });
     });
     sb.addEventListener("click", function () {
-      run(sb, {{url "/settings/xui/sync"}}, null, function (res) { return res.changed ? {{t .Lang "xui.synced"}} : {{t .Lang "xui.nochange"}}; });
+      run(sb, {{url "/settings/xui/sync"}}, {
+        draftBound: false,
+        working: {{t .Lang "xui.working"}},
+        failure: failure,
+        success: function (res) { return res.changed ? {{t .Lang "xui.synced"}} : {{t .Lang "xui.nochange"}}; }
+      });
     });
   })();
 
-  // SSL: optionally fill the two paths from the 3x-ui panel; typing them by hand always works.
+  // SSL: discovery may fill both paths, but never replace a newer draft.
   (function () {
-    var btn = $("ssl-xui-btn"), out = $("ssl-result"), link = $("ssl-link");
+    var btn = $("ssl-xui-btn"), link = $("ssl-link");
+    var run = settingsRequests($("ssl-form"), $("ssl-result"));
     if (link) { link.href = "https://" + location.host + location.pathname; }
     btn.addEventListener("click", function () {
-      btn.disabled = true;
-      out.className = "test-result";
-      out.textContent = {{t .Lang "ssl.working"}};
-      fetch({{url "/settings/ssl/from-xui"}}, { method: "POST", credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
-        .then(function (res) {
-          if (res.ok) {
-            $("ssl-cert").value = res.cert; $("ssl-key").value = res.key;
-            out.className = "test-result ok"; out.textContent = "✓ " + {{t .Lang "ssl.filled"}};
-          } else { out.className = "test-result err"; out.textContent = "✕ " + (res.error || "?"); }
-        })
-        .catch(function () { out.className = "test-result err"; out.textContent = "✕ ?"; })
-        .finally(function () { btn.disabled = false; });
+      run(btn, {{url "/settings/ssl/from-xui"}}, {
+        draftBound: true,
+        working: {{t .Lang "ssl.working"}},
+        failure: function (res) { return res.error || "?"; },
+        success: function (res) {
+          $("ssl-cert").value = res.cert;
+          $("ssl-key").value = res.key;
+          return {{t .Lang "ssl.filled"}};
+        }
+      });
     });
   })();
 

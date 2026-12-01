@@ -84,6 +84,8 @@ assert.equal(all.disabled,false);
 assert.equal(label.hidden,true);
 assert.equal(rows[0].output.attrs["data-label"], "probe.latency");
 select("google");
+assert.equal(title.textContent, "probe.availability");
+assert.equal(rows[0].output.attrs["data-label"], "probe.availability");
 rows[0].button.events.click();
 requests.shift().resolve({ok:false,google:"blocked",error:"connection refused"});
 await flush();

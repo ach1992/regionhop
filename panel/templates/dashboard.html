@@ -57,13 +57,13 @@
     <div class="table-wrap">
       <table class="tunnel-table" role="table">
         <thead role="rowgroup">
-          <tr role="row"><th scope="col" role="columnheader">{{t .Lang "table.name"}}</th><th scope="col" role="columnheader">{{t .Lang "table.region"}}</th><th scope="col" role="columnheader">{{t .Lang "table.socks"}}</th><th scope="col" role="columnheader">{{t .Lang "table.status"}}</th><th scope="col" role="columnheader">{{t .Lang "table.flag"}}</th><th scope="col" role="columnheader" id="probe-result-title">{{t .Lang "probe.latency"}}</th><th scope="col" role="columnheader">{{t .Lang "probe.check"}}</th><th scope="col" role="columnheader">{{t .Lang "table.actions"}}</th></tr>
+          <tr role="row"><th scope="col" role="columnheader">{{t .Lang "table.name"}}</th><th scope="col" role="columnheader">{{t .Lang "table.region"}}</th><th scope="col" role="columnheader">{{t .Lang "table.socks"}}</th><th scope="col" role="columnheader">{{t .Lang "table.status"}}</th><th scope="col" role="columnheader">{{t .Lang "table.flag"}}</th><th scope="col" role="columnheader" id="probe-result-title">{{t .Lang "probe.latency"}}</th><th scope="col" role="columnheader" id="probe-check-title">{{t .Lang "probe.check"}}</th><th scope="col" role="columnheader">{{t .Lang "table.actions"}}</th></tr>
         </thead>
         <tbody role="rowgroup">
         {{$lang := .Lang}}
         {{range .Tunnels}}
         <tr data-tunnel="{{.Name}}" role="row">
-          <td role="cell" data-role="name">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
+          <td role="cell" data-role="name" id="location-name-{{.Name}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
           <td role="cell" class="mono" data-role="region" data-label="{{t $lang "table.region"}}">{{.Region}}</td>
           <td role="cell" class="mono" data-role="binding" data-label="{{t $lang "table.socks"}}" dir="ltr">{{.Binding}}</td>
           <td role="cell" class="status-cell" data-label="{{t $lang "table.status"}}"><span class="badge {{.StatusClass}}" data-role="status" data-status="{{.Status}}">{{t $lang (printf "status.%s" .Status)}}</span></td>
@@ -72,7 +72,7 @@
           </td>
           <td role="cell" class="mono probe-result" data-role="latency" data-label="{{t $lang "probe.latency"}}" aria-live="polite">—</td>
           <td role="cell" class="check-cell" data-label="{{t $lang "probe.check"}}">
-            <button type="button" class="check-btn" data-role="check-btn" aria-label="{{t $lang "probe.check"}}" title="{{t $lang "probe.check"}}">
+            <button type="button" class="check-btn" data-role="check-btn" aria-labelledby="probe-check-title location-name-{{.Name}}" title="{{t $lang "probe.check"}}">
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2L3 14h7l-1 8 11-13h-7l1-7z"/></svg>
             </button>
           </td>
@@ -241,7 +241,8 @@
   function currentMode() { return mode + (speedMode(mode) && aggregate.checked ? "-aggregate" : ""); }
   function resultTitle() {
     aggregateLabel.hidden = !speedMode(mode);
-    var label = speedMode(mode) ? {{t .Lang "probe.throughput"}} : {{t .Lang "probe.latency"}};
+    var label = speedMode(mode) ? {{t .Lang "probe.throughput"}} :
+      mode === "google" ? {{t .Lang "probe.availability"}} : {{t .Lang "probe.latency"}};
     document.getElementById("probe-result-title").textContent = label;
     document.querySelectorAll('[data-role="latency"]').forEach(function (el) { el.setAttribute("data-label", label); });
   }
