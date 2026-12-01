@@ -14,13 +14,14 @@ class Element {
   }
   addEventListener(type, fn) {this.events[type] = fn;}
   getAttribute(key) {return this.attrs[key];}
+  setAttribute(key, value) {this.attrs[key] = value;}
   removeAttribute(key) {delete this[key];}
   set textContent(value) {this.value = value; this.children = [];}
   get textContent() {return this.value + this.children.map(child => child.textContent).join("");}
   appendChild(child) {this.children.push(child);}
   closest() {return this;}
 }
-const modeButtons = ["real", "download", "upload"].map(mode => new Element({"data-mode": mode}));
+const modeButtons = ["real", "google", "download", "upload"].map(mode => new Element({"data-mode": mode}));
 const rows = ["de-1", "de-2"].map(name => {
   const tr = new Element({"data-tunnel": name});
   const output = new Element(), button = new Element();
@@ -46,6 +47,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const select = mode => tabs.events.click({target:modeButtons.find(b=>b.attrs["data-mode"]===mode)});
 const speed = (direction, extras = {}) => ({ok:true,speed:{direction,bytes:100,expectedBytes:100,mbps:10,durationMs:80,completed:1,flows:1,...extras}});
 select("upload");
+assert.equal(label.hidden, false);
+assert.equal(rows[0].output.attrs["data-label"], "probe.throughput");
+assert.equal(modeButtons.find(b => b.attrs["data-mode"] === "upload").attrs["aria-pressed"], "true");
 rows[0].button.events.click();
 assert.match(requests[0].url, /mode=upload$/);
 select("download"); select("upload"); // a stale response cannot repopulate even the same mode
@@ -77,4 +81,23 @@ await flush();
 assert.equal(requests.length,0);
 assert.equal(rows[0].output.textContent,"—");
 assert.equal(all.disabled,false);
+assert.equal(label.hidden,true);
+assert.equal(rows[0].output.attrs["data-label"], "probe.latency");
+select("google");
+assert.equal(title.textContent, "probe.availability");
+assert.equal(rows[0].output.attrs["data-label"], "probe.availability");
+rows[0].button.events.click();
+requests.shift().resolve({ok:false,google:"blocked",error:"connection refused"});
+await flush();
+assert.equal(rows[0].output.textContent,"connection refused");
+select("download");
+rows[0].button.events.click();
+requests.shift().resolve({ok:false,speed:{error:"unavailable",expectedBytes:0,flows:0}});
+await flush();
+assert.equal(rows[0].output.textContent,"unavailable");
+rows[0].button.events.click();
+requests.shift().resolve(speed("download",{proxyProtocol:"SOCKS5"}));
+await flush();
+assert.match(rows[0].output.textContent,/10.00 Mbps/);
+assert.match(rows[0].output.textContent,/SOCKS5/);
 console.log("PROBE_DASHBOARD_MODE_AND_ACCOUNTING_PASS");

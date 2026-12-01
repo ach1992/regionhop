@@ -12,7 +12,7 @@
       <div class="brand-mark">R</div>
       <span>regionhop</span>
     </div>
-    {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+    {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
     <form method="post" action="{{url "/login"}}">
       <div class="field">
         <label for="password">{{t .Lang "login.title"}}</label>
@@ -20,7 +20,7 @@
       </div>
       <button type="submit">{{t .Lang "login.submit"}}</button>
     </form>
-    <select class="lang-switch" onchange="location.search='?lang='+this.value" style="margin-top:1rem;width:100%">
+    <select class="lang-switch" aria-label="{{t .Lang "nav.language"}}" onchange="location.search='?lang='+this.value" style="margin-top:1rem;width:100%">
       {{$cur := .Lang}}{{range langs}}<option value="{{.Code}}" {{if eq .Code $cur}}selected{{end}}>{{.Native}}</option>{{end}}
     </select>
   </div>

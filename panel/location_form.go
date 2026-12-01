@@ -15,7 +15,8 @@ type locationForm struct {
 	Editing                                                                                 bool
 	ID, Name, Region, CustomRegion, Access, InterfaceMode, InterfaceName, Allowed, Username string
 	Socks, HTTP, Auth, HasPassword                                                          bool
-	SocksPort, HTTPPort                                                                     int
+	SocksPortMode, HTTPPortMode, SocksPortValue, HTTPPortValue                              string
+	SmartDownloadValue, SmartUploadValue, SmartIntervalValue                                string
 	Regions                                                                                 []regionOpt
 	Interfaces                                                                              []string
 }
@@ -24,9 +25,24 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region,
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
-		SocksPort: t.SocksPort, HTTPPort: t.HTTPPort, Allowed: strings.Join(t.AllowedCIDRs, "\n")}
+		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}
+	if t.SocksPort != 0 {
+		f.SocksPortMode, f.SocksPortValue = "manual", strconv.Itoa(t.SocksPort)
+	}
+	if t.HTTPPort != 0 {
+		f.HTTPPortMode, f.HTTPPortValue = "manual", strconv.Itoa(t.HTTPPort)
+	}
 	if t.Smart != nil {
 		f.Smart = *t.Smart
+		if f.Smart.DownloadMbps != 0 {
+			f.SmartDownloadValue = strconv.FormatFloat(f.Smart.DownloadMbps, 'f', -1, 64)
+		}
+		if f.Smart.UploadMbps != 0 {
+			f.SmartUploadValue = strconv.FormatFloat(f.Smart.UploadMbps, 'f', -1, 64)
+		}
+		if f.Smart.IntervalMinutes != 0 {
+			f.SmartIntervalValue = strconv.FormatInt(f.Smart.IntervalMinutes, 10)
+		}
 	}
 	if _, ok := regionCodes[t.Region]; !ok {
 		f.Region = "custom"
@@ -53,6 +69,31 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 		}
 	}
 	sort.Strings(f.Interfaces)
+	return f
+}
+
+// Re-render the submitted non-secret fields, not the partially parsed
+// Tunnel: validation can return before ports, access or Smart settings have
+// been decoded. Never send submitted passwords or public-access confirmation
+// back to the browser.
+func submittedLocationForm(f locationForm, r *http.Request) locationForm {
+	if r.PostForm == nil {
+		return f
+	}
+	get := r.PostForm.Get
+	f.Name, f.Region, f.CustomRegion = get("name"), get("region"), get("custom_region")
+	f.Access, f.InterfaceMode, f.InterfaceName = get("network_access"), get("interface_mode"), get("interface_name")
+	f.Allowed, f.Username = get("allowed_cidrs"), get("username")
+	f.Auth = get("require_auth") == "on"
+	f.Socks, f.HTTP = false, false
+	for _, protocol := range r.PostForm["protocol"] {
+		f.Socks = f.Socks || protocol == "socks5"
+		f.HTTP = f.HTTP || protocol == "http"
+	}
+	f.SocksPortMode, f.SocksPortValue = get("socks_port_mode"), get("socks_port")
+	f.HTTPPortMode, f.HTTPPortValue = get("http_port_mode"), get("http_port")
+	f.Smart.Enabled = get("smart_enabled") == "on"
+	f.SmartDownloadValue, f.SmartUploadValue, f.SmartIntervalValue = get("smart_download"), get("smart_upload"), get("smart_interval")
 	return f
 }
 
@@ -159,6 +200,9 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 
 func (a *app) renderLocationForm(w http.ResponseWriter, r *http.Request, t Tunnel, editing bool, code int, message string) {
 	f := locationFormFor(t, editing)
+	if r.Method == http.MethodPost && code >= 400 {
+		f = submittedLocationForm(f, r)
+	}
 	w.WriteHeader(code)
 	tmpl.ExecuteTemplate(w, "location.html", withLang(r, map[string]any{"Form": f, "Error": message}))
 }

@@ -86,6 +86,7 @@ jobs:
           bash tests/release-upgrade.sh
           bash tests/psictl-test.sh
           node tests/probe-dashboard.mjs
+          node tests/probe-settings.mjs
 
       - name: Test panel (incl. generated V2Ray configs against real Xray)
         run: |

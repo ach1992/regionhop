@@ -10,7 +10,7 @@
   <div class="topbar">
     <div class="brand"><div class="brand-mark">R</div>regionhop</div>
     <div class="nav-actions">
-      <select class="lang-switch" onchange="location.search='?lang='+this.value">
+      <select class="lang-switch" aria-label="{{t .Lang "nav.language"}}" onchange="location.search='?lang='+this.value">
         {{$cur := .Lang}}{{range langs}}<option value="{{.Code}}" {{if eq .Code $cur}}selected{{end}}>{{.Native}}</option>{{end}}
       </select>
       <a class="btn btn-ghost btn-sm" href="{{url "/"}}">{{t .Lang "nav.dashboard"}}</a>
@@ -23,7 +23,7 @@
       <h1>{{tf .Lang "logs.title" .Name}}</h1>
       <div class="desc">{{t .Lang "logs.desc"}}</div>
     </div>
-    <pre class="logs">{{.Logs}}</pre>
+    <pre class="logs" dir="ltr" tabindex="0" aria-label="{{tf .Lang "logs.title" .Name}}">{{.Logs}}</pre>
   </div>
 </div>
 </body></html>
