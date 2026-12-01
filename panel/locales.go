@@ -83,6 +83,12 @@ func t(lang, key string) string {
 
 var translations = map[string]map[string]string{
 	"en": {
+		"action.cancel":      "Cancel",
+		"nav.language":       "Language",
+		"location.port_mode": "Port assignment",
+		"smart.targets":      "Speed targets and interval",
+		"probe.help":         "About tests",
+
 		"probe.attempted":      "Attempted",
 		"probe.receipt":        "Exact receipt",
 		"probe.accepted":       "HTTP accepted",
@@ -119,7 +125,7 @@ var translations = map[string]map[string]string{
 		"probe.mode.real":             "Real delay",
 		"probe.testall":               "Test all",
 		"probe.timeout":               "timeout",
-		"probe.tooltip":               "TCP: fast connection-only probe. HTTP: full request through the tunnel. Real delay: total time including TLS handshake -- closest to what a real page load feels like.",
+		"probe.tooltip":               "TCP: fast connection-only probe. HTTP: full request through the tunnel. Real delay: total time including TLS handshake -- closest to what a real page load feels like. Download/Upload measure throughput. Concurrent reports aggregate throughput across separate flows, not one connection.",
 		"table.actions":               "Actions",
 		"table.empty":                 "No locations yet — add one above to get started.",
 		"action.restart":              "Restart",
@@ -288,6 +294,12 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "Allow restoring public proxies without authentication.",
 	},
 	"fa": {
+		"action.cancel":      "انصراف",
+		"nav.language":       "زبان",
+		"location.port_mode": "نحوه تخصیص پورت",
+		"smart.targets":      "سرعت‌های مطلوب و فاصله بررسی",
+		"probe.help":         "راهنمای تست‌ها",
+
 		"probe.attempted":      "تلاش برای ارسال",
 		"probe.receipt":        "رسید دقیق مقصد",
 		"probe.accepted":       "پذیرش HTTP",
@@ -324,7 +336,7 @@ var translations = map[string]map[string]string{
 		"probe.mode.real":             "تأخیر واقعی",
 		"probe.testall":               "بررسی همه",
 		"probe.timeout":               "بی‌پاسخ",
-		"probe.tooltip":               "TCP: بررسی سریع فقط برقراری اتصال. HTTP: درخواست کامل از طریق تونل. تأخیر واقعی: زمان کل شامل دست‌دهی TLS — نزدیک‌ترین حالت به تجربهٔ واقعی باز شدن یک صفحه.",
+		"probe.tooltip":               "TCP: بررسی سریع فقط برقراری اتصال. HTTP: درخواست کامل از طریق تونل. تأخیر واقعی: زمان کل شامل دست‌دهی TLS — نزدیک‌ترین حالت به تجربهٔ واقعی باز شدن یک صفحه. دانلود/آپلود سرعت انتقال را اندازه می‌گیرند. حالت همزمان مجموع سرعت چند اتصال مستقل است، نه سرعت یک اتصال.",
 		"table.actions":               "عملیات",
 		"table.empty":                 "هنوز لوکیشنی اضافه نشده — یکی از بالا اضافه کنید.",
 		"action.restart":              "ری‌استارت",
@@ -493,6 +505,12 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "اجازهٔ بازیابی پراکسی‌های عمومی بدون احراز هویت.",
 	},
 	"ar": {
+		"action.cancel":      "إلغاء",
+		"nav.language":       "اللغة",
+		"location.port_mode": "تعيين المنفذ",
+		"smart.targets":      "أهداف السرعة والفاصل الزمني",
+		"probe.help":         "حول الاختبارات",
+
 		"probe.attempted":      "محاولة الإرسال",
 		"probe.receipt":        "إيصال دقيق",
 		"probe.accepted":       "قبول HTTP",
@@ -529,7 +547,7 @@ var translations = map[string]map[string]string{
 		"probe.mode.real":             "التأخير الفعلي",
 		"probe.testall":               "فحص الكل",
 		"probe.timeout":               "لا استجابة",
-		"probe.tooltip":               "TCP: فحص سريع لإنشاء الاتصال فقط. HTTP: طلب كامل عبر النفق. التأخير الفعلي: الوقت الكلي شاملاً مصافحة TLS — الأقرب لتجربة فتح صفحة فعلية.",
+		"probe.tooltip":               "TCP: فحص سريع لإنشاء الاتصال فقط. HTTP: طلب كامل عبر النفق. التأخير الفعلي: الوقت الكلي شاملاً مصافحة TLS — الأقرب لتجربة فتح صفحة فعلية. يقيس التنزيل والرفع معدل النقل. يعرض الوضع المتزامن مجموع معدل عدة اتصالات مستقلة، لا اتصال واحد.",
 		"table.actions":               "إجراءات",
 		"table.empty":                 "لا توجد مواقع بعد — أضف واحدًا أعلاه للبدء.",
 		"action.restart":              "إعادة تشغيل",
@@ -698,6 +716,12 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "السماح باستعادة الوكلاء العامين دون مصادقة.",
 	},
 	"ru": {
+		"action.cancel":      "Отмена",
+		"nav.language":       "Язык",
+		"location.port_mode": "Назначение порта",
+		"smart.targets":      "Цели скорости и интервал",
+		"probe.help":         "О тестах",
+
 		"probe.attempted":      "Попытка отправки",
 		"probe.receipt":        "Точная квитанция",
 		"probe.accepted":       "Принято HTTP",
@@ -734,7 +758,7 @@ var translations = map[string]map[string]string{
 		"probe.mode.real":             "Реальная задержка",
 		"probe.testall":               "Проверить все",
 		"probe.timeout":               "нет ответа",
-		"probe.tooltip":               "TCP: быстрая проверка только установления соединения. HTTP: полный запрос через туннель. Реальная задержка: общее время, включая TLS-рукопожатие — ближе всего к реальной загрузке страницы.",
+		"probe.tooltip":               "TCP: быстрая проверка только установления соединения. HTTP: полный запрос через туннель. Реальная задержка: общее время, включая TLS-рукопожатие — ближе всего к реальной загрузке страницы. Загрузка и отдача измеряют пропускную способность. Параллельный режим показывает суммарную скорость отдельных соединений, а не одного соединения.",
 		"table.actions":               "Действия",
 		"table.empty":                 "Пока нет локаций — добавьте одну выше.",
 		"action.restart":              "Перезапуск",
@@ -903,6 +927,12 @@ var translations = map[string]map[string]string{
 		"location.restore_public":     "Разрешить восстановление публичных прокси без аутентификации.",
 	},
 	"zh": {
+		"action.cancel":      "取消",
+		"nav.language":       "语言",
+		"location.port_mode": "端口分配方式",
+		"smart.targets":      "速度目标与检查间隔",
+		"probe.help":         "测试说明",
+
 		"probe.attempted":      "尝试发送",
 		"probe.receipt":        "精确回执",
 		"probe.accepted":       "HTTP 已接受",
@@ -939,7 +969,7 @@ var translations = map[string]map[string]string{
 		"probe.mode.real":             "真实延迟",
 		"probe.testall":               "全部检测",
 		"probe.timeout":               "无响应",
-		"probe.tooltip":               "TCP：仅建立连接的快速探测。HTTP：通过隧道发送完整请求。真实延迟：包含 TLS 握手的总耗时——最接近真实打开网页的体验。",
+		"probe.tooltip":               "TCP：仅建立连接的快速探测。HTTP：通过隧道发送完整请求。真实延迟：包含 TLS 握手的总耗时——最接近真实打开网页的体验。 下载和上传测量吞吐量。并发显示多个独立连接的总吞吐量，而非单个连接。",
 		"table.actions":               "操作",
 		"table.empty":                 "还没有线路 — 在上方添加一条开始使用。",
 		"action.restart":              "重启",

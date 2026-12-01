@@ -10,7 +10,7 @@
   <div class="topbar">
     <div class="brand"><div class="brand-mark">R</div>regionhop</div>
     <div class="nav-actions">
-      <select class="lang-switch" onchange="location.search='?lang='+this.value">
+      <select class="lang-switch" aria-label="{{t .Lang "nav.language"}}" onchange="location.search='?lang='+this.value">
         {{$cur := .Lang}}{{range langs}}<option value="{{.Code}}" {{if eq .Code $cur}}selected{{end}}>{{.Native}}</option>{{end}}
       </select>
       <a class="btn btn-ghost btn-sm" href="{{url "/"}}">{{t .Lang "nav.dashboard"}}</a>
@@ -18,7 +18,7 @@
     </div>
   </div>
 
-  <div class="main main-wide">
+  <main class="main main-wide">
     <div class="page-header">
       <h1>{{t .Lang "settings.title"}}</h1>
       <div class="desc">{{t .Lang "settings.desc"}}</div>
@@ -38,15 +38,15 @@
       <div class="settings-content">
 
         <!-- ───────── Psiphon config ───────── -->
-        <section class="set-card" id="psiphon">
-          <header class="set-head">
-            <h2>{{t .Lang "creds.title"}}</h2>
-            <p>{{t .Lang "creds.desc"}}</p>
-          </header>
+        <details class="set-card" id="psiphon" {{if or .Saved .Error}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "creds.title"}}</span>
+            <span class="set-description">{{t .Lang "creds.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings"}}">
             <div class="set-body">
-              {{if .Saved}}<div class="alert alert-success">{{t .Lang "creds.saved"}}</div>{{end}}
-              {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+              {{if .Saved}}<div class="alert alert-success" role="status">{{t .Lang "creds.saved"}}</div>{{end}}
+              {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
               <div class="field">
                 <div class="row" style="justify-content:space-between;margin-bottom:0.45rem">
                   <label for="cfg" style="margin:0">{{t .Lang "creds.label"}}</label>
@@ -56,7 +56,7 @@
                     <input type="file" id="cfg-file" accept=".json,application/json" hidden>
                   </span>
                 </div>
-                <textarea id="cfg" name="config_json" autocomplete="off" rows="12" spellcheck="false" placeholder='{
+                <textarea id="cfg" dir="ltr" name="config_json" autocomplete="off" rows="12" spellcheck="false" placeholder='{
   "PropagationChannelId": "...",
   "SponsorId": "...",
   "RemoteServerListUrl": "...",
@@ -77,18 +77,18 @@
               <button type="submit">{{t .Lang "creds.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── Upstream ───────── -->
-        <section class="set-card" id="upstream">
-          <header class="set-head">
-            <h2>{{t .Lang "upstream.title"}}</h2>
-            <p>{{t .Lang "upstream.desc"}}</p>
-          </header>
+        <details class="set-card" id="upstream" {{if or .UpstreamSaved .UpstreamError}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "upstream.title"}}</span>
+            <span class="set-description">{{t .Lang "upstream.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings/upstream"}}" id="upstream-form">
             <div class="set-body">
-              {{if .UpstreamSaved}}<div class="alert alert-success">{{t .Lang "upstream.saved"}}</div>{{end}}
-              {{if .UpstreamError}}<div class="alert alert-error">{{.UpstreamError}}</div>{{end}}
+              {{if .UpstreamSaved}}<div class="alert alert-success" role="status">{{t .Lang "upstream.saved"}}</div>{{end}}
+              {{if .UpstreamError}}<div class="alert alert-error" role="alert">{{.UpstreamError}}</div>{{end}}
               <div class="field">
                 <label for="upstream-mode">{{t .Lang "upstream.mode"}}</label>
                 <select id="upstream-mode" name="upstream_mode">
@@ -99,11 +99,11 @@
               </div>
               <div class="field" id="upstream-proxy-field">
                 <label for="upstream-proxy">{{t .Lang "upstream.proxy.label"}}</label>
-                <input type="text" id="upstream-proxy" name="upstream_proxy_url" autocomplete="off" spellcheck="false" value="{{.Upstream.ProxyURL}}" placeholder="socks5://127.0.0.1:1080">
+                <input type="text" id="upstream-proxy" dir="ltr" name="upstream_proxy_url" autocomplete="off" spellcheck="false" value="{{.Upstream.ProxyURL}}" placeholder="socks5://127.0.0.1:1080">
               </div>
               <div class="field" id="upstream-v2ray-field">
                 <label for="upstream-v2ray">{{t .Lang "upstream.v2ray.label"}}</label>
-                <textarea id="upstream-v2ray" name="upstream_v2ray" autocomplete="off" spellcheck="false" rows="5" placeholder="vless://... | vmess://... | trojan://... | ss://... | { Xray outbound JSON }">{{.Upstream.V2Ray}}</textarea>
+                <textarea id="upstream-v2ray" dir="ltr" name="upstream_v2ray" autocomplete="off" spellcheck="false" rows="5" placeholder="vless://... | vmess://... | trojan://... | ss://... | { Xray outbound JSON }">{{.Upstream.V2Ray}}</textarea>
                 {{if eq .Upstream.Mode "v2ray"}}<p class="hint">{{t .Lang "upstream.service"}}: <span class="badge {{if eq .UpstreamState "active"}}active{{else}}inactive{{end}}">{{.UpstreamState}}</span></p>{{end}}
               </div>
               <p class="hint" id="upstream-hint">{{t .Lang "upstream.note"}}</p>
@@ -116,26 +116,26 @@
               <button type="submit">{{t .Lang "upstream.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── 3x-ui ───────── -->
-        <section class="set-card" id="xui">
-          <header class="set-head">
-            <h2>{{t .Lang "xui.title"}}</h2>
-            <p>{{t .Lang "xui.desc"}}</p>
-          </header>
+        <details class="set-card" id="xui" {{if or .XUISaved .XUIError}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "xui.title"}}</span>
+            <span class="set-description">{{t .Lang "xui.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings/xui"}}" id="xui-form">
             <div class="set-body">
-              {{if .XUISaved}}<div class="alert alert-success">{{t .Lang "xui.saved"}}</div>{{end}}
-              {{if .XUIError}}<div class="alert alert-error">{{.XUIError}}</div>{{end}}
+              {{if .XUISaved}}<div class="alert alert-success" role="status">{{t .Lang "xui.saved"}}</div>{{end}}
+              {{if .XUIError}}<div class="alert alert-error" role="alert">{{.XUIError}}</div>{{end}}
               <label class="check"><input type="checkbox" name="xui_enabled" value="1" {{if .XUI.Enabled}}checked{{end}}> {{t .Lang "xui.enable"}}</label>
               <div class="field">
                 <label for="xui-url">{{t .Lang "xui.url"}}</label>
-                <input type="text" id="xui-url" name="xui_url" autocomplete="off" spellcheck="false" value="{{.XUI.URL}}" placeholder="http://127.0.0.1:2053/yourpath">
+                <input type="text" id="xui-url" dir="ltr" name="xui_url" autocomplete="off" spellcheck="false" value="{{.XUI.URL}}" placeholder="http://127.0.0.1:2053/yourpath">
               </div>
               <div class="field">
                 <label for="xui-token">{{t .Lang "xui.token"}}</label>
-                <input type="password" id="xui-token" name="xui_token" autocomplete="new-password" spellcheck="false" placeholder="{{if .XUI.HasToken}}{{t .Lang "xui.token.saved"}}{{else}}{{t .Lang "xui.token.hint"}}{{end}}">
+                <input type="password" id="xui-token" dir="ltr" name="xui_token" autocomplete="new-password" spellcheck="false" placeholder="{{if .XUI.HasToken}}{{t .Lang "xui.token.saved"}}{{else}}{{t .Lang "xui.token.hint"}}{{end}}">
               </div>
               <p class="hint">{{t .Lang "xui.note"}}</p>
               <p class="hint"><strong>{{t .Lang "xui.local"}}</strong></p>
@@ -149,18 +149,18 @@
               <button type="submit">{{t .Lang "xui.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── SSL ───────── -->
-        <section class="set-card" id="ssl">
-          <header class="set-head">
-            <h2>{{t .Lang "ssl.title"}}</h2>
-            <p>{{t .Lang "ssl.desc"}}</p>
-          </header>
+        <details class="set-card" id="ssl" {{if or .SSLSaved .SSLError}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "ssl.title"}}</span>
+            <span class="set-description">{{t .Lang "ssl.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings/ssl"}}" id="ssl-form">
             <div class="set-body">
-              {{if .SSLSaved}}<div class="alert alert-success">{{t .Lang "ssl.saved"}}{{if .SSL.Active}} <a id="ssl-link" href="#">{{t .Lang "ssl.open"}}</a>{{end}}</div>{{end}}
-              {{if .SSLError}}<div class="alert alert-error">{{.SSLError}}</div>{{end}}
+              {{if .SSLSaved}}<div class="alert alert-success" role="status">{{t .Lang "ssl.saved"}}{{if .SSL.Active}} <a id="ssl-link" href="#">{{t .Lang "ssl.open"}}</a>{{end}}</div>{{end}}
+              {{if .SSLError}}<div class="alert alert-error" role="alert">{{.SSLError}}</div>{{end}}
               <label class="check"><input type="checkbox" name="ssl_enabled" value="1" {{if .SSL.Enabled}}checked{{end}}> {{t .Lang "ssl.enable"}}</label>
               <div class="field">
                 <label for="ssl-cert">{{t .Lang "ssl.cert"}}</label>
@@ -180,19 +180,19 @@
               <button type="submit">{{t .Lang "ssl.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── Telegram bot ───────── -->
-        <section class="set-card" id="telegram">
-          <header class="set-head">
-            <h2>{{t .Lang "tg.title"}}</h2>
-            <p>{{t .Lang "tg.desc"}}</p>
-          </header>
+        <details class="set-card" id="telegram" {{if or .TGSaved .TGWarn .TGError}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "tg.title"}}</span>
+            <span class="set-description">{{t .Lang "tg.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings/telegram"}}" id="tg-form">
             <div class="set-body">
-              {{if .TGSaved}}<div class="alert alert-success">{{t .Lang "tg.saved"}}</div>{{end}}
-              {{if .TGWarn}}<div class="alert alert-error">{{t .Lang "tg.warn"}} {{.TGWarn}}</div>{{end}}
-              {{if .TGError}}<div class="alert alert-error">{{.TGError}}</div>{{end}}
+              {{if .TGSaved}}<div class="alert alert-success" role="status">{{t .Lang "tg.saved"}}</div>{{end}}
+              {{if .TGWarn}}<div class="alert alert-error" role="alert">{{t .Lang "tg.warn"}} {{.TGWarn}}</div>{{end}}
+              {{if .TGError}}<div class="alert alert-error" role="alert">{{.TGError}}</div>{{end}}
               <label class="check"><input type="checkbox" name="tg_enabled" value="1" {{if .TG.Enabled}}checked{{end}}> {{t .Lang "tg.enable"}}</label>
               <div class="field">
                 <label for="tg-token">{{t .Lang "tg.token"}}</label>
@@ -212,18 +212,18 @@
               <button type="submit">{{t .Lang "tg.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── Auto restart ───────── -->
-        <section class="set-card" id="autorestart">
-          <header class="set-head">
-            <h2>{{t .Lang "autorestart.title"}}</h2>
-            <p>{{t .Lang "autorestart.desc"}}</p>
-          </header>
+        <details class="set-card" id="autorestart" {{if or .AutoRestartSaved .AutoRestartError}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "autorestart.title"}}</span>
+            <span class="set-description">{{t .Lang "autorestart.desc"}}</span>
+          </summary>
           <form method="post" action="{{url "/settings/autorestart"}}">
             <div class="set-body">
-              {{if .AutoRestartSaved}}<div class="alert alert-success">{{t .Lang "autorestart.saved"}}</div>{{end}}
-              {{if .AutoRestartError}}<div class="alert alert-error">{{.AutoRestartError}}</div>{{end}}
+              {{if .AutoRestartSaved}}<div class="alert alert-success" role="status">{{t .Lang "autorestart.saved"}}</div>{{end}}
+              {{if .AutoRestartError}}<div class="alert alert-error" role="alert">{{.AutoRestartError}}</div>{{end}}
 
               <div class="subsec">
                 <h3>{{t .Lang "autorestart.sec.schedule"}}</h3>
@@ -279,14 +279,14 @@
               <button type="submit">{{t .Lang "autorestart.submit"}}</button>
             </footer>
           </form>
-        </section>
+        </details>
 
         <!-- ───────── Backup ───────── -->
-        <section class="set-card" id="backup">
-          <header class="set-head">
-            <h2>{{t .Lang "backup.title"}}</h2>
-            <p>{{t .Lang "backup.desc"}}</p>
-          </header>
+        <details class="set-card" id="backup" {{if or .BackupError .ImportResult}}open data-feedback{{end}}>
+          <summary class="set-head">
+            <span class="set-heading">{{t .Lang "backup.title"}}</span>
+            <span class="set-description">{{t .Lang "backup.desc"}}</span>
+          </summary>
           <div class="set-body">
             {{if .BackupError}}<div class="alert alert-error" role="alert">{{.BackupError}}</div>{{end}}
             {{if .ImportResult}}
@@ -307,11 +307,11 @@
             </div>
             <p class="hint">{{t .Lang "backup.note"}}</p>
           </div>
-        </section>
+        </details>
 
       </div>
     </div>
-  </div>
+  </main>
 </div>
 
 <script>
@@ -419,7 +419,7 @@
     function sync() {
       var selected = document.querySelector('input[name="ar_scope"]:checked').value === "selected";
       boxes.forEach(function (b) { b.disabled = !selected; });
-      wrap.classList.toggle("is-off", !selected);
+      wrap.hidden = !selected;
     }
     radios.forEach(function (r) { r.addEventListener("change", sync); });
     sync();
@@ -432,20 +432,44 @@
     fileInput.addEventListener("change", function () { if (fileInput.files[0]) form.submit(); });
   })();
 
-  // Side navigation: highlight the section being read.
+  // Open the linked section or the card containing a server response.
+  // Leave other open cards intact so navigating never discards a draft.
   (function () {
     var links = [].slice.call(document.querySelectorAll("#settings-nav a"));
-    if (!("IntersectionObserver" in window)) return;
     var byId = {};
     links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+    function highlight(id) {
+      links.forEach(function(a) {
+        var active = a === byId[id];
+        a.classList.toggle("active", active);
+        if (active) a.setAttribute("aria-current", "location");
+        else a.removeAttribute("aria-current");
+      });
+    }
+    function open(id, scroll) {
+      if (!Object.prototype.hasOwnProperty.call(byId, id)) return false;
+      var card = $(id);
+      card.open = true;
+      highlight(id);
+      if (scroll) card.scrollIntoView({block:"start"});
+      return true;
+    }
+    links.forEach(function (a) {
+      a.addEventListener("click", function () { open(a.getAttribute("href").slice(1), false); });
+    });
+    window.addEventListener("hashchange", function () { open(location.hash.slice(1), true); });
+    var feedback = document.querySelector(".set-card[data-feedback]");
+    // POST feedback takes priority over a stale URL fragment.
+    if (feedback) open(feedback.id, true);
+    else open(location.hash.slice(1), true);
+    if (!("IntersectionObserver" in window)) return;
     var visible = {};
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) { visible[e.target.id] = e.isIntersecting; });
       var current = Object.keys(byId).filter(function (id) { return visible[id]; })[0];
-      if (current) links.forEach(function (a) { a.classList.toggle("active", a === byId[current]); });
-    }, { rootMargin: "-80px 0px -55% 0px" });
-    Object.keys(byId).forEach(function (id) { var el = $(id); if (el) io.observe(el); });
-    var first = links[0]; if (first) first.classList.add("active");
+      if (current) highlight(current);
+    }, {rootMargin:"-80px 0px -55% 0px"});
+    Object.keys(byId).forEach(function (id) { io.observe($(id)); });
   })();
 })();
 </script>

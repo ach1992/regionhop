@@ -10,7 +10,7 @@
   <div class="topbar">
     <div class="brand"><div class="brand-mark">R</div>regionhop</div>
     <div class="nav-actions">
-      <select class="lang-switch" onchange="location.search='?lang='+this.value">
+      <select class="lang-switch" aria-label="{{t .Lang "nav.language"}}" onchange="location.search='?lang='+this.value">
         {{$cur := .Lang}}{{range langs}}<option value="{{.Code}}" {{if eq .Code $cur}}selected{{end}}>{{.Native}}</option>{{end}}
       </select>
       <a class="btn btn-ghost btn-sm" href="{{url "/settings"}}">{{t .Lang "nav.credentials"}}</a>
@@ -18,7 +18,7 @@
     </div>
   </div>
 
-  <div class="main">
+  <main class="main dashboard-main">
     {{if .UpdateAvailable}}
     <div class="alert alert-update" style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap">
       <span>{{tHTML .Lang "update.available" .LatestVersion .CurrentVersion}}</span>
@@ -32,49 +32,51 @@
       <div class="desc">{{t .Lang "tunnels.desc"}}</div>
     </div>
 
-    <div class="card">
-      <h2>{{t .Lang "add.title"}}</h2>
-      {{template "location-form" .}}
-    </div>
+    <details class="add-location" id="add-location">
+      <summary class="btn btn-primary"><span aria-hidden="true" class="disclosure-mark"></span>{{t .Lang "add.title"}}</summary>
+      <div class="card add-location-card">
+        {{template "location-form" .}}
+      </div>
+    </details>
 
     {{if .Tunnels}}
     <div class="test-toolbar">
-      <div class="mode-tabs" id="probe-mode-tabs">
-        <button type="button" data-mode="tcp">{{t .Lang "probe.mode.tcp"}}</button>
-        <button type="button" data-mode="http">{{t .Lang "probe.mode.http"}}</button>
-        <button type="button" data-mode="real" class="active">{{t .Lang "probe.mode.real"}}</button>
-        <button type="button" data-mode="google">{{t .Lang "probe.mode.google"}}</button>
-        <button type="button" data-mode="download">{{t .Lang "probe.mode.download"}}</button>
-        <button type="button" data-mode="upload">{{t .Lang "probe.mode.upload"}}</button>
+      <div class="mode-tabs" id="probe-mode-tabs" role="group" aria-label="{{t .Lang "probe.check"}}">
+        <button type="button" data-mode="tcp" aria-pressed="false">{{t .Lang "probe.mode.tcp"}}</button>
+        <button type="button" data-mode="http" aria-pressed="false">{{t .Lang "probe.mode.http"}}</button>
+        <button type="button" data-mode="real" aria-pressed="true" class="active">{{t .Lang "probe.mode.real"}}</button>
+        <button type="button" data-mode="google" aria-pressed="false">{{t .Lang "probe.mode.google"}}</button>
+        <button type="button" data-mode="download" aria-pressed="false">{{t .Lang "probe.mode.download"}}</button>
+        <button type="button" data-mode="upload" aria-pressed="false">{{t .Lang "probe.mode.upload"}}</button>
       </div>
-      <label id="probe-aggregate-label" hidden><input id="probe-aggregate" type="checkbox"> {{t .Lang "probe.aggregate"}}</label>
-      <button type="button" class="btn-sm" id="probe-test-all">{{t .Lang "probe.testall"}}</button>
-      <span class="note" title="{{t .Lang "probe.tooltip"}}">ⓘ</span>
+      <label class="check probe-aggregate" id="probe-aggregate-label" hidden><input id="probe-aggregate" type="checkbox"> {{t .Lang "probe.aggregate"}}</label>
+      <button type="button" class="btn-muted btn-sm" id="probe-test-all">{{t .Lang "probe.testall"}}</button>
+      <details class="probe-help more"><summary>{{t .Lang "probe.help"}}</summary><p class="hint">{{t .Lang "probe.tooltip"}}</p></details>
     </div>
     {{end}}
     <div class="table-wrap">
-      <table>
-        <thead>
-          <tr><th>{{t .Lang "table.name"}}</th><th>{{t .Lang "table.region"}}</th><th>{{t .Lang "table.socks"}}</th><th>{{t .Lang "table.status"}}</th><th>{{t .Lang "table.flag"}}</th><th id="probe-result-title">{{t .Lang "probe.latency"}}</th><th>{{t .Lang "probe.check"}}</th><th>{{t .Lang "table.actions"}}</th></tr>
+      <table class="tunnel-table" role="table">
+        <thead role="rowgroup">
+          <tr role="row"><th scope="col" role="columnheader">{{t .Lang "table.name"}}</th><th scope="col" role="columnheader">{{t .Lang "table.region"}}</th><th scope="col" role="columnheader">{{t .Lang "table.socks"}}</th><th scope="col" role="columnheader">{{t .Lang "table.status"}}</th><th scope="col" role="columnheader">{{t .Lang "table.flag"}}</th><th scope="col" role="columnheader" id="probe-result-title">{{t .Lang "probe.latency"}}</th><th scope="col" role="columnheader">{{t .Lang "probe.check"}}</th><th scope="col" role="columnheader">{{t .Lang "table.actions"}}</th></tr>
         </thead>
-        <tbody>
+        <tbody role="rowgroup">
         {{$lang := .Lang}}
         {{range .Tunnels}}
-        <tr data-tunnel="{{.Name}}">
-          <td data-role="name">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
-          <td class="mono" data-role="region">{{.Region}}</td>
-          <td class="mono" data-role="binding" dir="ltr">{{.Binding}}</td>
-          <td><span class="badge {{.StatusClass}}" data-role="status" data-status="{{.Status}}">{{t $lang (printf "status.%s" .Status)}}</span></td>
-          <td title="{{.ExitRegion}}" data-role="exit">
+        <tr data-tunnel="{{.Name}}" role="row">
+          <td role="cell" data-role="name">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</td>
+          <td role="cell" class="mono" data-role="region" data-label="{{t $lang "table.region"}}">{{.Region}}</td>
+          <td role="cell" class="mono" data-role="binding" data-label="{{t $lang "table.socks"}}" dir="ltr">{{.Binding}}</td>
+          <td role="cell" class="status-cell" data-label="{{t $lang "table.status"}}"><span class="badge {{.StatusClass}}" data-role="status" data-status="{{.Status}}">{{t $lang (printf "status.%s" .Status)}}</span></td>
+          <td role="cell" title="{{.ExitRegion}}" data-role="exit" data-label="{{t $lang "table.flag"}}">
             {{if .ExitFlagURL}}<img src="{{.ExitFlagURL}}" alt="{{.ExitRegion}}" width="20" height="15" style="vertical-align:middle;border-radius:2px">{{else if eq .Status "active"}}<span class="note">…</span>{{else}}<span class="note">—</span>{{end}}
           </td>
-          <td class="mono" data-role="latency">—</td>
-          <td>
-            <button type="button" class="check-btn" data-role="check-btn" title="{{t $lang "probe.check"}}">
-              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2L3 14h7l-1 8 11-13h-7l1-7z"/></svg>
+          <td role="cell" class="mono probe-result" data-role="latency" data-label="{{t $lang "probe.latency"}}" aria-live="polite">—</td>
+          <td role="cell" class="check-cell" data-label="{{t $lang "probe.check"}}">
+            <button type="button" class="check-btn" data-role="check-btn" aria-label="{{t $lang "probe.check"}}" title="{{t $lang "probe.check"}}">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2L3 14h7l-1 8 11-13h-7l1-7z"/></svg>
             </button>
           </td>
-          <td>
+          <td role="cell" class="actions-cell">
             <div class="actions">
               <a class="btn btn-ghost btn-sm" href="{{url "/tunnels/"}}{{.Name}}/edit">{{t $lang "action.edit"}}</a>
               <form class="inline js-tunnel-action" data-action="restart" method="post" action="{{url "/tunnels/"}}{{.Name}}/restart"><button class="btn-muted btn-sm" type="submit">{{t $lang "action.restart"}}</button></form>
@@ -86,16 +88,16 @@
           </td>
         </tr>
         {{else}}
-        <tr class="empty-row"><td colspan="8">{{t .Lang "table.empty"}}</td></tr>
+        <tr class="empty-row" role="row"><td role="cell" colspan="8">{{t .Lang "table.empty"}}</td></tr>
         {{end}}
         </tbody>
       </table>
     </div>
-    <template id="empty-row-template"><tr class="empty-row"><td colspan="8">{{t .Lang "table.empty"}}</td></tr></template>
+    <template id="empty-row-template"><tr class="empty-row" role="row"><td role="cell" colspan="8">{{t .Lang "table.empty"}}</td></tr></template>
     <div class="note" style="margin-top:1rem">
       regionhop v{{.CurrentVersion}}{{if .CoreVersion}} ({{tf .Lang "footer.core" .CoreVersion}}){{end}} — {{t .Lang "footer.credit"}}
     </div>
-  </div>
+  </main>
 </div>
 <script>
 // Polls /tunnels-status and patches status badges + exit flags in place,
@@ -199,6 +201,10 @@
 
       fetch(form.action, { method: "POST", credentials: "same-origin" })
         .then(function (r) {
+          if (r.redirected && new URL(r.url).pathname === {{url "/login"}}) {
+            window.location.assign(r.url);
+            return;
+          }
           if (!r.ok) return r.text().then(function (t) { throw new Error(t || r.status); });
           if (action === "remove" && tr) {
             var tbody = tr.parentNode;
@@ -206,6 +212,8 @@
             if (!tbody.querySelector("tr[data-tunnel]")) {
               var tmpl = document.getElementById("empty-row-template");
               if (tmpl) tbody.appendChild(tmpl.content.cloneNode(true));
+              var toolbar = document.querySelector(".test-toolbar");
+              if (toolbar) toolbar.hidden = true;
             }
           } else if (window.__regionhopPoll) {
             window.__regionhopPoll();
@@ -233,7 +241,9 @@
   function currentMode() { return mode + (speedMode(mode) && aggregate.checked ? "-aggregate" : ""); }
   function resultTitle() {
     aggregateLabel.hidden = !speedMode(mode);
-    document.getElementById("probe-result-title").textContent = speedMode(mode) ? {{t .Lang "probe.throughput"}} : {{t .Lang "probe.latency"}};
+    var label = speedMode(mode) ? {{t .Lang "probe.throughput"}} : {{t .Lang "probe.latency"}};
+    document.getElementById("probe-result-title").textContent = label;
+    document.querySelectorAll('[data-role="latency"]').forEach(function (el) { el.setAttribute("data-label", label); });
   }
   function changedSelection() {
     selection++;
@@ -257,7 +267,10 @@
       mode = nextMode;
       changedSelection();
     }
-    tabsEl.querySelectorAll("button").forEach(function (b) { b.classList.toggle("active", b === btn); });
+    tabsEl.querySelectorAll("button").forEach(function (b) {
+      b.classList.toggle("active", b === btn);
+      b.setAttribute("aria-pressed", String(b === btn));
+    });
   });
 
   function testRow(tr, m, selected) {
@@ -275,40 +288,57 @@
     return fetch({{url "/tunnels/"}} + encodeURIComponent(name) + "/test?mode=" + m, {
       method: "POST", credentials: "same-origin"
     })
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (r.redirected && new URL(r.url).pathname === {{url "/login"}}) {
+          window.location.assign(r.url);
+          return null;
+        }
+        return r.json();
+      })
       .then(function (res) {
-        if (selected !== selection || m !== currentMode()) return;
+        if (!res || selected !== selection || m !== currentMode()) return;
         if (res.speed) {
           var sp = res.speed;
           latencyEl.textContent = res.ok && Number.isFinite(sp.mbps) ? sp.mbps.toFixed(2) + " Mbps" : (sp.error || res.error || timeoutMsg);
-          var detail = document.createElement("div");
-          detail.className = "note";
-          detail.dir = "ltr";
-          var deliveryLabel = sp.direction === "upload" ?
-            (sp.confirmation === "receipt" ? {{t .Lang "probe.receipt"}} : {{t .Lang "probe.accepted"}}) + ": " : "";
-          detail.textContent = deliveryLabel + sp.bytes + "/" + sp.expectedBytes + " B · " + Math.round(sp.durationMs) + " ms · " + sp.completed + "/" + sp.flows;
-          latencyEl.appendChild(detail);
-          if (sp.direction === "upload") {
-            var uploadDetail = document.createElement("div");
-            uploadDetail.className = "note";
-            uploadDetail.textContent = {{t .Lang "probe.attempted"}} + ": " + (sp.attemptedBytes || 0) + " B";
-            latencyEl.appendChild(uploadDetail);
+          if (sp.expectedBytes > 0 && sp.flows > 0) {
+            var detail = document.createElement("div");
+            detail.className = "note";
+            detail.dir = "ltr";
+            var deliveryLabel = sp.direction === "upload" ?
+              (sp.confirmation === "receipt" ? {{t .Lang "probe.receipt"}} : {{t .Lang "probe.accepted"}}) + ": " : "";
+            detail.textContent = deliveryLabel + sp.bytes + "/" + sp.expectedBytes + " B · " + Math.round(sp.durationMs) + " ms · " + sp.completed + "/" + sp.flows;
+            latencyEl.appendChild(detail);
+            if (sp.direction === "upload") {
+              var uploadDetail = document.createElement("div");
+              uploadDetail.className = "note";
+              uploadDetail.textContent = {{t .Lang "probe.attempted"}} + ": " + (sp.attemptedBytes || 0) + " B";
+              latencyEl.appendChild(uploadDetail);
+            }
           }
-          latencyEl.title = sp.proxyProtocol || "";
-        } else if (m === "google") {
-          // Green OK / red Blocked; the reason Google gave is in the tooltip.
+          if (sp.proxyProtocol) {
+            var protocol = document.createElement("div");
+            protocol.className = "note";
+            protocol.textContent = sp.proxyProtocol;
+            latencyEl.appendChild(protocol);
+          }
+        } else if (m === "google" && res.ok && res.google) {
+          // A failed request is not a confirmed Google block.
           latencyEl.textContent = "";
           var badge = document.createElement("span");
           var good = res.google === "ok";
           badge.className = "badge " + (good ? "active" : "inactive");
           badge.textContent = good ? googleOK : googleBlocked;
-          badge.title = res.detail || res.error || "";
           latencyEl.appendChild(badge);
+          if (res.detail || res.error) {
+            var reason = document.createElement("div");
+            reason.className = "note";
+            reason.textContent = res.detail || res.error;
+            latencyEl.appendChild(reason);
+          }
         } else if (res.ok) {
           latencyEl.textContent = res.latencyMs + " ms";
         } else {
-          latencyEl.textContent = timeoutMsg;
-          latencyEl.title = res.error || "";
+          latencyEl.textContent = res.error || timeoutMsg;
         }
         if (res.ok && res.ip) {
           // The address comes from a third-party service: DOM text only, never innerHTML.

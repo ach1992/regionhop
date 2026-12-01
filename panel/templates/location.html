@@ -7,7 +7,7 @@
 {{if .Font}}<style>body{font-family:"{{.Font}}",sans-serif}</style>{{end}}
 </head>
 <body><div class="page"><div class="topbar"><div class="brand"><div class="brand-mark">R</div>regionhop</div><a class="btn btn-ghost btn-sm" href="{{url "/"}}">{{t .Lang "nav.dashboard"}}</a></div>
-<main class="main"><div class="card"><h2>{{if .Form.Editing}}{{t .Lang "action.edit"}}{{else}}{{t .Lang "add.title"}}{{end}}</h2>
+<main class="main location-main"><div class="page-header"><h1>{{if .Form.Editing}}{{t .Lang "action.edit"}}{{else}}{{t .Lang "add.title"}}{{end}}</h1></div><div class="card">
 {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 {{template "location-form" .}}
 </div></main></div></body></html>
@@ -35,24 +35,24 @@
       <div>
         <label class="location-check"><input type="checkbox" name="protocol" value="socks5" {{if $f.Socks}}checked{{end}}> SOCKS5</label>
         <div class="location-grid" data-when="socks">
-          <div class="field"><label for="location-socks-mode">{{t $lang "location.port"}}</label>
-            <select id="location-socks-mode" name="socks_port_mode"><option value="auto" {{if not $f.SocksPort}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if $f.SocksPort}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
-          <div class="field" data-when="socks-manual"><label for="location-socks-port">{{t $lang "location.port"}}</label><input id="location-socks-port" type="number" name="socks_port" min="1" max="65535" value="{{if $f.SocksPort}}{{$f.SocksPort}}{{end}}" dir="ltr"></div>
+          <div class="field"><label for="location-socks-mode">{{t $lang "location.port_mode"}}</label>
+            <select id="location-socks-mode" name="socks_port_mode"><option value="auto" {{if ne $f.SocksPortMode "manual"}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if eq $f.SocksPortMode "manual"}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
+          <div class="field" data-when="socks-manual"><label for="location-socks-port">{{t $lang "location.port"}}</label><input id="location-socks-port" type="number" name="socks_port" min="1" max="65535" value="{{$f.SocksPortValue}}" dir="ltr"></div>
         </div>
       </div>
       <div>
         <label class="location-check"><input type="checkbox" name="protocol" value="http" {{if $f.HTTP}}checked{{end}}> HTTP Proxy</label>
         <div class="location-grid" data-when="http">
-          <div class="field"><label for="location-http-mode">{{t $lang "location.port"}}</label>
-            <select id="location-http-mode" name="http_port_mode"><option value="auto" {{if not $f.HTTPPort}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if $f.HTTPPort}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
-          <div class="field" data-when="http-manual"><label for="location-http-port">{{t $lang "location.port"}}</label><input id="location-http-port" type="number" name="http_port" min="1" max="65535" value="{{if $f.HTTPPort}}{{$f.HTTPPort}}{{end}}" dir="ltr"></div>
+          <div class="field"><label for="location-http-mode">{{t $lang "location.port_mode"}}</label>
+            <select id="location-http-mode" name="http_port_mode"><option value="auto" {{if ne $f.HTTPPortMode "manual"}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if eq $f.HTTPPortMode "manual"}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
+          <div class="field" data-when="http-manual"><label for="location-http-port">{{t $lang "location.port"}}</label><input id="location-http-port" type="number" name="http_port" min="1" max="65535" value="{{$f.HTTPPortValue}}" dir="ltr"></div>
         </div>
       </div>
     </div>
   </fieldset>
   <fieldset class="location-fieldset"><legend>{{t $lang "location.access"}}</legend>
     <div class="location-grid">
-      <div class="field"><label for="location-access">{{t $lang "location.access"}}</label>
+      <div class="field"><label for="location-access" class="sr-only">{{t $lang "location.access"}}</label>
         <select id="location-access" name="network_access">
           <option value="local" {{if eq $f.Access "local"}}selected{{end}}>{{t $lang "location.local"}}</option>
           <option value="allowlist" {{if eq $f.Access "allowlist"}}selected{{end}}>{{t $lang "location.allowlist"}}</option>
@@ -88,14 +88,17 @@
   <fieldset class="location-fieldset"><legend>{{t $lang "smart.title"}}</legend>
     <input type="hidden" name="smart_present" value="1">
     <label class="location-check"><input type="checkbox" name="smart_enabled" {{if $f.Smart.Enabled}}checked{{end}}> {{t $lang "smart.enable"}}</label>
-    <div class="location-grid">
-      <div class="field"><label for="smart-download">{{t $lang "smart.download"}}</label><input id="smart-download" type="number" name="smart_download" min="0" step="any" dir="ltr" value="{{if $f.Smart.DownloadMbps}}{{$f.Smart.DownloadMbps}}{{end}}"></div>
-      <div class="field"><label for="smart-upload">{{t $lang "smart.upload"}}</label><input id="smart-upload" type="number" name="smart_upload" min="0" step="any" dir="ltr" value="{{if $f.Smart.UploadMbps}}{{$f.Smart.UploadMbps}}{{end}}"></div>
-      <div class="field"><label for="smart-interval">{{t $lang "smart.interval"}}</label><input id="smart-interval" type="number" name="smart_interval" min="1" step="1" dir="ltr" value="{{if $f.Smart.IntervalMinutes}}{{$f.Smart.IntervalMinutes}}{{end}}"></div>
+    <details class="smart-options more" {{if or $f.Smart.Enabled $f.SmartDownloadValue $f.SmartUploadValue $f.SmartIntervalValue}}open{{end}}>
+      <summary>{{t $lang "smart.targets"}}</summary>
+      <div class="location-grid">
+      <div class="field"><label for="smart-download">{{t $lang "smart.download"}}</label><input id="smart-download" type="number" name="smart_download" min="0" step="any" dir="ltr" value="{{$f.SmartDownloadValue}}"></div>
+      <div class="field"><label for="smart-upload">{{t $lang "smart.upload"}}</label><input id="smart-upload" type="number" name="smart_upload" min="0" step="any" dir="ltr" value="{{$f.SmartUploadValue}}"></div>
+      <div class="field"><label for="smart-interval">{{t $lang "smart.interval"}}</label><input id="smart-interval" type="number" name="smart_interval" min="1" step="1" dir="ltr" value="{{$f.SmartIntervalValue}}"></div>
     </div>
-    <div class="card-sub">{{t $lang "smart.help"}}</div>
+      <div class="card-sub">{{t $lang "smart.help"}}</div>
+    </details>
   </fieldset>
-  <div class="actions"><button type="submit">{{if $f.Editing}}{{t $lang "location.save"}}{{else}}{{t $lang "add.submit"}}{{end}}</button>{{if $f.Editing}}<a class="btn btn-ghost" href="{{url "/"}}">{{t $lang "nav.dashboard"}}</a>{{end}}</div>
+  <div class="actions"><button type="submit">{{if $f.Editing}}{{t $lang "location.save"}}{{else}}{{t $lang "add.submit"}}{{end}}</button><a class="btn btn-ghost" href="{{url "/"}}">{{t $lang "action.cancel"}}</a></div>
 </form>
 <script>
 (function(){
@@ -116,6 +119,15 @@
     selected('password').required=auth&&!{{if $f.HasPassword}}true{{else}}false{{end}};
     form.querySelector('[name="protocol"][value="socks5"]').setCustomValidity(socks||http?'':{{t $lang "location.select_protocol"}});
   }
+  var smartOptions=form.querySelector('.smart-options');
+  selected('smart_enabled').addEventListener('change',function(){
+    if(this.checked) smartOptions.open=true;
+  });
+  // A closed disclosure must not trap focus on invalid native controls.
+  form.addEventListener('invalid',function(event){
+    var details=event.target.closest('details');
+    if(details) details.open=true;
+  },true);
   form.addEventListener('change',update);update();
 })();
 </script>
