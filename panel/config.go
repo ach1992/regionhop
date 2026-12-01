@@ -129,6 +129,12 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 		}
 	}
 
+	// An explicit Location override wins over imported JSON, including
+	// case-insensitive aliases. Inherit leaves the native configuration intact.
+	if t.SSHChannelWindowSize != nil {
+		setConfigValue(cfg, "SSHChannelWindowSize", *t.SSHChannelWindowSize)
+	}
+
 	// Sane defaults — only if the user's JSON didn't already set them.
 	setDefault(cfg, "DisableLocalHTTPProxy", true)
 	setDefault(cfg, "EmitDiagnosticNotices", true)

@@ -34,6 +34,10 @@ type Tunnel struct {
 	AuthRequired    bool              `json:"auth_required,omitempty"`
 	SocksUsername   string            `json:"socks_username,omitempty"`
 	SocksPassword   string            `json:"socks_password,omitempty"`
+
+	// Nil inherits the imported deployment configuration. On edit, omission
+	// preserves the existing override; an explicit zero clears it.
+	SSHChannelWindowSize *int `json:"ssh_channel_window_size,omitempty"`
 }
 
 // Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.

@@ -184,6 +184,15 @@ are separated into attempted request-body bytes and completed/accepted
 flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
 
+An optional per-location SSH channel window overrides the imported Psiphon
+`SSHChannelWindowSize` for that location only. The unit is a maximum-sized
+32 KiB SSH packet (Core-supported values 1–128); with no override the imported
+configuration is inherited, including the native default of 4 if unset.
+Larger windows may improve high-latency download throughput, but can also
+increase interactive latency or reduce upload performance. Leave inheritance
+in place unless representative measurements justify a change. This is not a
+rate limit, a tunnel-pool setting, or a guarantee of speed.
+
 Smart Optimization is off unless enabled for a location. In **Add location**
 or **Edit**, enable automatic quality selection and open **Speed targets and
 interval**. Set download and upload objectives independently (blank or zero
@@ -512,8 +521,11 @@ Zero selects an automatic port (retains the current port on edit). Use
 `network_access` = `local`, `allowlist`, or `public`; set `allowed_cidrs`
 for an allowlist, and optionally `listen_interface`, `auth_required`,
 `socks_username`, and `socks_password`. The latter two are shared by both
-protocols. A blank password on an authenticated edit retains the current
-password. Public access without authentication additionally requires
+protocols. To set the optional native channel window, include
+`"ssh_channel_window_size":8` inside `location`. Omit the field to inherit on
+create or preserve its existing setting on edit; send `0` to restore inheritance.
+The value is included in exported Location settings and backups when set. A
+blank password on an authenticated edit retains the current password. Public access without authentication additionally requires
 `"confirm_public":true` at the top level. Keep input JSON containing secrets
 private. The control socket is available only to its service account/root;
 offline start/stop/restart remains available to root when the panel is stopped.

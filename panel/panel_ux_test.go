@@ -23,6 +23,7 @@ func TestLocationFormRetainsInputOnEarlyValidation(t *testing.T) {
 		"username": {"fixture-user"}, "password": {"fixture-private-password"},
 		"smart_present": {"1"}, "smart_enabled": {"on"}, "smart_download": {"42.5"},
 		"smart_upload": {"7"}, "smart_interval": {"invalid"},
+		"ssh_channel_window_size": {"8"},
 	}
 	request := func(path string) *http.Request {
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
@@ -41,6 +42,8 @@ func TestLocationFormRetainsInputOnEarlyValidation(t *testing.T) {
 			"value=\"allowlist\" selected", "value=\"all\" selected", "192.0.2.1,2001:db8::/64",
 			"value=\"fixture-user\"", "value=\"42.5\"", "value=\"7\"", "value=\"invalid\"",
 			"name=\"smart_enabled\" checked", "class=\"smart-options more\" open",
+			"class=\"window-options more\" open",
+			"name=\"ssh_channel_window_size\" type=\"number\" min=\"0\" max=\"128\" step=\"1\" value=\"8\"",
 			"value=\"socks5\" checked", "value=\"http\" checked",
 		} {
 			if !strings.Contains(body, want) {
@@ -67,7 +70,7 @@ func TestLocationFormRetainsInputOnEarlyValidation(t *testing.T) {
 	a.handleEdit(w, request("/tunnels/fixture/edit"), "fixture")
 	check(w, "renamed", "/tunnels/fixture/edit")
 	got := f.get(t, "fixture")
-	if got.label() != "fixture" || got.Smart.IntervalMinutes != 1440 {
+	if got.label() != "fixture" || got.Smart.IntervalMinutes != 1440 || got.SSHChannelWindowSize == nil || *got.SSHChannelWindowSize != 8 {
 		t.Fatal("invalid edit changed stored location")
 	}
 }

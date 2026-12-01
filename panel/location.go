@@ -23,9 +23,28 @@ func (t Tunnel) accessMode() string {
 	return t.Access
 }
 
+// The pinned Core uses 1–128 maximum-sized SSH packets (32 KiB each).
+// Outside that range it silently falls back to its default. Report invalid
+// overrides here rather than saving a value which the Core will ignore.
+const maxSSHChannelWindowSize = 128
+
 // Normalize the input before persistence. A blank password on an unrelated
 // edit retains the current password; disabling authentication clears it.
 func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
+	if t.SSHChannelWindowSize == nil && previous != nil {
+		t.SSHChannelWindowSize = previous.SSHChannelWindowSize
+	}
+	if t.SSHChannelWindowSize != nil {
+		size := *t.SSHChannelWindowSize
+		switch {
+		case size == 0:
+			t.SSHChannelWindowSize = nil
+		case size < 0 || size > maxSSHChannelWindowSize:
+			return t, fmt.Errorf("SSH channel window must be 1–%d packets, or inherit (0)", maxSSHChannelWindowSize)
+		default:
+			t.SSHChannelWindowSize = &size
+		}
+	}
 	if t.Smart == nil && previous != nil {
 		t.Smart = previous.Smart
 	}

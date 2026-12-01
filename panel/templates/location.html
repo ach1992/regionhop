@@ -15,7 +15,7 @@
 {{define "location-form"}}
 {{$f := .Form}}{{$lang := .Lang}}
 <form class="location-form" method="post" action="{{if $f.Editing}}{{url "/tunnels/"}}{{$f.ID}}/edit{{else}}{{url "/tunnels/add"}}{{end}}">
-  <div class="location-grid">
+  <div class="location-grid location-identity">
     <div class="field"><label for="location-name">{{t $lang "add.name"}}</label>
       <input type="text" id="location-name" name="name" value="{{$f.Name}}" placeholder="{{t $lang "add.name.placeholder"}}" required pattern="[a-z0-9][a-z0-9\-]{0,61}" dir="ltr">
       {{if $f.Editing}}<small class="note">ID: {{$f.ID}}</small>{{end}}
@@ -30,29 +30,30 @@
       <input type="text" id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
     </div>
   </div>
-  <fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
+  <div class="location-band"><fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
     <div class="location-grid">
-      <div>
+      <div class="location-protocol">
         <label class="location-check"><input type="checkbox" name="protocol" value="socks5" {{if $f.Socks}}checked{{end}}> SOCKS5</label>
-        <div class="location-grid" data-when="socks">
+        <div class="location-ports" data-when="socks">
           <div class="field"><label for="location-socks-mode">{{t $lang "location.port_mode"}}</label>
             <select id="location-socks-mode" name="socks_port_mode"><option value="auto" {{if ne $f.SocksPortMode "manual"}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if eq $f.SocksPortMode "manual"}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
           <div class="field" data-when="socks-manual"><label for="location-socks-port">{{t $lang "location.port"}}</label><input id="location-socks-port" type="number" name="socks_port" min="1" max="65535" value="{{$f.SocksPortValue}}" dir="ltr"></div>
         </div>
       </div>
-      <div>
+      <div class="location-protocol">
         <label class="location-check"><input type="checkbox" name="protocol" value="http" {{if $f.HTTP}}checked{{end}}> HTTP Proxy</label>
-        <div class="location-grid" data-when="http">
+        <div class="location-ports" data-when="http">
           <div class="field"><label for="location-http-mode">{{t $lang "location.port_mode"}}</label>
             <select id="location-http-mode" name="http_port_mode"><option value="auto" {{if ne $f.HTTPPortMode "manual"}}selected{{end}}>{{t $lang "location.automatic"}}</option><option value="manual" {{if eq $f.HTTPPortMode "manual"}}selected{{end}}>{{t $lang "location.manual"}}</option></select></div>
           <div class="field" data-when="http-manual"><label for="location-http-port">{{t $lang "location.port"}}</label><input id="location-http-port" type="number" name="http_port" min="1" max="65535" value="{{$f.HTTPPortValue}}" dir="ltr"></div>
         </div>
       </div>
     </div>
-  </fieldset>
+  </fieldset></div>
+  <div class="location-band location-split">
   <fieldset class="location-fieldset"><legend>{{t $lang "location.access"}}</legend>
     <div class="location-grid">
-      <div class="field"><label for="location-access" class="sr-only">{{t $lang "location.access"}}</label>
+      <div class="field"><label for="location-access">{{t $lang "location.access_mode"}}</label>
         <select id="location-access" name="network_access">
           <option value="local" {{if eq $f.Access "local"}}selected{{end}}>{{t $lang "location.local"}}</option>
           <option value="allowlist" {{if eq $f.Access "allowlist"}}selected{{end}}>{{t $lang "location.allowlist"}}</option>
@@ -66,11 +67,11 @@
           <option value="custom" {{if eq $f.InterfaceMode "custom"}}selected{{end}}>{{t $lang "location.custom_interface"}}</option>
         </select>
       </div>
-      <div class="field" data-when="interface"><label for="location-interface">{{t $lang "location.interface"}}</label><input type="text" id="location-interface" name="interface_name" list="location-interfaces" value="{{$f.InterfaceName}}" dir="ltr">
+      <div class="field location-full" data-when="interface"><label for="location-interface">{{t $lang "location.interface_name"}}</label><input type="text" id="location-interface" name="interface_name" list="location-interfaces" value="{{$f.InterfaceName}}" dir="ltr">
         <datalist id="location-interfaces">{{range $f.Interfaces}}<option value="{{.}}">{{end}}</datalist>
       </div>
     </div>
-    <div class="field" data-when="allowlist"><label for="location-allowed">{{t $lang "location.allowlist"}} (IP / CIDR)</label><textarea id="location-allowed" name="allowed_cidrs" rows="3" dir="ltr" placeholder="192.0.2.1&#10;2001:db8::/64">{{$f.Allowed}}</textarea></div>
+    <div class="field location-allowlist" data-when="allowlist"><label for="location-allowed">{{t $lang "location.allowlist"}} (IP / CIDR)</label><textarea id="location-allowed" name="allowed_cidrs" rows="2" dir="ltr" placeholder="192.0.2.1&#10;2001:db8::/64">{{$f.Allowed}}</textarea></div>
     <div class="card-sub">{{t $lang "location.host_firewall"}}</div>
   </fieldset>
   <fieldset class="location-fieldset"><legend>{{t $lang "location.authentication"}}</legend>
@@ -85,12 +86,14 @@
       <label class="location-check"><input type="checkbox" name="confirm_public"> {{t $lang "location.public_warning"}}</label>
     </div>
   </fieldset>
+  </div>
+  <div class="location-band location-split">
   <fieldset class="location-fieldset"><legend>{{t $lang "smart.title"}}</legend>
     <input type="hidden" name="smart_present" value="1">
     <label class="location-check"><input type="checkbox" name="smart_enabled" {{if $f.Smart.Enabled}}checked{{end}}> {{t $lang "smart.enable"}}</label>
     <details class="smart-options more" {{if or $f.Smart.Enabled $f.SmartDownloadValue $f.SmartUploadValue $f.SmartIntervalValue}}open{{end}}>
       <summary>{{t $lang "smart.targets"}}</summary>
-      <div class="location-grid">
+      <div class="location-grid location-smart-inputs">
       <div class="field"><label for="smart-download">{{t $lang "smart.download"}}</label><input id="smart-download" type="number" name="smart_download" min="0" step="any" dir="ltr" value="{{$f.SmartDownloadValue}}"></div>
       <div class="field"><label for="smart-upload">{{t $lang "smart.upload"}}</label><input id="smart-upload" type="number" name="smart_upload" min="0" step="any" dir="ltr" value="{{$f.SmartUploadValue}}"></div>
       <div class="field"><label for="smart-interval">{{t $lang "smart.interval"}}</label><input id="smart-interval" type="number" name="smart_interval" min="1" step="1" dir="ltr" value="{{$f.SmartIntervalValue}}"></div>
@@ -98,6 +101,18 @@
       <div class="card-sub">{{t $lang "smart.help"}}</div>
     </details>
   </fieldset>
+  <fieldset class="location-fieldset"><legend>{{t $lang "location.advanced"}}</legend>
+    <details class="window-options more" {{if $f.SSHChannelWindowValue}}open{{end}}>
+      <summary>{{t $lang "location.window"}} <span class="location-summary-state" id="window-state"></span></summary>
+      <div class="location-details">
+        <div class="field"><label for="ssh-window">{{t $lang "location.window_label"}}</label>
+          <input id="ssh-window" name="ssh_channel_window_size" type="number" min="0" max="{{$f.SSHChannelWindowMax}}" step="1" value="{{$f.SSHChannelWindowValue}}" placeholder="{{t $lang "location.window_inherit"}}" dir="ltr" aria-describedby="window-help">
+        </div>
+        <div class="card-sub" id="window-help">{{tf $lang "location.window_help" $f.SSHChannelWindowMax}}</div>
+      </div>
+    </details>
+  </fieldset>
+  </div>
   <div class="actions"><button type="submit">{{if $f.Editing}}{{t $lang "location.save"}}{{else}}{{t $lang "add.submit"}}{{end}}</button><a class="btn btn-ghost" href="{{url "/"}}">{{t $lang "action.cancel"}}</a></div>
 </form>
 <script>
@@ -119,14 +134,24 @@
     selected('password').required=auth&&!{{if $f.HasPassword}}true{{else}}false{{end}};
     form.querySelector('[name="protocol"][value="socks5"]').setCustomValidity(socks||http?'':{{t $lang "location.select_protocol"}});
   }
+  var windowInput=selected('ssh_channel_window_size');
+  var windowState=form.querySelector('#window-state');
+  function updateWindow(){
+    var value=windowInput.value;
+    var inherit=value===''||Number(value)===0;
+    windowState.textContent='· '+(inherit?{{t $lang "location.window_inherit_short"}}:{{t $lang "location.window_packets"}}.replace('%s',value));
+  }
+  windowInput.addEventListener('input',updateWindow);
+  updateWindow();
   var smartOptions=form.querySelector('.smart-options');
   selected('smart_enabled').addEventListener('change',function(){
     if(this.checked) smartOptions.open=true;
   });
   // A closed disclosure must not trap focus on invalid native controls.
   form.addEventListener('invalid',function(event){
-    var details=event.target.closest('details');
-    if(details) details.open=true;
+    for(var node=event.target.parentElement;node;node=node.parentElement){
+      if(node.tagName==='DETAILS') node.open=true;
+    }
   },true);
   form.addEventListener('change',update);update();
 })();
