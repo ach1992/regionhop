@@ -117,6 +117,8 @@ Psiphon 需要一份由 [Psiphon Inc.](https://psiphon.ca) 作为注册合作伙
 
 **测速与智能优化：** 选择 Download 或 Upload，需要时开启 Concurrent。传输失败不会被当作零速率。在 Add/Edit location 中启用 Smart Optimization，分别设置下载与上传目标及检查间隔后保存。该功能默认关闭，目标并非限速；同地区切换服务器可能改变出口 IP。实际速度和服务商支持不作保证。详见[测速与智能优化](README.md#throughput-diagnostics-and-smart-optimization)及 [UDP/DNS/QUIC](README.md#socks5-udp-dns-and-quic)。
 
+在 Add/Edit 表单的 **高级调优 → SSH 通道窗口** 中可单独设置线路的窗口大小。留空或填 0 继承全局设置（核心默认值为 4）；有效值为 1–128，单位为 32 KiB 数据包。较大的窗口可能提高下载速度，但也可能增加延迟或降低上传速度。详见[调优指南](README.md#throughput-diagnostics-and-smart-optimization)。
+
 ## 可用地区
 
 以下为建议地区，也可选择 **Any (no preference)** 或自定义两字母地区代码。实际可用地区由服务提供方决定。

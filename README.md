@@ -184,8 +184,9 @@ are separated into attempted request-body bytes and completed/accepted
 flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
 
-An optional per-location SSH channel window overrides the imported Psiphon
-`SSHChannelWindowSize` for that location only. The unit is a maximum-sized
+In **Add location** or **Edit**, open **Advanced tuning → SSH channel window**
+to optionally override the imported Psiphon `SSHChannelWindowSize` for that
+location only. Leave the field blank or enter 0 to restore inheritance. The unit is a maximum-sized
 32 KiB SSH packet (Core-supported values 1–128); with no override the imported
 configuration is inherited, including the native default of 4 if unset.
 Larger windows may improve high-latency download throughput, but can also
