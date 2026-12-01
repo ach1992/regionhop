@@ -12,8 +12,6 @@ Web panel + SSH CLI. Native SOCKS5 and HTTP proxies; local-only by default.
 [![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%2FFedora%2FArch%20(systemd)-informational)](install.sh)
 [![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
-![Dashboard](docs/screenshots/dashboard.png)
-
 </div>
 
 ---
@@ -27,6 +25,7 @@ Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). Se
 - [Install](#install)
 - [Before you add a location](#before-you-add-a-location)
 - [Using it](#using-it)
+- [Throughput diagnostics and Smart Optimization](#throughput-diagnostics-and-smart-optimization)
 - [SOCKS5 UDP, DNS and QUIC](#socks5-udp-dns-and-quic)
 - [Available regions](#available-regions)
 - [Exit region](#exit-region)
@@ -58,6 +57,7 @@ a `psictl` command.
 - 🖥 **Web panel** — bcrypt-hashed password, signed session cookies, login-attempt lockout, random listen port chosen at install time
 - 📡 **Real connection status** — the dashboard shows *connecting* vs. *active* based on the tunnel's own notices, plus the exit region and flag once it lands
 - 🕒 **Auto restart** — restart all your locations, or just the ones you pick, on a schedule you choose (every N hours, days or weeks) from the panel's Settings page, so connections don't go stale over days of uptime
+- **Throughput and Smart Optimization** — on-demand Download/Upload tests and opt-in same-region quality selection with independent per-location speed objectives
 - 🌐 **Exit IP check** — the latency test also shows the address websites see for traffic through each location
 - 🔀 **Upstream proxy** — on servers whose network blocks Psiphon, send every tunnel through a SOCKS/HTTP proxy or a V2Ray link (VLESS/VMess/Trojan/Shadowsocks, run by a bundled Xray) first — see [Upstream](#upstream)
 - 🤖 **Telegram bot** — manage the panel from Telegram with buttons: add a location, restart, test, remove, get the backup
@@ -125,7 +125,7 @@ Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
 [Psiphon Inc.](https://psiphon.ca) as a registered partner — regionhop has no
 way to generate or fetch this, and doesn't ship any of it. Paste your own
-config as a JSON object into the panel's **Psiphon config** page (or via the
+config as a JSON object into **Settings → Psiphon config** in the panel (or via the
 installer's **Set Psiphon PropagationChannelId/SponsorId** menu option)
 before adding your first location; every location added afterwards picks it
 up automatically.
@@ -139,8 +139,12 @@ policy and authentication also take precedence over global deployment JSON.
 
 Open the panel URL printed at the end of setup, sign in, and:
 
-1. **Psiphon config** (top-right) — paste your deployment config once
-2. **Add location** — name, region (including custom two-letter codes), SOCKS5 and/or HTTP, automatic or manual ports, network access and optional authentication
+1. **Settings → Psiphon config** — paste your deployment config once
+2. Open **Add location** (collapsed by default). Set the name, region
+   (including custom two-letter codes), SOCKS5 and/or HTTP, automatic or manual
+   ports, network access and optional authentication. Existing locations stay
+   the primary dashboard content; on narrow screens their endpoints and
+   actions remain visible.
 3. Watch the status badge go **connecting** → **active**, and the Exit
    column fill in with the region Psiphon actually landed on
 4. **Edit** / **Restart** / **Stop** / **Remove** / **Logs** per location, as needed. Renaming changes the displayed label without changing the service ID, data path or Xray tag.
@@ -149,10 +153,11 @@ Open the panel URL printed at the end of setup, sign in, and:
    `api.ipify.org` (with `checkip.amazonaws.com` as a fallback) — those
    services see only the exit address, never your own. The **Google** tab
    instead checks whether Google serves Gemini to that exit IP: a green
-   **OK** or a red **Blocked** (hover it for the reason). *Blocked* means
-   Google answered with an error such as `403`, a CAPTCHA / `429`, a redirect
-   to somewhere unexpected, or a page that is not the Gemini app, or that
-   Google could not be reached at all.
+   **OK** or a red **Blocked**, with the reason shown in the result.
+   *Blocked* indicates a reached service that did not provide the expected
+   Gemini app (for example, a `403`, CAPTCHA / `429`, or unexpected redirect).
+   A failed connection is reported as a diagnostic error, not a confirmed
+   Google block.
 6. **Auto restart** (Settings page) restarts running locations on a
    schedule of 1 hour to 365 days — all of them, or only the ones you tick. It
    restarts one location at a time about 3 seconds apart, leaves stopped
@@ -179,10 +184,11 @@ are separated into attempted request-body bytes and completed/accepted
 flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
 
-Smart Optimization is off unless enabled for a location. Set the download
-and upload objectives independently (zero disables that objective), and
-choose the check interval in minutes. These are objectives, never rate
-limits. Two consecutive valid below-target observations are required;
+Smart Optimization is off unless enabled for a location. In **Add location**
+or **Edit**, enable automatic quality selection and open **Speed targets and
+interval**. Set download and upload objectives independently (blank or zero
+disables that objective), choose the check interval in minutes, and save.
+These are objectives, never rate limits. Two consecutive valid below-target observations are required;
 the Core evaluates an alternative from the same provider-reported region,
 then repeats both measurements. It keeps the existing tunnel if the
 alternative is invalid or fails the comparison. Current TCP/UDP
@@ -355,8 +361,8 @@ no outbound requests, no third-party service involved.
 
 ## Upstream
 
-If the server's own network blocks or throttles Psiphon, set an upstream on
-the **Psiphon config** page. Every location then connects to Psiphon through
+If the server's own network blocks or throttles Psiphon, configure
+**Settings → Upstream**. Every location then connects to Psiphon through
 it, and running locations are restarted to pick up the change:
 
 - **SOCKS / HTTP proxy** — a URL like `socks5://127.0.0.1:1080` or
@@ -373,7 +379,7 @@ temporary Xray on a spare local port) and shows ✓ with the exit IP and the
 time, or ✕ with the reason. `socks4a://` can't be tested this way (Psiphon
 itself supports it).
 
-The upstream is included in [backups](#updating) too.
+The upstream is included in the JSON backup available under **Settings → Backup**.
 
 ## Connect it to 3x-ui
 
@@ -514,10 +520,10 @@ offline start/stop/restart remains available to root when the panel is stopped.
 
 ## Updating
 
-The dashboard shows a banner (checked hourly, or on demand via the **Check
-for updates** button at the bottom of the page) when a newer release is
-published, with an **Update now** button right there — clicking it runs the
-update in the background and restarts the panel automatically.
+The panel checks for a newer published release hourly and shows a dashboard
+banner with **Update now** when one is available. For an on-demand check,
+run `psictl check-update` or choose the check option in the installer menu.
+**Update now** runs the update in the background and restarts the panel.
 
 That button triggers a fixed, root-owned update helper through a narrowly
 scoped NOPASSWD `sudoers` rule (see [Security model](#security-model)) —
