@@ -28,9 +28,36 @@ func (t Tunnel) accessMode() string {
 // overrides here rather than saving a value which the Core will ignore.
 const maxSSHChannelWindowSize = 128
 
+// MAX_TUNNEL_POOL_SIZE in the pinned Core controller. Imported native JSON
+// keeps its existing behavior; this is the effective per-Location override.
+const maxTunnelPoolSize = 32
+
 // Normalize the input before persistence. A blank password on an unrelated
 // edit retains the current password; disabling authentication clears it.
 func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
+	if t.TunnelPoolSize == nil && previous != nil {
+		t.TunnelPoolSize = previous.TunnelPoolSize
+	}
+	if t.TunnelPoolSize != nil {
+		size := *t.TunnelPoolSize
+		switch {
+		case size == 0:
+			t.TunnelPoolSize = nil
+		case size < 0 || size > maxTunnelPoolSize:
+			return t, fmt.Errorf("tunnel pool size must be 1–%d, or inherit (0)", maxTunnelPoolSize)
+		default:
+			t.TunnelPoolSize = &size
+		}
+	}
+
+	if t.Tuning == nil && previous != nil {
+		t.Tuning = previous.Tuning
+	}
+	if t.Tuning != nil {
+		copy := *t.Tuning
+		t.Tuning = &copy
+	}
+
 	if t.SSHChannelWindowSize == nil && previous != nil {
 		t.SSHChannelWindowSize = previous.SSHChannelWindowSize
 	}

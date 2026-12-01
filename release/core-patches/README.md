@@ -39,6 +39,14 @@ are produced from that patched tree.
   TCP/UDP dispatch and synchronous listener API remain intact. Shutdown
   interrupts tracked pending negotiations as well as established connections.
 
+- `0007-native-adaptive-tuning.patch`: opt-in adaptive native SSH receive
+  credit and quality-aware proxy scheduling. Shared passive quality and
+  scheduling logic is staged from `panel/quality`; channel credit accounting
+  belongs to SSH, connection ownership and eligible-tunnel selection to Core.
+  Existing fixed/inherited windows, peer transmit credit, packet channels,
+  upstream control-plane selection and default round-robin remain intact.
+  No service wrapper, extra probe loop or forced reconnect is introduced.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the
