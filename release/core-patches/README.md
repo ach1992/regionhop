@@ -33,6 +33,12 @@ are produced from that patched tree.
   `apply-core-patches.sh`; the isolated real server test verifies
   promotion and predecessor restoration without provider credentials.
 
+- `0006-concurrent-socks-negotiation.patch`: independently negotiates
+  accepted SOCKS connections to avoid client-latency head-of-line blocking.
+  Peer policy, credential verification, the existing negotiation deadline,
+  TCP/UDP dispatch and synchronous listener API remain intact. Shutdown
+  interrupts tracked pending negotiations as well as established connections.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the
