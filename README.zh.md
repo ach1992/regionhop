@@ -123,6 +123,8 @@ Psiphon 需要一份由 [Psiphon Inc.](https://psiphon.ca) 作为注册合作伙
 
 在 Add/Edit 表单的 **高级调优 → SSH 通道窗口** 中可单独设置线路的窗口大小。留空或填 0 继承全局设置（核心默认值为 4）；有效值为 1–128，单位为 32 KiB 数据包。较大的窗口可能提高下载速度，但也可能增加延迟或降低上传速度。详见[调优指南](README.md#throughput-diagnostics-and-smart-optimization)。
 
+Adaptive Window 和 Quality-aware Pool 的效果取决于路径和负载；启用前请与默认模式比较吞吐量及延迟。
+
 ## 可用地区
 
 以下为建议地区，也可选择 **Any (no preference)** 或自定义两字母地区代码。实际可用地区由服务提供方决定。
