@@ -48,7 +48,7 @@ func TestPoolOrder(t *testing.T) {
 		want    []int
 	}{
 		{"unknown RR", []PoolSample{{}, {}, {}}, []int{0, 1, 2}},
-		{"learn", []PoolSample{{Open: 20 * ms}, {}, {Open: 40 * ms}}, []int{1, 0, 2}},
+		{"no common signal RR", []PoolSample{{Open: 20 * ms}, {}, {Open: 40 * ms}}, []int{0, 1, 2}},
 		{"same kind", []PoolSample{{Open: 5 * ms, RTT: 30 * ms}, {RTT: 20 * ms}}, []int{1, 0}},
 		{"not incomparable", []PoolSample{{Open: 5 * ms}, {RTT: 20 * ms}}, []int{0, 1}},
 		{"latency", []PoolSample{{Open: 100 * ms}, {Open: 20 * ms}}, []int{1, 0}},
@@ -108,5 +108,38 @@ func TestPoolSchedulerSharesRecoveryAndMembership(t *testing.T) {
 	got := scheduler.Order(newKeys, samples)
 	if len(got) != 2 || scheduler.credit != nil {
 		t.Fatal("incomparable signal did not reset scheduler", got)
+	}
+}
+
+func TestPoolFallbackRepeatedUnsampledAndRecovery(t *testing.T) {
+	var scheduler PoolScheduler[int]
+	now := time.Now()
+	known, unknown := NewPathQuality(time.Minute), NewPathQuality(time.Minute)
+	known.ObserveOpen(now, 20*time.Millisecond)
+	paths := []*PathQuality{known, unknown}
+	cursor := 0
+	// An ordinary rejected open produces no sample. RR must still
+	// advance each time, regardless of the unknown member's idle load.
+	for turn := 0; turn < 12; turn++ {
+		keys := []int{cursor, 1 - cursor}
+		samples := []PoolSample{paths[keys[0]].PoolSample(now, 0), paths[keys[1]].PoolSample(now, 0)}
+		order := scheduler.Order(keys, samples)
+		if order[0] != 0 || order[1] != 1 {
+			t.Fatalf("turn %d: lost RR on missing evidence: %v", turn, order)
+		}
+		cursor = 1 - keys[order[0]]
+	}
+	unknown.ObserveOpen(now, 100*time.Millisecond)
+	if got := scheduler.Order([]int{1, 0}, []PoolSample{unknown.PoolSample(now, 0), known.PoolSample(now, 0)}); got[0] != 1 {
+		t.Fatal("successful learning did not restore quality selection", got)
+	}
+	later := now.Add(2 * time.Minute)
+	unknown.ObserveOpen(later, 10*time.Millisecond)
+	if got := scheduler.Order([]int{0, 1}, []PoolSample{known.PoolSample(later, 0), unknown.PoolSample(later, 0)}); got[0] != 0 || scheduler.credit != nil {
+		t.Fatal("stale evidence did not restore RR", got)
+	}
+	known.ObserveOpen(later, 80*time.Millisecond)
+	if got := scheduler.Order([]int{0, 1}, []PoolSample{known.PoolSample(later, 0), unknown.PoolSample(later, 0)}); got[0] != 1 {
+		t.Fatal("recovered path did not relearn", got)
 	}
 }

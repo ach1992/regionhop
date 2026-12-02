@@ -53,7 +53,12 @@ func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
 	if t.Tuning == nil && previous != nil {
 		t.Tuning = previous.Tuning
 	}
-	if t.Tuning != nil {
+	// Omission was resolved above. Explicit off and the pre-feature nil
+	// value render the same native config; store one canonical disabled
+	// state so an unchanged form save does not restart a running service.
+	if !t.Tuning.Enabled() {
+		t.Tuning = nil
+	} else {
 		copy := *t.Tuning
 		t.Tuning = &copy
 	}

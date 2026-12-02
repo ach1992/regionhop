@@ -207,7 +207,7 @@ func (p *PathQuality) PoolSample(now time.Time, load int) PoolSample {
 // PoolScheduler is a smooth weighted round-robin scheduler owned by a single
 // native Controller (the caller serializes use). The weights are derived from
 // passive comparable service latency and outstanding channel ownership.
-// It preserves a learning turn for an unsampled path and a nonzero share for
+// It preserves native RR without comparable evidence and a nonzero share for
 // every measured eligible path. A lower score is never an exclusion or a
 // destination-policy bypass. State is only for current native tunnel identities.
 type PoolScheduler[K comparable] struct {
@@ -231,17 +231,11 @@ func (p *PoolScheduler[K]) Order(keys []K, samples []PoolSample) []int {
 		return order
 	}
 	if !allOpen && !allRTT {
-		// No comparable common signal: use RR, not incomparable scores.
-		// Give an idle unsampled path a learning turn, not a flood of
-		// concurrent requests while its first observation is pending.
+		// Without a common comparable signal preserve the caller's exact
+		// native RR order. Its normal turns also provide passive learning.
+		// Prioritizing an unsampled path can starve a working path when
+		// ordinary destination rejections never produce a quality sample.
 		p.credit = nil
-		sort.SliceStable(order, func(i, j int) bool {
-			a, b := samples[order[i]], samples[order[j]]
-			unknown := func(s PoolSample) bool {
-				return s.Load == 0 && s.Open == 0 && s.RTT == 0 && s.Timeout == 0
-			}
-			return unknown(a) && !unknown(b)
-		})
 		return order
 	}
 	costs := make([]float64, len(samples))

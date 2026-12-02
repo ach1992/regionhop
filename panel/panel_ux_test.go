@@ -242,3 +242,69 @@ func TestTuningLocationFormLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestTuningDisabledFormDoesNotRestart(t *testing.T) {
+	f := newLocationFixture(t)
+	a := &app{locationStore: &f.manager, creds: f.manager.creds}
+	oldAvailable := portAvailable
+	portAvailable = func(int) bool { return true }
+	t.Cleanup(func() { portAvailable = oldAvailable })
+	values := url.Values{
+		"name": {"fixture"}, "region": {"CH"}, "network_access": {"local"},
+		"protocol": {"socks5"}, "socks_port_mode": {"manual"}, "socks_port": {"17801"},
+		"smart_present": {"1"}, "ssh_channel_window_size": {""},
+	}
+	submit := func(edit bool) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/", strings.NewReader(values.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		if edit {
+			a.handleEdit(w, r, "fixture")
+		} else {
+			a.handleAdd(w, r)
+		}
+		if w.Code != 303 {
+			t.Fatalf("save: %d %s", w.Code, w.Body.String())
+		}
+	}
+	submit(false) // pre-feature form, already has the existing Smart state.
+	before := f.get(t, "fixture")
+	if before.Tuning != nil {
+		t.Fatal("pre-feature fixture tuning")
+	}
+	path := filepath.Join(f.manager.configs, "fixture.json")
+	config, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values.Set("tuning_present", "1")
+	values.Set("tunnel_pool_size", "")
+	f.calls = nil
+	submit(true)
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(config, after) || !reflect.DeepEqual(before, f.get(t, "fixture")) || len(f.calls) != 0 || f.states["fixture"] != "active" {
+		t.Fatalf("disabled no-op mutated location: calls=%v err=%v", f.calls, err)
+	}
+	values.Set("adaptive_window", "on")
+	submit(true)
+	if !f.get(t, "fixture").Tuning.WindowEnabled() {
+		t.Fatal("explicit on lost")
+	}
+	values.Del("tuning_present")
+	values.Del("adaptive_window")
+	submit(true)
+	if !f.get(t, "fixture").Tuning.WindowEnabled() {
+		t.Fatal("legacy edit cleared enabled state")
+	}
+	values.Set("tuning_present", "1")
+	submit(true)
+	if f.get(t, "fixture").Tuning != nil {
+		t.Fatal("explicit off is not canonical")
+	}
+	f.calls = nil
+	submit(true)
+	if len(f.calls) != 0 {
+		t.Fatalf("second disabled save mutated service: %v", f.calls)
+	}
+}

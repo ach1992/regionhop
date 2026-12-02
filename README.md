@@ -218,7 +218,8 @@ round-robin selection unless explicitly changed.
 - **Quality-aware Pool** weights new proxy connections among currently
   eligible, established tunnels using comparable recent native open/keepalive
   latency and outstanding channel ownership. Unknown/stale measurements
-  fall back to learning turns and round-robin. No tunnel is excluded merely
+  fall back to the native round-robin order, which also provides learning turns.
+  No tunnel is excluded merely
   because of its score. Existing connections and UDP associations stay on
   their original carrier; UDP carrier negotiation and fallback are preserved.
   The configured pool size is a request, not a guarantee of available tunnels.
