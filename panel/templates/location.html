@@ -102,13 +102,31 @@
     </details>
   </fieldset>
   <fieldset class="location-fieldset"><legend>{{t $lang "location.advanced"}}</legend>
-    <details class="window-options more" {{if $f.SSHChannelWindowValue}}open{{end}}>
+    <input type="hidden" name="tuning_present" value="1">
+    <details class="window-options more" {{if or $f.SSHChannelWindowValue $f.Tuning.AdaptiveWindow}}open{{end}}>
       <summary>{{t $lang "location.window"}} <span class="location-summary-state" id="window-state"></span></summary>
       <div class="location-details">
         <div class="field"><label for="ssh-window">{{t $lang "location.window_label"}}</label>
           <input id="ssh-window" name="ssh_channel_window_size" type="number" min="0" max="{{$f.SSHChannelWindowMax}}" step="1" value="{{$f.SSHChannelWindowValue}}" placeholder="{{t $lang "location.window_inherit"}}" dir="ltr" aria-describedby="window-help">
         </div>
         <div class="card-sub" id="window-help">{{tf $lang "location.window_help" $f.SSHChannelWindowMax}}</div>
+        <div class="location-tuning-option">
+          <label class="location-check"><input type="checkbox" name="adaptive_window" aria-describedby="adaptive-window-help" {{if $f.Tuning.AdaptiveWindow}}checked{{end}}> {{t $lang "location.adaptive_window"}}</label>
+          <div class="card-sub" id="adaptive-window-help">{{t $lang "location.adaptive_window_help"}}</div>
+        </div>
+      </div>
+    </details>
+    <details class="pool-options more" {{if or $f.TunnelPoolValue $f.Tuning.QualityAwarePool}}open{{end}}>
+      <summary>{{t $lang "location.pool"}} <span class="location-summary-state" id="pool-state"></span></summary>
+      <div class="location-details">
+        <div class="field"><label for="tunnel-pool">{{t $lang "location.pool_label"}}</label>
+          <input id="tunnel-pool" name="tunnel_pool_size" type="number" min="0" max="{{$f.TunnelPoolMax}}" step="1" value="{{$f.TunnelPoolValue}}" placeholder="{{t $lang "location.window_inherit"}}" dir="ltr" aria-describedby="pool-help">
+        </div>
+        <div class="card-sub" id="pool-help">{{tf $lang "location.pool_help" $f.TunnelPoolMax}}</div>
+        <div class="location-tuning-option">
+          <label class="location-check"><input type="checkbox" name="quality_aware_pool" aria-describedby="quality-pool-help" {{if $f.Tuning.QualityAwarePool}}checked{{end}}> {{t $lang "location.quality_pool"}}</label>
+          <div class="card-sub" id="quality-pool-help">{{t $lang "location.quality_pool_help"}}</div>
+        </div>
       </div>
     </details>
   </fieldset>
@@ -134,15 +152,22 @@
     selected('password').required=auth&&!{{if $f.HasPassword}}true{{else}}false{{end}};
     form.querySelector('[name="protocol"][value="socks5"]').setCustomValidity(socks||http?'':{{t $lang "location.select_protocol"}});
   }
-  var windowInput=selected('ssh_channel_window_size');
-  var windowState=form.querySelector('#window-state');
-  function updateWindow(){
-    var value=windowInput.value;
-    var inherit=value===''||Number(value)===0;
-    windowState.textContent='· '+(inherit?{{t $lang "location.window_inherit_short"}}:{{t $lang "location.window_packets"}}.replace('%s',value));
+  function bindTuningState(inputName, toggleName, stateID, valueLabel){
+    var input=selected(inputName), toggle=selected(toggleName), state=form.querySelector('#'+stateID);
+    function updateState(){
+      var value=input.value;
+      var inherit=value===''||Number(value)===0;
+      if(!input.validity.valid){state.textContent='· '+{{t $lang "location.tuning_invalid"}};return;}
+      var manual=inherit?{{t $lang "location.window_inherit_short"}}:valueLabel.replace('%s',value);
+      var mode=toggle.checked?{{t $lang "location.tuning_on"}}:{{t $lang "location.tuning_off"}};
+      state.textContent='· '+manual+' · '+mode;
+    }
+    input.addEventListener('input',updateState);
+    toggle.addEventListener('change',updateState);
+    updateState();
   }
-  windowInput.addEventListener('input',updateWindow);
-  updateWindow();
+  bindTuningState('ssh_channel_window_size','adaptive_window','window-state',{{t $lang "location.window_packets"}});
+  bindTuningState('tunnel_pool_size','quality_aware_pool','pool-state',{{t $lang "location.pool_requested"}});
   var smartOptions=form.querySelector('.smart-options');
   selected('smart_enabled').addEventListener('change',function(){
     if(this.checked) smartOptions.open=true;

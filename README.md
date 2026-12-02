@@ -200,8 +200,11 @@ increase interactive latency or reduce upload performance. Leave inheritance
 in place unless representative measurements justify a change. This is not a
 rate limit, a tunnel-pool setting, or a guarantee of speed.
 
-Two additional, independent, opt-in native tuning options are available via
-the Location control JSON (see [Managing it over SSH](#managing-it-over-ssh)).
+Two independent, opt-in native tuning options are available in the same
+**Advanced tuning** section of Add/Edit and via the Location control JSON
+(see [Managing it over SSH](#managing-it-over-ssh)). Open **Tunnel Pool** to
+set the requested pool size (1–32, or blank/0 to inherit the imported
+configuration) and enable quality-aware selection.
 Existing locations retain their fixed/inherited window, pool size, and
 round-robin selection unless explicitly changed.
 
