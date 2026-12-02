@@ -179,7 +179,8 @@ reported as an error, not zero Mbps. Measured speed includes HTTPS setup
 and transfer time; short samples are not sustained capacity guarantees.
 Manual proxy measurements do not assert Core protocol or region from
 asynchronous journal notices. Native automatic comparisons report the
-exact measured tunnel protocol and provider-reported region. Upload bytes
+exact measured member/candidate diagnostic IDs, tunnel protocol and
+provider-reported region. Upload bytes
 are separated into attempted request-body bytes and completed/accepted
 flows. The public test origin confirms HTTP
 acceptance; a controlled origin can additionally return an exact receipt.
@@ -226,8 +227,7 @@ round-robin selection unless explicitly changed.
 
 These options require no extra speed-test traffic, new processes, or periodic
 service restarts. They can be used independently of Smart Optimization,
-which retains its existing single-tunnel candidate selection scope. Neither
-option guarantees bandwidth, IP stability, or provider availability.
+including for multi-tunnel pools. Neither option guarantees bandwidth, IP stability, or provider availability.
 Quality-aware Pool can improve some workloads and worsen others, including
 aggregate throughput or loaded latency. Compare against the fixed/round-robin
 baseline under representative workloads before enabling either option.
@@ -239,21 +239,34 @@ Smart Optimization is off unless enabled for a location. In **Add location**
 or **Edit**, enable automatic quality selection and open **Speed targets and
 interval**. Set download and upload objectives independently (blank or zero
 disables that objective), choose the check interval in minutes, and save.
-These are objectives, never rate limits. Two consecutive valid below-target observations are required;
-the Core evaluates an alternative from the same provider-reported region,
-then repeats both measurements. It keeps the existing tunnel if the
-alternative is invalid or fails the comparison. Current TCP/UDP
-associations remain on their original tunnel until they close; new
-connections use the verified replacement. A failed replacement can
-restore its still-live predecessor. Native reconnection remains available
-when no predecessor survives. This is not a guarantee against ordinary
-network failures or operator stop/restart.
+These are objectives, never rate limits. Each scheduled location check measures
+one established member using its exact native channels. Members are selected
+in least-recently-checked order, with independent history for each tunnel
+generation. For a stable pool of N eligible members, a full pass normally
+requires N check intervals (plus diagnostic scheduling delays); the same
+member must have two consecutive valid below-target observations. The existing
+location interval and shared diagnostic budget are unchanged; pool size does
+not multiply simultaneous speed tests.
 
-Automatic selection currently operates with one established native
-tunnel, not with a configured multi-tunnel pool, split/direct routing,
-light proxy, packet TUN mode, or explicit target server. It does not
-change the provider's protocol policy, available capacity, or server
-eligibility. The existing scheduler coordinates checks across locations;
+The Core evaluates a distinct eligible alternative from the same provider-reported
+region and repeats the comparison against that exact incumbent. Invalid or
+insufficient improvements retain the working member. Promotion replaces only
+that member's active slot. Other members and existing TCP, HTTP and UDP
+associations are unaffected by the elective change. New connections use the
+active pool; each retired member drains its existing channels naturally. While
+a predecessor drains or completes native shutdown, its successor is not
+replaced again. Finalization runs independently of pool management, so other
+members can still be optimized or recovered. If a replacement fails, its own still-live
+predecessor can be restored. Otherwise normal native recovery applies. Ordinary
+pool establishment/recovery takes precedence over elective optimization.
+Requested pool size is not a guarantee of actual availability, and new
+connections may use different egress IPs.
+
+Automatic selection supports established native single- and multi-tunnel pools;
+split/direct routing, light proxy, packet TUN mode, and explicit target server
+modes remain outside its scope. It does not change provider policy or guarantee
+uninterrupted connectivity during ordinary network failures or operator
+stop/restart. The existing scheduler coordinates checks across locations;
 stopped locations are not started by optimization. Manual and automatic
 throughput checks share a native-owner-backed diagnostic slot, including
 across panel restarts. If a canceled check has a pending native SSH open,

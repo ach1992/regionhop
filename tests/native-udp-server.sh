@@ -54,7 +54,7 @@ sudo unshare -n -m --propagation private bash -c '
 ' _ "$work" "$parent"
 
 # The two new optimizers must also coexist with Smart promotion and draining
-# of existing connections when its single-established-tunnel scope applies.
+# of existing single-tunnel connections.
 for scenario in drain rollback; do
   sudo unshare -n -m --propagation private bash -c '
     set -euo pipefail
@@ -65,5 +65,19 @@ for scenario in drain rollback; do
     export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_SMART_SERVER=1
     export REGIONHOP_NATIVE_SMART_SCENARIO="$3" REGIONHOP_NATIVE_SMART_CARRIER=udpgw REGIONHOP_NATIVE_SMART_TUNING=1
     exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartSelection$" -test.timeout=180s
+  ' _ "$work" "$parent" "$scenario"
+done
+
+# Exercise exact multi-member promotion, healthy sibling traffic, independently
+# owned UDP associations, natural retirement and predecessor recovery.
+for scenario in rollback drain; do
+  sudo unshare -n -m --propagation private bash -c '
+    set -euo pipefail
+    [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
+    ip link set lo up
+    for n in 2 3 4 5; do ip addr add "192.0.2.$n/32" dev lo; done
+    export TMPDIR=/tmp REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_SMART_POOL=1
+    export REGIONHOP_NATIVE_SMART_POOL_SCENARIO="$3"
+    exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartPool$" -test.timeout=180s
   ' _ "$work" "$parent" "$scenario"
 done
