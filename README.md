@@ -228,6 +228,9 @@ These options require no extra speed-test traffic, new processes, or periodic
 service restarts. They can be used independently of Smart Optimization,
 which retains its existing single-tunnel candidate selection scope. Neither
 option guarantees bandwidth, IP stability, or provider availability.
+Quality-aware Pool can improve some workloads and worsen others, including
+aggregate throughput or loaded latency. Compare against the fixed/round-robin
+baseline under representative workloads before enabling either option.
 For enabled tuning, the native aggregate `RegionHopAdaptiveTuning` journal
 notice summarizes observations, selection counts and window changes without
 recording destinations, credentials or payloads.
