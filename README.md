@@ -254,8 +254,9 @@ insufficient improvements retain the working member. Promotion replaces only
 that member's active slot. Other members and existing TCP, HTTP and UDP
 associations are unaffected by the elective change. New connections use the
 active pool; each retired member drains its existing channels naturally. While
-a predecessor is draining, its successor is not replaced again, but other
-members can still be optimized. If a replacement fails, its own still-live
+a predecessor drains or completes native shutdown, its successor is not
+replaced again. Finalization runs independently of pool management, so other
+members can still be optimized or recovered. If a replacement fails, its own still-live
 predecessor can be restored. Otherwise normal native recovery applies. Ordinary
 pool establishment/recovery takes precedence over elective optimization.
 Requested pool size is not a guarantee of actual availability, and new

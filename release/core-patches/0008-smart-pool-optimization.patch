@@ -1,5 +1,5 @@
 diff --git a/psiphon/controller.go b/psiphon/controller.go
-index 9770027..1040010 100644
+index 9770027..d05a889 100644
 --- a/psiphon/controller.go
 +++ b/psiphon/controller.go
 @@ -175,11 +175,13 @@ func NewController(config *Config) (controller *Controller, err error) {
@@ -21,7 +21,16 @@ index 9770027..1040010 100644
  
  		untunneledSplitTunnelClassifications: lrucache.NewWithLRU(
  			splitTunnelClassificationTTL,
-@@ -1474,6 +1476,9 @@ loop:
+@@ -1452,6 +1454,8 @@ loop:
+ 			smart.finish(regionHopQualityReport{Outcome: "no eligible candidate within diagnostic budget; retained"})
+ 		case <-smart.drainTick:
+ 			smart.reap()
++		case <-smart.drainDone:
++			smart.reconcileDrains()
+ 
+ 		case <-controller.signalRestartEstablishing:
+ 
+@@ -1474,6 +1478,9 @@ loop:
  			}
  			NoticeWarning("tunnel failed: %s", failedTunnel.dialParams.ServerEntry.GetDiagnosticID())
  			controller.terminateTunnel(failedTunnel)
@@ -31,7 +40,7 @@ index 9770027..1040010 100644
  
  			// Clear the reference to this tunnel before calling startEstablishing,
  			// which will invoke a garbage collection.
-@@ -1532,7 +1537,7 @@ loop:
+@@ -1532,7 +1539,7 @@ loop:
  				// "take out" scheme that allows multiple concurrent requesters, the prune
  				// check does not.
  
@@ -40,7 +49,15 @@ index 9770027..1040010 100644
  
  				err := connectedTunnel.Activate(
  					controller.runCtx, controller, isStatusReporter)
-@@ -1682,7 +1687,11 @@ func (controller *Controller) SignalSeededNewSLOK() {
+@@ -1637,6 +1644,7 @@ loop:
+ 	smart.shutdown()
+ 	controller.stopEstablishing()
+ 	controller.terminateAllTunnels()
++	smart.waitDrains()
+ 	smart.workers.Wait()
+ 	smart.workerActive = false
+ 	smart.complete()
+@@ -1682,7 +1690,11 @@ func (controller *Controller) SignalSeededNewSLOK() {
  // detected that it has failed. The Controller will signal runTunnels to create
  // a new tunnel and/or remove the tunnel from the list of active tunnels.
  func (controller *Controller) SignalTunnelFailure(tunnel *Tunnel) {
@@ -53,7 +70,7 @@ index 9770027..1040010 100644
  	// Don't block. Assumes the receiver has a buffer large enough for
  	// the typical number of operated tunnels. In case there's no room,
  	// terminate the tunnel (runTunnels won't get a signal in this case,
-@@ -1716,14 +1725,10 @@ func (controller *Controller) registerTunnel(tunnel *Tunnel) bool {
+@@ -1716,14 +1728,10 @@ func (controller *Controller) registerTunnel(tunnel *Tunnel) bool {
  	}
  	// Perform a final check just in case we've established
  	// a duplicate connection.
@@ -72,7 +89,7 @@ index 9770027..1040010 100644
  	}
  	controller.establishedOnce = true
  	controller.tunnels = append(controller.tunnels, tunnel)
-@@ -1919,17 +1924,18 @@ func (controller *Controller) isActiveTunnelServerEntry(
+@@ -1919,17 +1927,18 @@ func (controller *Controller) isActiveTunnelServerEntry(
  	if controller.regionHopTrialRegion != "" && serverEntry.Region != controller.regionHopTrialRegion {
  		return true
  	}
@@ -98,7 +115,7 @@ index 9770027..1040010 100644
  		tunnelPoolSize = 1
  	}
 diff --git a/psiphon/regionhop_smart.go b/psiphon/regionhop_smart.go
-index 910645d..9d412da 100644
+index 910645d..a255a8b 100644
 --- a/psiphon/regionhop_smart.go
 +++ b/psiphon/regionhop_smart.go
 @@ -89,6 +89,8 @@ func (r *regionHopCheck) waitOpens(p *regionHopPendingOpens) {
@@ -110,7 +127,7 @@ index 910645d..9d412da 100644
  	Current           *quality.Pair       `json:"current,omitempty"`
  	Candidate         *quality.Pair       `json:"candidate,omitempty"`
  	Protocol          string              `json:"protocol,omitempty"`
-@@ -117,16 +119,110 @@ type regionHopSmart struct {
+@@ -117,16 +119,130 @@ type regionHopSmart struct {
  	activeCheck  *regionHopCheck
  	lastCanceled string
  
@@ -132,13 +149,33 @@ index 910645d..9d412da 100644
 +	cancel            context.CancelFunc
 +	search            <-chan time.Time
 +	incumbent, shadow *Tunnel
-+	// The runTunnels goroutine owns writes; tunnelMutex protects the
-+	// predecessor set from concurrent native establishment workers.
-+	// Each successor has its own recovery generation, never another
-+	// member's predecessor. A drain does not block other members.
-+	drains    map[*Tunnel]*Tunnel
-+	drainTick <-chan time.Time
-+	baseline  quality.Pair
++	// The runTunnels goroutine owns the predecessor records. tunnelMutex
++	// protects reservations against concurrent native establishment.
++	// Finalizers perform only native Close and signal completion; they
++	// never mutate the pool or hand off its reporter.
++	drains       map[*Tunnel]*regionHopDrain
++	drainTick    <-chan time.Time
++	drainDone    chan struct{}
++	drainWorkers sync.WaitGroup
++	baseline     quality.Pair
++}
++
++// One exact successor/predecessor pair. A non-nil done channel commits
++// the predecessor to closure before its worker can run: it can no longer
++// be restored, but its server and reporter remain reserved until Close
++// has actually returned. Only the worker closes done.
++type regionHopDrain struct {
++	predecessor *Tunnel
++	done        chan struct{}
++}
++
++func (d *regionHopDrain) completed() bool {
++	select {
++	case <-d.done:
++		return true
++	default:
++		return false
++	}
 +}
 +
 +type regionHopMember struct {
@@ -221,8 +258,8 @@ index 910645d..9d412da 100644
 +		}
 +	}
 +	if s := c.regionHopSmart; s != nil {
-+		for _, predecessor := range s.drains {
-+			if predecessor.dialParams.ServerEntry.IpAddress == ip {
++		for _, drain := range s.drains {
++			if drain.predecessor.dialParams.ServerEntry.IpAddress == ip {
 +				return true
 +			}
 +		}
@@ -231,7 +268,7 @@ index 910645d..9d412da 100644
  }
  
  func newRegionHopSmart(c *Controller) *regionHopSmart {
-@@ -309,18 +405,18 @@ func (s *regionHopSmart) start(r *regionHopCheck) {
+@@ -309,18 +425,18 @@ func (s *regionHopSmart) start(r *regionHopCheck) {
  	}
  	c := s.controller
  	c.tunnelMutex.Lock()
@@ -257,7 +294,7 @@ index 910645d..9d412da 100644
  		return
  	}
  	s.request = r
-@@ -417,8 +513,8 @@ func (s *regionHopSmart) current() bool {
+@@ -417,8 +533,8 @@ func (s *regionHopSmart) current() bool {
  	c := s.controller
  	c.tunnelMutex.Lock()
  	defer c.tunnelMutex.Unlock()
@@ -268,7 +305,7 @@ index 910645d..9d412da 100644
  }
  func (s *regionHopSmart) measured(r regionHopMeasured) {
  	if r.request != s.request || s.request == nil {
-@@ -430,24 +526,25 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
+@@ -430,24 +546,25 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
  		return
  	}
  	if s.ctx.Err() != nil {
@@ -299,7 +336,7 @@ index 910645d..9d412da 100644
  			report.Outcome = "targets met"
  			if s.settings.Below(r.current) {
  				report.Outcome = "first below-target sample; retained"
-@@ -469,8 +566,12 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
+@@ -469,8 +586,12 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
  		return
  	}
  	report, preferred := s.comparison(r)
@@ -314,7 +351,7 @@ index 910645d..9d412da 100644
  	}
  	s.finish(report)
  }
-@@ -480,7 +581,7 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
+@@ -480,7 +601,7 @@ func (s *regionHopSmart) measured(r regionHopMeasured) {
  func (s *regionHopSmart) recordSwitch(report *regionHopQualityReport) {
  	report.Outcome = "switched new flows to verified same-region tunnel"
  	report.Unmet = s.settings.Unmet(*report.Candidate)
@@ -323,7 +360,7 @@ index 910645d..9d412da 100644
  }
  
  // Keep the decision evidence and degradation history aligned. A repeated
-@@ -492,13 +593,15 @@ func (s *regionHopSmart) comparison(r regionHopMeasured) (regionHopQualityReport
+@@ -492,13 +613,15 @@ func (s *regionHopSmart) comparison(r regionHopMeasured) (regionHopQualityReport
  		Current: &r.current, Candidate: &r.candidate,
  		Protocol:          regionHopProtocol(s.incumbent),
  		CandidateProtocol: regionHopProtocol(s.shadow),
@@ -340,7 +377,7 @@ index 910645d..9d412da 100644
  		if r.repeatCandidate == nil {
  			report.CandidateProtocol = ""
  		}
-@@ -521,8 +624,11 @@ func (s *regionHopSmart) connected(t *Tunnel) bool {
+@@ -521,8 +644,11 @@ func (s *regionHopSmart) connected(t *Tunnel) bool {
  		s.finish(regionHopQualityReport{Outcome: "native route changed; retained"})
  		return false
  	}
@@ -354,7 +391,7 @@ index 910645d..9d412da 100644
  		s.controller.discardTunnel(t)
  		return true
  	}
-@@ -549,7 +655,9 @@ func (s *regionHopSmart) promote(req *regionHopCheck) bool {
+@@ -549,7 +675,9 @@ func (s *regionHopSmart) promote(req *regionHopCheck) bool {
  		return false
  	}
  	s.announce(next)
@@ -365,7 +402,7 @@ index 910645d..9d412da 100644
  	return true
  }
  
-@@ -563,31 +671,41 @@ func (s *regionHopSmart) commitPromotion(req *regionHopCheck) *Tunnel {
+@@ -563,31 +691,41 @@ func (s *regionHopSmart) commitPromotion(req *regionHopCheck) *Tunnel {
  	c := s.controller
  	old, next := s.incumbent, s.shadow
  	c.tunnelMutex.Lock()
@@ -397,9 +434,9 @@ index 910645d..9d412da 100644
  	s.shadow = nil
 -	s.draining = old
 +	if s.drains == nil {
-+		s.drains = make(map[*Tunnel]*Tunnel)
++		s.drains = make(map[*Tunnel]*regionHopDrain)
 +	}
-+	s.drains[next] = old
++	s.drains[next] = &regionHopDrain{predecessor: old}
 +	delete(s.members, old)
 +	s.member(next).checked = time.Now()
  	c.tunnelMutex.Unlock()
@@ -414,7 +451,7 @@ index 910645d..9d412da 100644
  	NoticeActiveTunnel(t.dialParams.ServerEntry.GetDiagnosticID(), regionHopProtocol(t))
  	NoticeConnectedServerRegion(regionHopRegion(t))
  	if err := PromoteServerEntry(s.controller.config, t.dialParams.ServerEntry.IpAddress); err != nil {
-@@ -595,78 +713,144 @@ func (s *regionHopSmart) announce(t *Tunnel) {
+@@ -595,78 +733,193 @@ func (s *regionHopSmart) announce(t *Tunnel) {
  	}
  }
  
@@ -424,6 +461,7 @@ index 910645d..9d412da 100644
 -	t := s.draining
 -	s.draining = nil
 -	s.drainTick = nil
+-	if t == nil {
 +// Keep the native reporter on its predecessor until that generation closes.
 +// In a pool, a non-reporter replacement must not create a second reporter.
 +// Only call after the previous reporter's final status work has completed.
@@ -435,8 +473,8 @@ index 910645d..9d412da 100644
 +			return true
 +		}
 +	}
-+	for _, t := range s.drains {
-+		if t.isStatusReporter.Load() {
++	for _, drain := range s.drains {
++		if drain.predecessor.isStatusReporter.Load() {
 +			return true
 +		}
 +	}
@@ -465,28 +503,70 @@ index 910645d..9d412da 100644
 +	return false
 +}
 +
-+func (s *regionHopSmart) closeDrain(successor *Tunnel) {
++// Commit a predecessor to its ordinary native shutdown without waiting
++// on final status work in the controller management goroutine. Each close
++// has its own completion identity and cannot serialize another close.
++func (s *regionHopSmart) beginDrainClose(successor *Tunnel) {
 +	c := s.controller
 +	c.tunnelMutex.Lock()
-+	t := s.drains[successor]
-+	c.tunnelMutex.Unlock()
- 	if t == nil {
++	drain := s.drains[successor]
++	if drain == nil || drain.done != nil {
++		c.tunnelMutex.Unlock()
  		return
  	}
-+	// Keep its server reserved until the native close really completes.
- 	t.Close(false)
+-	t.Close(false)
 -	if current := s.controller.getNextActiveTunnel(0); current != nil {
 -		current.regionHopBecomeReporter()
++	drain.done = make(chan struct{})
++	if s.drainDone == nil {
++		s.drainDone = make(chan struct{}, 1)
++	}
++	t, done, notify := drain.predecessor, drain.done, s.drainDone
++	c.tunnelMutex.Unlock()
++
++	s.drainWorkers.Add(1)
++	go func() {
++		defer s.drainWorkers.Done()
++		t.Close(false)
++		close(done)
++		// Coalesce wakeups, not identities. The management loop scans
++		// the exact records after receiving a wakeup. Closing done
++		// before notifying makes this lossless even if a notification
++		// is already queued; shutdown never needs a receiver.
++		select {
++		case notify <- struct{}{}:
++		default:
++		}
++	}()
++}
++
++// Reconcile only the exact record whose native Close completed. Neither
++// a stale notification nor a same-server later generation releases an
++// outstanding reservation or changes reporter ownership.
++func (s *regionHopSmart) completeDrain(successor *Tunnel, drain *regionHopDrain) bool {
++	c := s.controller
 +	c.tunnelMutex.Lock()
++	if s.drains[successor] != drain || !drain.completed() {
++		c.tunnelMutex.Unlock()
++		return false
++	}
 +	delete(s.drains, successor)
 +	if len(s.drains) == 0 {
 +		s.drainTick = nil
 +	}
 +	c.tunnelMutex.Unlock()
++
 +	if s.ensureReporter() {
  		NoticeInfo("RegionHop quality: predecessor retired; reporter transferred")
 +	} else {
 +		NoticeInfo("RegionHop quality: predecessor retired")
++	}
++	return true
++}
++
++func (s *regionHopSmart) reconcileDrains() {
++	for successor, drain := range s.drains {
++		s.completeDrain(successor, drain)
  	}
  }
 +
@@ -496,15 +576,22 @@ index 910645d..9d412da 100644
 -		return
 +	// No forced drain deadline: preserve any existing TCP or UDP
 +	// associations for as long as their original native channel lives.
-+	for successor, predecessor := range s.drains {
-+		if predecessor.regionHopDrained() {
-+			s.closeDrain(successor)
++	// Closing records need no polling; their worker wakes the loop.
++	pending := false
++	for successor, drain := range s.drains {
++		if drain.done != nil {
++			continue
++		}
++		if drain.predecessor.regionHopDrained() {
++			s.beginDrainClose(successor)
++		} else {
++			pending = true
 +		}
  	}
 -	if s.draining.regionHopDrained() {
 -		s.closeDrain()
 -		return
-+	if len(s.drains) > 0 {
++	if pending {
 +		s.drainTick = time.After(time.Second)
 +	}
 +}
@@ -516,10 +603,11 @@ index 910645d..9d412da 100644
 +	c.tunnelMutex.Lock()
 +	defer c.tunnelMutex.Unlock()
 +	index := c.regionHopIndexLocked(t)
-+	old := s.drains[t]
-+	if index < 0 || old == nil || !old.regionHopResume() {
++	drain := s.drains[t]
++	if index < 0 || drain == nil || drain.done != nil || !drain.predecessor.regionHopResume() {
 +		return nil
 +	}
++	old := drain.predecessor
 +	c.tunnels[index] = old
 +	delete(s.drains, t)
 +	delete(s.members, t)
@@ -545,9 +633,9 @@ index 910645d..9d412da 100644
 -		s.history = quality.History{}
 -		s.finish(regionHopQualityReport{Outcome: "trial tunnel failed; retained"})
 -		if shadow {
-+	for successor, predecessor := range s.drains {
-+		if t == predecessor {
-+			s.closeDrain(successor)
++	for successor, drain := range s.drains {
++		if t == drain.predecessor {
++			s.beginDrainClose(successor)
  			return true
  		}
  	}
@@ -584,7 +672,7 @@ index 910645d..9d412da 100644
 +		s.resetHistory(s.incumbent)
 +		s.finish(regionHopQualityReport{Outcome: "trial tunnel failed; retained"})
 +		return true
- 	}
++	}
 +	c := s.controller
 +	c.tunnelMutex.Lock()
 +	active := c.regionHopIndexLocked(t) >= 0
@@ -604,15 +692,15 @@ index 910645d..9d412da 100644
 +		s.announce(old)
 +		NoticeInfo("RegionHop quality: restored predecessor after candidate failure")
 +		return true
-+	}
+ 	}
 +	if s.drains[t] != nil {
-+		s.closeDrain(t)
++		s.beginDrainClose(t)
 +	}
 +	delete(s.members, t)
  	return false
  }
  
-@@ -675,7 +859,7 @@ func (s *regionHopSmart) finish(report regionHopQualityReport) {
+@@ -675,7 +928,7 @@ func (s *regionHopSmart) finish(report regionHopQualityReport) {
  		return
  	}
  	if s.ctx.Err() != nil {
@@ -621,7 +709,7 @@ index 910645d..9d412da 100644
  	}
  	if report.Current == nil && s.baseline.Valid() && s.ctx.Err() == nil && s.current() {
  		current := s.baseline
-@@ -687,6 +871,12 @@ func (s *regionHopSmart) finish(report regionHopQualityReport) {
+@@ -687,6 +940,12 @@ func (s *regionHopSmart) finish(report regionHopQualityReport) {
  	if report.Unmet == nil && report.Current != nil && report.Current.Valid() && !strings.HasPrefix(report.Outcome, "switched new flows") {
  		report.Unmet = s.settings.Unmet(*report.Current)
  	}
@@ -634,36 +722,354 @@ index 910645d..9d412da 100644
  	s.finishing = &report
  	if s.cancel != nil {
  		s.cancel()
-@@ -729,10 +919,23 @@ func (s *regionHopSmart) shutdown() {
+@@ -729,10 +988,22 @@ func (s *regionHopSmart) shutdown() {
  	if s.request != nil {
  		s.finish(regionHopQualityReport{Outcome: "controller stopped"})
  	}
 -	if s.draining != nil {
 -		s.draining.Close(false)
 -		s.draining = nil
-+	// Shutdown owns all retired generations, as native shutdown owns
-+	// all active ones. Close in parallel rather than serialize waits.
++	// Shutdown commits any remaining drains to native Close, but never
++	// closes an already finalizing generation twice. The controller can
++	// shut down the active pool in parallel before joining these workers.
++	for successor := range s.drains {
++		s.beginDrainClose(successor)
+ 	}
++	s.drainTick = nil
++}
++
++func (s *regionHopSmart) waitDrains() {
++	s.drainWorkers.Wait()
 +	c := s.controller
 +	c.tunnelMutex.Lock()
-+	drains := s.drains
 +	s.drains = nil
-+	s.drainTick = nil
++	s.drainDone = nil
 +	c.tunnelMutex.Unlock()
-+	var wg sync.WaitGroup
-+	for _, t := range drains {
-+		wg.Add(1)
-+		go func(t *Tunnel) {
-+			defer wg.Done()
-+			t.Close(false)
-+		}(t)
- 	}
-+	wg.Wait()
  }
  
  // Channel accounting is opt-in. It counts both existing channels and
+diff --git a/psiphon/regionhop_smart_drain_test.go b/psiphon/regionhop_smart_drain_test.go
+new file mode 100644
+index 0000000..ba1f2e4
+--- /dev/null
++++ b/psiphon/regionhop_smart_drain_test.go
+@@ -0,0 +1,313 @@
++package psiphon
++
++import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/crypto/ssh"
++	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/parameters"
++)
++
++// Use the existing authenticated SSH peer, with the native operate WaitGroup
++// held at its final-status boundary. No alternate product closure path or
++// production timing hook is needed.
++type regionHopDrainGate struct {
++	started     chan struct{}
++	releaseOnce sync.Once
++	calls       atomic.Int32
++	tunnel      *Tunnel
++}
++
++func regionHopHoldFinalStatus(t *testing.T, tunnel *Tunnel) *regionHopDrainGate {
++	t.Helper()
++	g := &regionHopDrainGate{started: make(chan struct{}), tunnel: tunnel}
++	tunnel.operateWaitGroup.Add(1)
++	tunnel.stopOperate = func() {
++		if g.calls.Add(1) == 1 {
++			close(g.started)
++		}
++	}
++	t.Cleanup(g.release)
++	return g
++}
++
++func (g *regionHopDrainGate) release() {
++	g.releaseOnce.Do(g.tunnel.operateWaitGroup.Done)
++}
++
++func regionHopAwaitDrainSignal(t *testing.T, ch <-chan struct{}, what string) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(5 * time.Second):
++		t.Fatalf("timed out waiting for %s", what)
++	}
++}
++
++func regionHopDrainFixture(t *testing.T) (*regionHopSmart, func() *Tunnel) {
++	t.Helper()
++	s, _, _, _ := regionHopStateFixture(t)
++	s.request, s.ctx, s.incumbent, s.shadow = nil, nil, nil, nil
++	c := s.controller
++	params, err := parameters.NewParameters(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Only the fixture's wait budget changes; completion is gated by
++	// the WaitGroup, not by sleeping for a chosen shutdown timeout.
++	if _, err := params.Set("", 0, map[string]interface{}{
++		parameters.TunnelOperateShutdownTimeout: 30 * time.Second,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	c.config.params = params
++	_, key, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	signer, err := ssh.NewSignerFromKey(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	newTunnel := func() *Tunnel {
++		p := newRegionHopPoolTestPeer(t, c.config, signer)
++		p.tunnel.regionHopReporterChanged = make(chan struct{}, 1)
++		return p.tunnel
++	}
++	return s, newTunnel
++}
++
++func TestRegionHopSmartPoolIndependentFinalization(t *testing.T) {
++	s, newTunnel := regionHopDrainFixture(t)
++	c := s.controller
++	a, b, d := newTunnel(), newTunnel(), newTunnel()
++	a2, b2, d2, unrelated := newTunnel(), newTunnel(), newTunnel(), newTunnel()
++	c.tunnels = []*Tunnel{a2, b2, d2, unrelated}
++	c.tunnelPoolSize = len(c.tunnels)
++	c.nextTunnel = 2
++	a.isStatusReporter.Store(true)
++	for _, p := range []*Tunnel{a, b, d} {
++		if !p.regionHopRetire() {
++			t.Fatal("predecessor not usable")
++		}
++	}
++	// Keep one predecessor live and eligible for rollback while two
++	// other predecessors have finished their user channels.
++	// A retired generation cannot admit a fresh channel.
++	d.mutex.Lock()
++	d.regionHopChannels = 1
++	d.mutex.Unlock()
++	gA, gB := regionHopHoldFinalStatus(t, a), regionHopHoldFinalStatus(t, b)
++	drainA, drainB, drainD := &regionHopDrain{predecessor: a}, &regionHopDrain{predecessor: b}, &regionHopDrain{predecessor: d}
++	s.drains = map[*Tunnel]*regionHopDrain{a2: drainA, b2: drainB, d2: drainD}
++	// Ensure test failures also release the real native shutdown gates.
++	defer func() {
++		gA.release()
++		gB.release()
++		s.drainWorkers.Wait()
++	}()
++	step := func(fn func(), name string) {
++		t.Helper()
++		done := make(chan struct{})
++		go func() { defer close(done); fn() }()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			gA.release()
++			gB.release()
++			regionHopAwaitDrainSignal(t, done, "blocked handler cleanup")
++			t.Fatalf("management handler blocked by finalization: %s", name)
++		}
++	}
++	step(s.reap, "start two native closes")
++	regionHopAwaitDrainSignal(t, gA.started, "first native shutdown")
++	regionHopAwaitDrainSignal(t, gB.started, "second native shutdown")
++	if drainA.completed() || drainB.completed() || drainD.done != nil {
++		t.Fatal("close completion or live predecessor misclassified")
++	}
++	if !c.isActiveTunnelServerEntry(a.dialParams.ServerEntry) || !c.isActiveTunnelServerEntry(b.dialParams.ServerEntry) ||
++		!s.hasReporter() || s.ensureReporter() {
++		t.Fatal("premature reservation or reporter release")
++	}
++	c.tunnelMutex.Lock()
++	selected := s.selectMemberLocked()
++	c.tunnelMutex.Unlock()
++	if selected != unrelated {
++		t.Fatal("pending finalizations blocked another member check")
++	}
++	if s.restorePredecessor(a2) != nil || s.completeDrain(a2, drainA) {
++		t.Fatal("committed close restored or released early")
++	}
++	// A failure notification from the closing generation and repeated
++	// reaping must not start another native close.
++	step(func() {
++		s.beginDrainClose(a2)
++		s.reap()
++		if !s.failed(a) {
++			t.Error("closing predecessor escaped native lifecycle ownership")
++		}
++	}, "duplicate retirement")
++	if s.drains[a2] != drainA || s.drains[b2] != drainB || drainA.completed() || drainB.completed() || gA.calls.Load() != 1 || gB.calls.Load() != 1 {
++		t.Fatal("duplicate closure or changed record identity")
++	}
++	// This uses the actual failure handler and native termination,
++	// not a direct map edit. Neither may wait for A or B's status work.
++	step(func() {
++		d2.regionHopFailed.Store(true)
++		if !s.failed(d2) {
++			t.Error("unrelated successor did not roll back")
++		}
++		unrelated.regionHopFailed.Store(true)
++		if s.failed(unrelated) {
++			t.Error("ordinary native failure was consumed")
++		}
++		c.terminateTunnel(unrelated)
++	}, "independent successor rollback and ordinary recovery")
++	if len(c.tunnels) != 3 || c.tunnels[2] != d || c.nextTunnel != 2 || d.regionHopRetiring ||
++		s.drains[d2] != nil || s.drains[a2] != drainA || s.drains[b2] != drainB {
++		t.Fatal("rollback/recovery changed unrelated generation or scheduler")
++	}
++	d.regionHopEndChannel()
++	// A successor failure whose own predecessor is already closing
++	// must continue down ordinary recovery, not restore that predecessor.
++	step(func() {
++		a2.regionHopFailed.Store(true)
++		if s.failed(a2) {
++			t.Error("restored predecessor already committed to closure")
++		}
++		c.terminateTunnel(a2)
++	}, "recovery with committed predecessor")
++	if c.isActiveTunnelServerEntry(a2.dialParams.ServerEntry) ||
++		!c.isActiveTunnelServerEntry(a.dialParams.ServerEntry) || s.drains[a2] != drainA {
++		t.Fatal("reservation did not survive successor removal")
++	}
++	// Complete B first while A remains blocked. Its server may be used
++	// again only after actual Close, and the reporter is still A.
++	gB.release()
++	regionHopAwaitDrainSignal(t, drainB.done, "second close")
++	regionHopAwaitDrainSignal(t, s.drainDone, "completion wakeup")
++	s.reconcileDrains()
++	if s.drains[b2] != nil || c.isActiveTunnelServerEntry(b.dialParams.ServerEntry) ||
++		s.drains[a2] != drainA || !c.isActiveTunnelServerEntry(a.dialParams.ServerEntry) ||
++		b2.isStatusReporter.Load() || d.isStatusReporter.Load() {
++		t.Fatal("independent completion released the wrong record or reporter")
++	}
++	// A stale completion must not affect a newly tracked generation for
++	// the same successor, even if the server identity is reused.
++	fresh := &regionHopDrain{predecessor: regionHopPoolMemberFixture(t, b.dialParams.ServerEntry.IpAddress)}
++	s.drains[b2] = fresh
++	if s.completeDrain(b2, drainB) || s.drains[b2] != fresh || !c.isActiveTunnelServerEntry(b.dialParams.ServerEntry) {
++		t.Fatal("stale completion released a different generation")
++	}
++	delete(s.drains, b2)
++	gA.release()
++	regionHopAwaitDrainSignal(t, drainA.done, "first close")
++	regionHopAwaitDrainSignal(t, s.drainDone, "reporter completion wakeup")
++	s.reconcileDrains()
++	if len(s.drains) != 0 || c.isActiveTunnelServerEntry(a.dialParams.ServerEntry) || !b2.isStatusReporter.Load() ||
++		d.isStatusReporter.Load() || s.ensureReporter() {
++		t.Fatal("reporter not transferred exactly once after actual close")
++	}
++	if gA.calls.Load() != 1 || gB.calls.Load() != 1 {
++		t.Fatal("native Close repeated")
++	}
++}
++
++func TestRegionHopSmartPoolFinalizationCommitAndShutdown(t *testing.T) {
++	t.Run("no-restore-before-worker-runs", func(t *testing.T) {
++		s, _, old, next := regionHopStateFixture(t)
++		s.controller.tunnels = []*Tunnel{next}
++		if !old.regionHopRetire() {
++			t.Fatal("fixture retire")
++		}
++		// This is the state between committing the close and executing
++		// the worker: native transport is still usable, but rollback
++		// must reject it before taking the old tunnel's admission lock.
++		s.drains = map[*Tunnel]*regionHopDrain{next: {predecessor: old, done: make(chan struct{})}}
++		if !old.regionHopUsable() || s.restorePredecessor(next) != nil || s.controller.tunnels[0] != next ||
++			!s.controller.isActiveTunnelServerEntry(old.dialParams.ServerEntry) {
++			t.Fatal("closure commitment did not exclude restoration")
++		}
++	})
++	t.Run("join-pending-and-unstarted", func(t *testing.T) {
++		s, newTunnel := regionHopDrainFixture(t)
++		a, b, a2, b2 := newTunnel(), newTunnel(), newTunnel(), newTunnel()
++		s.controller.tunnels = []*Tunnel{a2, b2}
++		s.controller.tunnelPoolSize = 2
++		a.isStatusReporter.Store(true)
++		for _, p := range []*Tunnel{a, b} {
++			if !p.regionHopRetire() {
++				t.Fatal("fixture retire")
++			}
++		}
++		// Shutdown must also own a predecessor that has not naturally
++		// drained yet, as it owns the active user connections.
++		b.mutex.Lock()
++		b.regionHopChannels = 1
++		b.mutex.Unlock()
++		gA, gB := regionHopHoldFinalStatus(t, a), regionHopHoldFinalStatus(t, b)
++		dA, dB := &regionHopDrain{predecessor: a}, &regionHopDrain{predecessor: b}
++		s.drains = map[*Tunnel]*regionHopDrain{a2: dA, b2: dB}
++		defer func() { gA.release(); gB.release(); s.drainWorkers.Wait() }()
++		s.beginDrainClose(a2)
++		regionHopAwaitDrainSignal(t, gA.started, "already closing predecessor")
++		s.shutdown()
++		regionHopAwaitDrainSignal(t, gB.started, "shutdown close of undrained predecessor")
++		if dA.completed() || dB.completed() || !s.hasReporter() || gA.calls.Load() != 1 {
++			t.Fatal("shutdown lost ownership or reclosed existing finalizer")
++		}
++		joined := make(chan struct{})
++		go func() { s.waitDrains(); close(joined) }()
++		gB.release()
++		regionHopAwaitDrainSignal(t, dB.done, "second close at shutdown")
++		select {
++		case <-joined:
++			t.Fatal("shutdown returned before first close")
++		default:
++		}
++		// Both workers must complete with no controller event-loop
++		// receiver, even when a completion notification is queued.
++		gA.release()
++		regionHopAwaitDrainSignal(t, joined, "shutdown join")
++		if len(s.drains) != 0 || s.drainDone != nil || gA.calls.Load() != 1 || gB.calls.Load() != 1 ||
++			a2.isStatusReporter.Load() || b2.isStatusReporter.Load() {
++			t.Fatal("shutdown leaked finalization or elected a new reporter")
++		}
++	})
++}
++
++func TestRegionHopSmartPoolCoalescedFinalization(t *testing.T) {
++	s, newTunnel := regionHopDrainFixture(t)
++	a, b, a2, b2 := newTunnel(), newTunnel(), newTunnel(), newTunnel()
++	s.controller.tunnels = []*Tunnel{a2, b2}
++	s.controller.tunnelPoolSize = 2
++	a.isStatusReporter.Store(true)
++	for _, p := range []*Tunnel{a, b} {
++		if !p.regionHopRetire() {
++			t.Fatal("fixture retire")
++		}
++	}
++	s.drains = map[*Tunnel]*regionHopDrain{a2: {predecessor: a}, b2: {predecessor: b}}
++	s.reap()
++	// With no receiver, both native finalizers must finish. The one
++	// queued wakeup is sufficient to reconcile both exact records.
++	joined := make(chan struct{})
++	go func() { s.drainWorkers.Wait(); close(joined) }()
++	regionHopAwaitDrainSignal(t, joined, "independent finalizers without receiver")
++	regionHopAwaitDrainSignal(t, s.drainDone, "coalesced completion")
++	s.reconcileDrains()
++	if len(s.drains) != 0 || !a2.isStatusReporter.Load() || b2.isStatusReporter.Load() ||
++		s.controller.isActiveTunnelServerEntry(a.dialParams.ServerEntry) ||
++		s.controller.isActiveTunnelServerEntry(b.dialParams.ServerEntry) || s.ensureReporter() {
++		t.Fatal("lost completion or duplicate reporter")
++	}
++	select {
++	case <-s.drainDone:
++		t.Fatal("wakeups were not coalesced")
++	default:
++	}
++}
 diff --git a/psiphon/regionhop_smart_pool_test.go b/psiphon/regionhop_smart_pool_test.go
 new file mode 100644
-index 0000000..7a14f43
+index 0000000..5ac4fb4
 --- /dev/null
 +++ b/psiphon/regionhop_smart_pool_test.go
 @@ -0,0 +1,220 @@
@@ -735,7 +1141,7 @@ index 0000000..7a14f43
 +		t.Fatal("old generation history retained")
 +	}
 +	// A live predecessor delays only its own successor, not all members.
-+	s.drains = map[*Tunnel]*Tunnel{b2: b}
++	s.drains = map[*Tunnel]*regionHopDrain{b2: {predecessor: b}}
 +	s.member(a).checked = time.Now().Add(-time.Minute)
 +	choose(a)
 +}
@@ -759,7 +1165,7 @@ index 0000000..7a14f43
 +		t.Fatal("sibling flow", err)
 +	}
 +	if s.commitPromotion(r) != a2 || c.tunnels[0] != a2 || c.tunnels[1] != b ||
-+		c.nextTunnel != 1 || len(c.tunnels) != 2 || s.drains[a2] != a || a.regionHopDrained() {
++		c.nextTunnel != 1 || len(c.tunnels) != 2 || (s.drains[a2] == nil || s.drains[a2].predecessor != a) || a.regionHopDrained() {
 +		t.Fatal("not an exact slot replacement")
 +	}
 +	if !s.hasReporter() || s.ensureReporter() || a2.isStatusReporter.Load() || b.isStatusReporter.Load() {
@@ -769,17 +1175,17 @@ index 0000000..7a14f43
 +		t.Fatal("live predecessor not reserved")
 +	}
 +	// A stale notification cannot close an unrelated predecessor.
-+	if !s.failed(&Tunnel{}) || s.drains[a2] != a {
++	if !s.failed(&Tunnel{}) || (s.drains[a2] == nil || s.drains[a2].predecessor != a) {
 +		t.Fatal("stale failure disturbed drain")
 +	}
 +	// A second member can be independently optimized while the first drains.
 +	s.incumbent, s.shadow = b, b2
 +	if s.commitPromotion(r) != b2 || c.tunnels[0] != a2 || c.tunnels[1] != b2 ||
-+		s.drains[a2] != a || s.drains[b2] != b || b.regionHopDrained() {
++		(s.drains[a2] == nil || s.drains[a2].predecessor != a) || (s.drains[b2] == nil || s.drains[b2].predecessor != b) || b.regionHopDrained() {
 +		t.Fatal("unrelated drain blocked or disturbed replacement")
 +	}
 +	if s.restorePredecessor(b2) != b || c.tunnels[0] != a2 || c.tunnels[1] != b ||
-+		s.drains[a2] != a || s.drains[b2] != nil || b.regionHopRetiring || c.nextTunnel != 1 {
++		(s.drains[a2] == nil || s.drains[a2].predecessor != a) || s.drains[b2] != nil || b.regionHopRetiring || c.nextTunnel != 1 {
 +		t.Fatal("wrong predecessor restored")
 +	}
 +	if s.restorePredecessor(b2) != nil {
@@ -805,7 +1211,7 @@ index 0000000..7a14f43
 +			case "duplicate-active":
 +				next.dialParams.ServerEntry.IpAddress = b.dialParams.ServerEntry.IpAddress
 +			case "duplicate-drain":
-+				s.drains = map[*Tunnel]*Tunnel{b: regionHopPoolMemberFixture(t, next.dialParams.ServerEntry.IpAddress)}
++				s.drains = map[*Tunnel]*regionHopDrain{b: {predecessor: regionHopPoolMemberFixture(t, next.dialParams.ServerEntry.IpAddress)}}
 +			case "wrong-region":
 +				next.dialParams.ServerEntry.Region = "US"
 +			case "missing-member":
@@ -846,7 +1252,7 @@ index 0000000..7a14f43
 +	old := regionHopPoolMemberFixture(t, "192.0.2.5")
 +	c.tunnels = []*Tunnel{a, b, d}
 +	c.tunnelPoolSize = 3
-+	s.drains = map[*Tunnel]*Tunnel{d: old}
++	s.drains = map[*Tunnel]*regionHopDrain{d: {predecessor: old}}
 +	s.shadow = nil
 +	s.workerActive = true
 +	s.ctx, s.cancel = context.WithCancel(r.ctx)
@@ -854,7 +1260,7 @@ index 0000000..7a14f43
 +	s.member(a).history.Low = 1
 +	s.member(b).history.Low = 1
 +	b.regionHopFailed.Store(true)
-+	if s.failed(b) || s.request != r || s.finishing == nil || s.drains[d] != old ||
++	if s.failed(b) || s.request != r || s.finishing == nil || (s.drains[d] == nil || s.drains[d].predecessor != old) ||
 +		s.member(a).history.Low != 0 || s.members[b] != nil {
 +		t.Fatal("native recovery or unrelated drain/diagnostic ownership lost")
 +	}
@@ -865,7 +1271,7 @@ index 0000000..7a14f43
 +		}
 +	}
 +	s.measured(regionHopMeasured{request: r})
-+	if s.request != nil || s.drains[d] != old {
++	if s.request != nil || (s.drains[d] == nil || s.drains[d].predecessor != old) {
 +		t.Fatal("canceled worker completion disturbed predecessor")
 +	}
 +}
@@ -873,7 +1279,7 @@ index 0000000..7a14f43
 +func TestRegionHopSmartPoolReporterWithEmptyActivePool(t *testing.T) {
 +	s, _, old, next := regionHopStateFixture(t)
 +	old.isStatusReporter.Store(true)
-+	s.drains = map[*Tunnel]*Tunnel{next: old}
++	s.drains = map[*Tunnel]*regionHopDrain{next: {predecessor: old}}
 +	s.controller.tunnels = nil
 +	if !s.hasReporter() {
 +		t.Fatal("native recovery would duplicate draining reporter")
@@ -888,7 +1294,7 @@ index 0000000..7a14f43
 +	}
 +}
 diff --git a/psiphon/regionhop_smart_test.go b/psiphon/regionhop_smart_test.go
-index 32c541e..b507743 100644
+index 32c541e..15a8bd9 100644
 --- a/psiphon/regionhop_smart_test.go
 +++ b/psiphon/regionhop_smart_test.go
 @@ -30,20 +30,21 @@ func regionHopStateFixture(t *testing.T) (*regionHopSmart, *regionHopCheck, *Tun
@@ -921,7 +1327,7 @@ index 32c541e..b507743 100644
  			next.regionHopEndChannel()
  		}
 -		if !s.failed(&Tunnel{}) || s.draining != old || s.controller.tunnels[0] != next {
-+		if !s.failed(&Tunnel{}) || s.drains[next] != old || s.controller.tunnels[0] != next {
++		if !s.failed(&Tunnel{}) || (s.drains[next] == nil || s.drains[next].predecessor != old) || s.controller.tunnels[0] != next {
  			t.Fatal("stale failure disturbed live generations")
  		}
  		old.regionHopEndChannel()
