@@ -135,6 +135,10 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 		setConfigValue(cfg, "SSHChannelWindowSize", *t.SSHChannelWindowSize)
 	}
 
+	if t.TunnelPoolSize != nil {
+		setConfigValue(cfg, "TunnelPoolSize", *t.TunnelPoolSize)
+	}
+
 	// Sane defaults — only if the user's JSON didn't already set them.
 	setDefault(cfg, "DisableLocalHTTPProxy", true)
 	setDefault(cfg, "EmitDiagnosticNotices", true)
@@ -187,6 +191,12 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 	}
 	// Only the per-location setting may arm the native quality controller.
 	// Global imported JSON must not silently enable it.
+	// Native adaptive tuning is a per-Location opt-in, like Smart. The
+	// user's imported settings and the explicit manual window remain intact.
+	protected["RegionHopAdaptiveTuning"] = nil
+	if t.Tuning != nil && t.Tuning.Enabled() {
+		protected["RegionHopAdaptiveTuning"] = t.Tuning
+	}
 	protected["RegionHopSmartOptimization"] = t.Smart
 	protected["RegionHopQualityBudget"] = nil
 	if t.Smart != nil && t.Smart.Enabled {

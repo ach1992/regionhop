@@ -117,6 +117,8 @@ Psiphon 需要一份由 [Psiphon Inc.](https://psiphon.ca) 作为注册合作伙
 
 **测速与智能优化：** 选择 Download 或 Upload，需要时开启 Concurrent。传输失败不会被当作零速率。在 Add/Edit location 中启用 Smart Optimization，分别设置下载与上传目标及检查间隔后保存。该功能默认关闭，目标并非限速；同地区切换服务器可能改变出口 IP。实际速度和服务商支持不作保证。详见[测速与智能优化](README.md#throughput-diagnostics-and-smart-optimization)及 [UDP/DNS/QUIC](README.md#socks5-udp-dns-and-quic)。
 
+**Adaptive Window 与 Quality-aware Pool：** 两项独立的 Core 可选功能，默认关闭。基于被动观测调整 SSH 通道接收窗口及新连接的隧道选择；保留手动设置和 Smart Optimization。可在 Add/Edit 的高级调优中设置两项功能及请求的隧道数量（1–32，留空或填 0 继承），也可通过 `psictl` 的 JSON 管理：[操作说明](README.md#managing-it-over-ssh)。
+
 原生 SOCKS 监听器并行协商已接受的连接，单个客户端的慢速协商不会阻塞后续客户端。这可改善高延迟路径的连接建立，但不保证持续传输速率提高。认证、访问策略和现有协商超时均保持不变，无需更改设置。
 
 在 Add/Edit 表单的 **高级调优 → SSH 通道窗口** 中可单独设置线路的窗口大小。留空或填 0 继承全局设置（核心默认值为 4）；有效值为 1–128，单位为 32 KiB 数据包。较大的窗口可能提高下载速度，但也可能增加延迟或降低上传速度。详见[调优指南](README.md#throughput-diagnostics-and-smart-optimization)。

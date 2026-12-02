@@ -53,6 +53,7 @@ jobs:
           cd psiphon-tunnel-core
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
+          GOTOOLCHAIN=local go test -mod=vendor -count=1 ./psiphon/common/crypto/ssh -run "^(TestRegionHopAdaptive|TestMuxChannel|TestDiscardedExtendedDataReturnsWindowCredit)"
           GOTOOLCHAIN=local go test -mod=vendor -c -o "$work/core.test" ./psiphon
           # Hosted Ubuntu runners may restrict unprivileged user namespaces.
           # Create a private network namespace with runner sudo, configure

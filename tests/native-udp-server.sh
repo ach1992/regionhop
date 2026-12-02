@@ -40,3 +40,30 @@ for spec in rollback:udpgw drain:udpgw cancel-incumbent:udpgw cancel-candidate:u
     exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartSelection$" -test.timeout=180s
   ' _ "$work" "$parent" "$scenario" "$carrier"
 done
+
+# Exercise both optimizers on the same signed native paths as the fixed/RR
+# baseline. No performance claim is inferred merely from test success.
+sudo unshare -n -m --propagation private bash -c '
+  set -euo pipefail
+  [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
+  ip link set lo up
+  for n in 2 3 4; do ip addr add "192.0.2.$n/32" dev lo; done
+  ip -6 addr add 2001:db8::2/128 dev lo nodad
+  export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_TUNING_SERVER=1
+  exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeAdaptiveTuning$" -test.timeout=15m
+' _ "$work" "$parent"
+
+# The two new optimizers must also coexist with Smart promotion and draining
+# of existing connections when its single-established-tunnel scope applies.
+for scenario in drain rollback; do
+  sudo unshare -n -m --propagation private bash -c '
+    set -euo pipefail
+    [[ "$(readlink /proc/self/ns/net)" != "$2" ]]
+    ip link set lo up
+    for n in 2 3 4; do ip addr add "192.0.2.$n/32" dev lo; done
+    ip -6 addr add 2001:db8::2/128 dev lo nodad
+    export TMPDIR="$1/tmp" REGIONHOP_PARENT_NETNS="$2" REGIONHOP_NATIVE_SMART_SERVER=1
+    export REGIONHOP_NATIVE_SMART_SCENARIO="$3" REGIONHOP_NATIVE_SMART_CARRIER=udpgw REGIONHOP_NATIVE_SMART_TUNING=1
+    exec "$1/server.test" -test.v -test.count=1 -test.run "^TestRegionHopNativeSmartSelection$" -test.timeout=180s
+  ' _ "$work" "$parent" "$scenario"
+done

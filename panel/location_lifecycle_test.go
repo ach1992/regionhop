@@ -357,12 +357,24 @@ func TestLocationBrowserFixture(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.Handle("/static/", http.FileServer(http.FS(staticFS)))
 	mux.HandleFunc("/tunnels/add", a.handleAdd)
+	// Test-only fault injection for the disposable browser fixture.
+	mux.HandleFunc("/__fixture/fail-ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		a.mu.Lock()
+		f.fail = "ready"
+		a.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/tunnels/fixture/edit", func(w http.ResponseWriter, r *http.Request) { a.handleEdit(w, r, "fixture") })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
+		setLangCookie(w, r)
 		list, err := loadRegistry(f.manager.registry)
 		if err != nil {
 			http.Error(w, "fixture error", 500)

@@ -666,6 +666,10 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .location-form .more summary { color:var(--text); font-size:.85rem; line-height:1.6; overflow-wrap:anywhere; }
 .location-summary-state { color:var(--text-muted); font-size:.78rem; font-weight:400; margin-inline-start:.4rem; }
 .location-details, .smart-options > .location-grid { margin-top:.65rem; }
+.location-tuning-option { margin-top:.85rem; }
+.location-tuning-option .location-check { margin-bottom:0; }
+.location-tuning-option .card-sub { margin-top:.2rem; margin-inline-start:1.55rem; }
+.location-form .pool-options { margin-top:.7rem; }
 .location-smart-inputs { grid-template-columns:repeat(3,minmax(0,1fr)); }
 @media (max-width:900px) {
   .location-split { grid-template-columns:minmax(0,1fr); gap:.9rem; }

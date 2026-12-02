@@ -17,19 +17,26 @@ type locationForm struct {
 	Socks, HTTP, Auth, HasPassword                                                          bool
 	SocksPortMode, HTTPPortMode, SocksPortValue, HTTPPortValue                              string
 	SmartDownloadValue, SmartUploadValue, SmartIntervalValue                                string
-	SSHChannelWindowValue                                                                   string
-	SSHChannelWindowMax                                                                     int
+	SSHChannelWindowValue, TunnelPoolValue                                                  string
+	SSHChannelWindowMax, TunnelPoolMax                                                      int
+	Tuning                                                                                  quality.Tuning
 	Regions                                                                                 []regionOpt
 	Interfaces                                                                              []string
 }
 
 func locationFormFor(t Tunnel, editing bool) locationForm {
-	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize,
+	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize, TunnelPoolMax: maxTunnelPoolSize,
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}
 	if t.SSHChannelWindowSize != nil && *t.SSHChannelWindowSize != 0 {
 		f.SSHChannelWindowValue = strconv.Itoa(*t.SSHChannelWindowSize)
+	}
+	if t.TunnelPoolSize != nil && *t.TunnelPoolSize != 0 {
+		f.TunnelPoolValue = strconv.Itoa(*t.TunnelPoolSize)
+	}
+	if t.Tuning != nil {
+		f.Tuning = *t.Tuning
 	}
 	if t.SocksPort != 0 {
 		f.SocksPortMode, f.SocksPortValue = "manual", strconv.Itoa(t.SocksPort)
@@ -100,9 +107,24 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 	if r.PostForm.Has("ssh_channel_window_size") {
 		f.SSHChannelWindowValue = get("ssh_channel_window_size")
 	}
-	f.Smart.Enabled = get("smart_enabled") == "on"
-	f.SmartDownloadValue, f.SmartUploadValue, f.SmartIntervalValue = get("smart_download"), get("smart_upload"), get("smart_interval")
+	if r.PostForm.Has("tunnel_pool_size") {
+		f.TunnelPoolValue = get("tunnel_pool_size")
+	}
+	if get("tuning_present") == "1" {
+		f.Tuning = quality.Tuning{
+			AdaptiveWindow:   get("adaptive_window") == "on",
+			QualityAwarePool: get("quality_aware_pool") == "on",
+		}
+	}
+	if get("smart_present") == "1" {
+		f.Smart.Enabled = get("smart_enabled") == "on"
+		f.SmartDownloadValue, f.SmartUploadValue, f.SmartIntervalValue = get("smart_download"), get("smart_upload"), get("smart_interval")
+	}
 	return f
+}
+
+func locationRangeError(r *http.Request, key string, max int) string {
+	return fmt.Sprintf(t(currentLang(r), key), max)
 }
 
 func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunnel, error) {
@@ -114,18 +136,36 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 		Access: r.PostForm.Get("network_access"), AuthRequired: r.PostForm.Get("require_auth") == "on",
 		SocksUsername: r.PostForm.Get("username"), SocksPassword: r.PostForm.Get("password"),
 		Protocols: append([]string{}, r.PostForm["protocol"]...)}
-	// Older form submissions omit this field; an explicitly blank field
-	// restores inheritance, rather than accidentally retaining the override.
-	if r.PostForm.Has("ssh_channel_window_size") {
+	// Omission preserves an existing override. Blank or 0 explicitly
+	// restores inheritance. Both ranges come from the native Core contract.
+	for _, field := range []struct {
+		name, errorKey string
+		max            int
+		value          **int
+	}{
+		{"ssh_channel_window_size", "location.window_invalid", maxSSHChannelWindowSize, &t.SSHChannelWindowSize},
+		{"tunnel_pool_size", "location.pool_invalid", maxTunnelPoolSize, &t.TunnelPoolSize},
+	} {
+		if !r.PostForm.Has(field.name) {
+			continue
+		}
 		size := 0
-		if raw := strings.TrimSpace(r.PostForm.Get("ssh_channel_window_size")); raw != "" {
+		if raw := strings.TrimSpace(r.PostForm.Get(field.name)); raw != "" {
 			v, err := strconv.Atoi(raw)
-			if err != nil || v < 0 || v > maxSSHChannelWindowSize {
-				return t, fmt.Errorf("SSH channel window must be 1–%d packets, or inherit (0)", maxSSHChannelWindowSize)
+			if err != nil || v < 0 || v > field.max {
+				return t, fmt.Errorf("%s", locationRangeError(r, field.errorKey, field.max))
 			}
 			size = v
 		}
-		t.SSHChannelWindowSize = &size
+		*field.value = &size
+	}
+	// An unchecked checkbox is an explicit off only for a form that
+	// knows about tuning; old forms must not clear the stored settings.
+	if r.PostForm.Get("tuning_present") == "1" {
+		t.Tuning = &quality.Tuning{
+			AdaptiveWindow:   r.PostForm.Get("adaptive_window") == "on",
+			QualityAwarePool: r.PostForm.Get("quality_aware_pool") == "on",
+		}
 	}
 	if r.PostForm.Get("smart_present") == "1" {
 		settings := quality.Settings{Enabled: r.PostForm.Get("smart_enabled") == "on"}
@@ -248,13 +288,10 @@ func (a *app) handleEdit(w http.ResponseWriter, r *http.Request, id string) {
 			code, err = a.saveLocationForm(input, id)
 		}
 		if err != nil {
-			// The existing password is never serialized to the view.
-			input.Name = id
-			input.SocksPassword = old.SocksPassword
-			if !r.PostForm.Has("ssh_channel_window_size") {
-				input.SSHChannelWindowSize = old.SSHChannelWindowSize
-			}
-			a.renderLocationForm(w, r, input, true, code, err.Error())
+			// The original view supplies fields omitted by older clients;
+			// submittedLocationForm overlays all present non-secret input,
+			// even when parsing failed before the tuning fields.
+			a.renderLocationForm(w, r, display, true, code, err.Error())
 			return
 		}
 		http.Redirect(w, r, urlFor("/"), http.StatusSeeOther)

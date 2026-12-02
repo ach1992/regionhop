@@ -200,6 +200,38 @@ increase interactive latency or reduce upload performance. Leave inheritance
 in place unless representative measurements justify a change. This is not a
 rate limit, a tunnel-pool setting, or a guarantee of speed.
 
+Two independent, opt-in native tuning options are available in the same
+**Advanced tuning** section of Add/Edit and via the Location control JSON
+(see [Managing it over SSH](#managing-it-over-ssh)). Open **Tunnel Pool** to
+set the requested pool size (1–32, or blank/0 to inherit the imported
+configuration) and enable quality-aware selection.
+Existing locations retain their fixed/inherited window, pool size, and
+round-robin selection unless explicitly changed.
+
+- **Adaptive Window** adjusts the ordinary outbound SSH channel's receive
+  credit using consumed bytes, credit pressure, and passive path latency.
+  The configured/inherited window remains its initial and fallback value;
+  adjustment stays within the Core's existing 1–128 packet window range.
+  Reducing the target never revokes advertised credit. It does not change
+  the peer's transmit credit, native packet-tunnel windows or server-side
+  behavior.
+- **Quality-aware Pool** weights new proxy connections among currently
+  eligible, established tunnels using comparable recent native open/keepalive
+  latency and outstanding channel ownership. Unknown/stale measurements
+  fall back to the native round-robin order, which also provides learning turns.
+  No tunnel is excluded merely
+  because of its score. Existing connections and UDP associations stay on
+  their original carrier; UDP carrier negotiation and fallback are preserved.
+  The configured pool size is a request, not a guarantee of available tunnels.
+
+These options require no extra speed-test traffic, new processes, or periodic
+service restarts. They can be used independently of Smart Optimization,
+which retains its existing single-tunnel candidate selection scope. Neither
+option guarantees bandwidth, IP stability, or provider availability.
+For enabled tuning, the native aggregate `RegionHopAdaptiveTuning` journal
+notice summarizes observations, selection counts and window changes without
+recording destinations, credentials or payloads.
+
 Smart Optimization is off unless enabled for a location. In **Add location**
 or **Edit**, enable automatic quality selection and open **Speed targets and
 interval**. Set download and upload objectives independently (blank or zero
@@ -531,7 +563,19 @@ for an allowlist, and optionally `listen_interface`, `auth_required`,
 protocols. To set the optional native channel window, include
 `"ssh_channel_window_size":8` inside `location`. Omit the field to inherit on
 create or preserve its existing setting on edit; send `0` to restore inheritance.
-The value is included in exported Location settings and backups when set. A
+The value is included in exported Location settings and backups when set.
+Likewise, `"tunnel_pool_size":2` overrides the native pool size for that
+location (1–32, the native supported maximum); omission preserves on edit
+and inherits on create, and 0 restores inheritance. The effective number
+of established tunnels depends on the provider.
+To enable either native tuning option, include a complete
+`"adaptive_tuning":{"adaptive_window":true,"quality_aware_pool":true}`
+object in `location`. Omit the object to preserve it on edit; send false
+for both fields to explicitly disable both. These settings are included
+in Location backup/restore and preserved by older forms. Obtain the current
+Location JSON with `psictl show` before editing and use the normal
+`psictl edit` lifecycle (an edit may restart the affected service).
+ A
 blank password on an authenticated edit retains the current password. Public access without authentication additionally requires
 `"confirm_public":true` at the top level. Keep input JSON containing secrets
 private. The control socket is available only to its service account/root;

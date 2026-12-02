@@ -21,6 +21,7 @@ type LegacyHTTP struct {
 
 type Tunnel struct {
 	Smart           *quality.Settings `json:"smart_optimization,omitempty"`
+	Tuning          *quality.Tuning   `json:"adaptive_tuning,omitempty"`
 	Name            string            `json:"name"`
 	Region          string            `json:"region"`
 	SocksPort       int               `json:"socks_port"`
@@ -38,6 +39,8 @@ type Tunnel struct {
 	// Nil inherits the imported deployment configuration. On edit, omission
 	// preserves the existing override; an explicit zero clears it.
 	SSHChannelWindowSize *int `json:"ssh_channel_window_size,omitempty"`
+	// Nil inherits the native/imported pool size; zero on edit clears it.
+	TunnelPoolSize *int `json:"tunnel_pool_size,omitempty"`
 }
 
 // Telegram callbacks use a two-byte action prefix and a maximum 64-byte payload.
