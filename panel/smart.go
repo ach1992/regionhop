@@ -231,6 +231,8 @@ func (a *app) requestSmartCheck(op *smartOperation) (string, error) {
 	}
 	var report struct {
 		Outcome            string `json:"outcome"`
+		MemberID           string `json:"member_id,omitempty"`
+		CandidateID        string `json:"candidate_id,omitempty"`
 		Current, Candidate *quality.Pair
 		Protocol           string
 		CandidateProtocol  string              `json:"candidate_protocol"`

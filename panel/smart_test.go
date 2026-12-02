@@ -21,7 +21,7 @@ import (
 )
 
 func TestSmartLocationRoundTrip(t *testing.T) {
-	form := url.Values{"name": {"fixture"}, "region": {"US"}, "network_access": {"local"}, "protocol": {"socks5"}, "socks_port_mode": {"manual"}, "socks_port": {"18080"}, "smart_present": {"1"}, "smart_enabled": {"on"}, "smart_download": {"200.5"}, "smart_upload": {"0"}, "smart_interval": {"7"}}
+	form := url.Values{"name": {"fixture"}, "region": {"US"}, "network_access": {"local"}, "protocol": {"socks5"}, "socks_port_mode": {"manual"}, "socks_port": {"18080"}, "smart_present": {"1"}, "smart_enabled": {"on"}, "smart_download": {"200.5"}, "smart_upload": {"0"}, "smart_interval": {"7"}, "tunnel_pool_size": {"2"}, "tuning_present": {"1"}, "adaptive_window": {"on"}, "quality_aware_pool": {"on"}}
 	parse := func() (Tunnel, error) {
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -32,13 +32,15 @@ func TestSmartLocationRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := quality.Settings{Enabled: true, DownloadMbps: 200.5, UploadMbps: 0, IntervalMinutes: 7}
-	if loc.Smart == nil || *loc.Smart != want {
+	if loc.Smart == nil || *loc.Smart != want || loc.TunnelPoolSize == nil || *loc.TunnelPoolSize != 2 || loc.Tuning == nil || !loc.Tuning.AdaptiveWindow || !loc.Tuning.QualityAwarePool {
 		t.Fatalf("smart: %+v", loc.Smart)
 	}
 	edited := loc
 	edited.Smart = nil
+	edited.TunnelPoolSize = nil
+	edited.Tuning = nil
 	edited, err = normalizeLocation(edited, &loc)
-	if err != nil || edited.Smart == nil || *edited.Smart != want {
+	if err != nil || edited.Smart == nil || *edited.Smart != want || edited.TunnelPoolSize == nil || *edited.TunnelPoolSize != 2 || edited.Tuning == nil || *edited.Tuning != *loc.Tuning {
 		t.Fatal("omitted edit lost settings", err)
 	}
 	b := backupFile{FormatVersion: backupFormatVersion, Tunnels: []Tunnel{loc}, ExtraConfig: "{}"}
@@ -53,7 +55,7 @@ func TestSmartLocationRoundTrip(t *testing.T) {
 	if err = normalizeBackup(&restored); err != nil {
 		t.Fatal(err)
 	}
-	if restored.Tunnels[0].Smart == nil || *restored.Tunnels[0].Smart != want {
+	if restored.Tunnels[0].Smart == nil || *restored.Tunnels[0].Smart != want || restored.Tunnels[0].TunnelPoolSize == nil || *restored.Tunnels[0].TunnelPoolSize != 2 || restored.Tunnels[0].Tuning == nil || *restored.Tunnels[0].Tuning != *loc.Tuning {
 		t.Fatal("backup lost settings")
 	}
 	for _, key := range []string{"REGIONHOP_SPEED_ORIGIN", "REGIONHOP_SPEED_DOWNLOAD_BYTES", "REGIONHOP_SPEED_UPLOAD_BYTES", "REGIONHOP_SPEED_TIMEOUT", "REGIONHOP_SPEED_FLOWS"} {
@@ -67,11 +69,13 @@ func TestSmartLocationRoundTrip(t *testing.T) {
 	var config struct {
 		RegionHopSmartOptimization *quality.Settings
 		RegionHopQualityBudget     *quality.Budget
+		TunnelPoolSize             int
+		RegionHopAdaptiveTuning    *quality.Tuning
 	}
 	if err = json.Unmarshal(body, &config); err != nil {
 		t.Fatal(err)
 	}
-	if config.RegionHopSmartOptimization == nil || *config.RegionHopSmartOptimization != want || config.RegionHopQualityBudget == nil || config.RegionHopQualityBudget.Origin != quality.DefaultBudget().Origin {
+	if config.RegionHopSmartOptimization == nil || *config.RegionHopSmartOptimization != want || config.RegionHopQualityBudget == nil || config.RegionHopQualityBudget.Origin != quality.DefaultBudget().Origin || config.TunnelPoolSize != 2 || config.RegionHopAdaptiveTuning == nil || *config.RegionHopAdaptiveTuning != *loc.Tuning {
 		t.Fatal("global JSON overrode per-location policy")
 	}
 	loc.Smart = nil

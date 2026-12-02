@@ -47,6 +47,13 @@ are produced from that patched tree.
   upstream control-plane selection and default round-robin remain intact.
   No service wrapper, extra probe loop or forced reconnect is introduced.
 
+- `0008-smart-pool-optimization.patch`: per-generation Smart quality history,
+  fair member selection, exact slot promotion and independent predecessor
+  draining/recovery for native pools. Preserves the shared diagnostic budget,
+  native recovery, provider eligibility and existing flows. New UDP associations
+  follow member selection before reusing a carrier. Real signed server fixtures
+  verify pool promotion and both natural drain and rollback.
+
 Core modifications are distributed under the applicable upstream GPL-3.0
 license; original notices are preserved. When updating the Core pin,
 review/rebase the patch, rerun native listener tests, and validate the
