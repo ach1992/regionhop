@@ -121,6 +121,8 @@ idempotent.
 
 Choose **Psiphon** (default) or **WARP** in Add/Edit. For WARP setup choose Psiphon, WireGuard, SOCKS5, HTTP or Xray. In **Settings → Connection groups**, use one group per account. Set concurrency to 1 to serialize setup. Active WARP connections release their slots. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
 
+WARP rechecks failures on fresh connections and caches DNS separately for each verified exit. See [probe and cache behavior](docs/WARP.md#reachability-and-dns).
+
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
 [Psiphon Inc.](https://psiphon.ca) as a registered partner — regionhop has no

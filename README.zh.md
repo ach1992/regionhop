@@ -20,6 +20,8 @@ Web 面板 + SSH 命令行。原生 SOCKS5 和 HTTP，默认仅本机可访问�
 
 添加或编辑位置时可选 Psiphon（默认）或 WARP。WARP 初始连接支持 Psiphon、WireGuard、SOCKS5、HTTP 和 Xray。可在设置中为同一账户配置连接组。默认关闭 Psiphon 故障回退。[安装和恢复说明](docs/WARP.md)
 
+WARP 会使用新连接复查故障，并为每个已验证的出口单独缓存 DNS。[详情](docs/WARP.md#reachability-and-dns)
+
 ## 目录
 
 - [功能介绍](#功能介绍)
