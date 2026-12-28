@@ -117,9 +117,6 @@ func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Co
 		}
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { b.Close() })
-	defer stop()
-	b.SetDeadline(time.Now().Add(10 * time.Second))
 	req := []byte{5, 1, 0}
 	ip := net.ParseIP(host)
 	switch {
@@ -130,12 +127,11 @@ func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Co
 	default:
 		req = append(append(req, 3, byte(len(host))), host...)
 	}
-	if _, err = b.Write(binary.BigEndian.AppendUint16(req, uint16(port))); err != nil {
-		b.Close()
+	b, reply, err := p.requestTCP(ctx, b, binary.BigEndian.AppendUint16(req, uint16(port)))
+	if err != nil {
 		return nil, err
 	}
-	h := readN(b, 4)
-	if h == nil || h[0] != 5 || h[1] != 0 || h[2] != 0 || socksAddress(b, h[3]) == nil {
+	if reply[1] != 0 {
 		b.Close()
 		return nil, errors.New("tunnel CONNECT failed")
 	}

@@ -17,11 +17,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type warpProcess struct {
+	dns                      atomic.Pointer[exitDNS]
 	addr                     string
 	cmd                      *exec.Cmd
 	done                     chan struct{}
@@ -31,6 +33,7 @@ type warpProcess struct {
 }
 
 func (p *warpProcess) stop() {
+	p.closeDNS()
 	if p.cleanup != "" {
 		defer os.RemoveAll(p.cleanup)
 	}
