@@ -33,6 +33,8 @@ const tabs = new Element();
 tabs.querySelectorAll = () => modeButtons;
 const aggregate = new Element(), label = new Element(), title = new Element(), all = new Element();
 const ids = {"probe-mode-tabs": tabs, "probe-aggregate": aggregate, "probe-aggregate-label": label, "probe-result-title": title, "probe-test-all": all};
+for(const id of ["probe-window","probe-origin","probe-seconds"]) ids[id]=new Element();
+aggregate.value="quick";
 const requests = [];
 vm.runInNewContext(source, {
   document: {
@@ -56,7 +58,7 @@ select("download"); select("upload"); // a stale response cannot repopulate even
 requests.shift().resolve(speed("upload"));
 await flush();
 assert.equal(rows[0].output.textContent, "—");
-aggregate.checked = true;
+aggregate.value = "aggregate";
 aggregate.events.change();
 rows[0].button.events.click();
 assert.match(requests[0].url, /mode=upload-aggregate$/);
@@ -101,3 +103,23 @@ await flush();
 assert.match(rows[0].output.textContent,/10.00 Mbps/);
 assert.match(rows[0].output.textContent,/SOCKS5/);
 console.log("PROBE_DASHBOARD_MODE_AND_ACCOUNTING_PASS");
+
+aggregate.value="4"; ids["probe-seconds"].value="3";ids["probe-origin"].value="1";
+aggregate.events.change();
+assert.equal(ids["probe-window"].hidden,false);
+rows[0].button.events.click();
+assert.match(requests[0].url,/mode=download&flows=4&seconds=3&origin=1$/);
+requests.shift().resolve(speed("download",{window:{peakMbps:14.25,measuredBytes:1048576,measuredMs:2000,capped:true}}));
+await flush();
+assert.match(rows[0].output.textContent,/probe.average 10.00 Mbps/);
+assert.match(rows[0].output.textContent,/probe.peak 14.25 Mbps/);
+assert.match(rows[0].output.textContent,/probe.capped/);
+ids["probe-origin"].events.change();
+assert.equal(rows[0].output.textContent,"—");
+console.log("WINDOW_PASS");
+assert.match(html, /id="probe-seconds"[^>]*><option value="3">3 s<\/option><option value="5">5 s<\/option><\/select>/);
+assert.match(html, /"probe.warm"}} 1\.5 s/);
+ids["probe-seconds"].value="5";
+ids["probe-seconds"].events.change();
+rows[0].button.events.click();
+assert.match(requests.shift().url,/mode=download&flows=4&seconds=5&origin=1$/);

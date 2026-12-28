@@ -696,8 +696,10 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .location-main { max-width: 1280px; }
 .location-form > .actions { padding-top:1rem; border-top:1px solid var(--border); gap:.65rem; }
 .location-check input { accent-color: var(--accent); }
-.probe-aggregate { margin: 0; align-items: center; white-space: nowrap; }
-.probe-aggregate input { margin-top: 0; }
+.speed-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; max-width: 100%; }
+.speed-controls[hidden] { display: none; }
+.speed-controls select { width: auto; max-width: 100%; min-width: 0; margin: 0; }
+.speed-controls small { overflow-wrap: anywhere; }
 .probe-help { margin: 0; }
 .probe-help[open] { flex-basis: 100%; }
 .probe-help .hint { max-width: 75ch; }

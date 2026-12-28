@@ -474,6 +474,7 @@ func (a *app) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	latest, available, _, _ := updates.snapshot()
 	tmpl.ExecuteTemplate(w, "dashboard.html", withLang(r, map[string]any{
 		"Tunnels":         rows,
+		"Capacity":        panelCapacity(),
 		"Form":            locationFormFor(Tunnel{}, false),
 		"CurrentVersion":  CurrentVersion,
 		"CoreVersion":     coreVersion(),
