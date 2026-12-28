@@ -11,6 +11,8 @@ In **Add location** or **Edit**, choose the output engine. Psiphon is the defaul
 
 Select the dashboard WARP badge for the actual exit, IP, uptime, last check, recovery and error. A working WARP exit stays available during country correction. Unknown geography alone never forces a restart. Recovery can initially restore another WARP country when the requested one is unavailable. Avoid this mode if the exit must always match.
 
+The panel lists ISO 3166-1 countries and territories independently of provider coverage. For the UAE, select **United Arab Emirates (AE)** and **Xray**, then paste a supported VLESS link with a UAE exit. Check the actual exit on the dashboard. **Any** does not request country correction. **Custom** still accepts other two-letter codes.
+
 ## Temporary connections and groups
 
 1. Open **Settings → Connection groups**, name a group after the shared account, and set its concurrency and gap. For one session at a time use **1** and start with **15 seconds**. Adjust the interval to match the service. This is a local setting, not a provider guarantee.

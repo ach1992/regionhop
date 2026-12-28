@@ -143,7 +143,7 @@ Open the panel URL printed at the end of setup, sign in, and:
 
 1. **Settings → Psiphon config** — paste your deployment config once for native Psiphon, Psiphon bootstrap or optional fallback.
 2. Open **Add location** (collapsed by default). Set the name, region
-   (including custom two-letter codes), output engine, SOCKS5 and/or HTTP, automatic or manual
+   (ISO 3166-1 countries and territories or a custom two-letter code), output engine, SOCKS5 and/or HTTP, automatic or manual
    ports, network access and optional authentication. Existing locations stay
    the primary dashboard content; on narrow screens their endpoints and
    actions remain visible.
