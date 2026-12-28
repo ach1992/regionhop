@@ -208,6 +208,14 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	health := warpHealth{confirmations: cfg.Confirmations}
 	var nextGeo, retry time.Time
 	var delay, backoff time.Duration
+	var probe *warpProbe
+	closeProbe := func() {
+		if probe != nil {
+			probe.client.CloseIdleConnections()
+			probe = nil
+		}
+	}
+	defer closeProbe()
 	var ticket groupTicket
 	defer ticket.close()
 	var repair bool
@@ -235,6 +243,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	var retiring sync.WaitGroup
 	defer retiring.Wait()
 	withdraw := func(p *warpProcess, why string) {
+		closeProbe()
 		f.active.Store(nil)
 		warpNotice("Tunnels", "count", 0)
 		d.State = "reconnecting"
@@ -296,7 +305,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				continue
 			}
 			if !stalled {
-				state = observe(ctx, p.addr, geo)
+				state = probe.check(ctx, p.done, geo && health.misses == 0, health.misses > 0)
+				if ctx.Err() != nil {
+					return nil
+				}
+				if !p.ownsListener() {
+					withdraw(p, "engine exited during health check")
+					delay = 0
+					continue
+				}
 			}
 			if p.fallback && state.off {
 				state.up = true
@@ -309,7 +326,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			}
 			if state.up {
 				d.Checked = time.Now().Unix()
-				if geo {
+				if geo && health.misses == 0 {
 					nextGeo = time.Now().Add(geoInterval)
 					d.Region = state.country
 					d.IP = state.ip
@@ -320,6 +337,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			needs := health.update(state, f.location.Region, geo)
 			if !state.up {
 				if !needs {
+					if geo {
+						nextGeo = time.Now().Add(interval)
+					}
 					delay = 250 * time.Millisecond
 					continue
 				}
@@ -431,6 +451,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			save()
 			continue
 		}
+		closeProbe()
+		probe = newWarpProbe(candidate.addr)
 		f.active.Store(candidate)
 		now := time.Now()
 		if d.Reason != "" || d.Error != "" {
