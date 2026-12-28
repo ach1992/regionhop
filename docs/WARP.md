@@ -39,7 +39,7 @@ First WARP use registers a MASQUE device with Cloudflare. Its private identity i
 
 Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.
 
-Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
+Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. During handoff the worker uses a new probe before and after releasing the helper. Each trace can take up to six seconds within the existing setup deadline. Routine country checks keep their two-second per-source timeout. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
 
 ## Applying worker updates
 
@@ -51,20 +51,20 @@ moving on. A worker can restore connectivity before the country matches.
 
 ## Reachability and DNS
 
-Health probes reuse connections within one worker generation. They stagger two HTTPS destinations. After a 2–4 second miss, the manager schedules a fresh confirmation after 250 ms. Requests still in flight retain their place in the queue while the independent confirmation runs for up to 4 seconds. The first valid response from either round establishes reachability only. It cannot verify WARP or the country. Worker exit or replacement cancels outstanding checks.
+Health probes reuse connections within one worker generation. At the first regular check and then on the first regular check at least 30 seconds after the previous fresh sample, the worker closes idle probe connections. This tests new connection setup without adding a polling loop or closing customer sockets. A slow but successful response still counts as reachable. They stagger two HTTPS destinations. After a 2–4 second miss, the manager schedules a fresh confirmation after 250 ms. Requests still in flight retain their place in the queue while the independent confirmation runs for up to 4 seconds. The first valid response from either round establishes reachability only. It cannot verify WARP or the country. Worker exit or replacement cancels outstanding checks.
 
 The two rounds share the original recovery window. When neither responds, recovery still runs even during a speed test. A congested path that delays every response beyond the entire window is indistinguishable from an outage. Capacity adjusts transfer sizes to reduce queueing. It cannot guarantee that health checks will pass on every congested route. Avoid saturating active exits when testing. The log distinguishes a delayed response during confirmation from a second miss.
 
 For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker caches IPv4 answers in memory by default. Queries go to 1.1.1.1 via that worker's SOCKS5 UDP relay. No system resolver is needed. A worker change, observed exit IP or country change, or shutdown invalidates the cache. Psiphon fallback, literal IPs and client UDP bypass it.
 
-The cache holds up to 1,024 names. Concurrent misses for one name share a query, with at most 32 queries pending. Entries expire at the shortest applicable TTL including aliases, capped at one hour. Requests in the last 20% of that lifetime (up to 30 seconds) trigger background refresh. Cold queries can add up to 1.5 seconds. Unusable answers or capacity pressure leave resolution to Aether. If the IP connection fails within its three-second budget, the proxy retries by hostname before forwarding application data.
+The cache holds up to 1,024 names. Concurrent misses for one name share a query, with at most 32 queries pending. Entries expire at the shortest applicable TTL including aliases, capped at one hour. Requests in the last 20% of that lifetime (up to 30 seconds) trigger background refresh. Cold queries can add up to 1.5 seconds. Unusable answers or capacity pressure leave resolution to Aether. An explicit IP failure triggers a hostname retry. If the IP request is still pending after three seconds, the same worker starts the hostname retry while allowing the original CONNECT up to ten seconds in total. The first successful socket carries the traffic. The other socket closes before any client payload is forwarded. This can briefly open two TCP connections to the destination on slow routes.
 
 This can reduce repeated connection setup time. Client TLS, established streams and physical route latency are unchanged. Measure cold and warm requests separately and check sustained throughput before rollout.
 
 For the Cloudflare connectivity check host `cp.cloudflare.com`, hostname
 CONNECT first looks up AAAA through the same worker (up to 900 ms inside
 the existing 1.5 s DNS budget). A missing or unusable IPv6 answer falls
-back to A. A failed cached connection retains the normal hostname retry.
+back to A. A slow or failed cached connection follows the same hostname retry rules.
 The original destination, port and TLS verification stay with the client.
 RegionHop never synthesizes a 204 or moves the probe to another exit.
 Literal IP requests, UDP, Psiphon and other hosts keep their existing

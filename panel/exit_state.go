@@ -13,16 +13,34 @@ import (
 // The caller supplies the location-only SOCKS transport. Only Cloudflare
 // trace can attest WARP. A geographic lookup cannot authorize a cutover.
 func exitState(ctx context.Context, c *http.Client) warpState {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	return readExitState(ctx, c, 2*time.Second)
+}
+
+// Handoff already has its own deadline. Give each trace a chance to
+// complete a fresh handshake; a pooled health sample is not evidence here.
+func verifyHandoff(ctx context.Context, addr string) warpState {
+	p := newWarpProbe(addr)
+	defer p.close()
+	return readExitState(ctx, p.client, 6*time.Second)
+}
+
+func readExitState(ctx context.Context, c *http.Client, traceBudget time.Duration) warpState {
+	const countryBudget = 2 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, 2*traceBudget+countryBudget)
 	defer cancel()
 	// Reserve a share of the total deadline for the third source.
 	client := *c
-	if client.Timeout <= 0 || client.Timeout > 2*time.Second {
-		client.Timeout = 2 * time.Second
-	}
+
 	var state warpState
 	for _, url := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace", "https://api.country.is/"} {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		client.Timeout = traceBudget
+		if req.URL.Host == "api.country.is" {
+			client.Timeout = countryBudget
+		}
+		if c.Timeout > 0 {
+			client.Timeout = min(client.Timeout, c.Timeout)
+		}
 		res, e := client.Do(req)
 		if e != nil {
 			continue

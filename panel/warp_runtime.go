@@ -185,7 +185,7 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		}
 		return nil, warpState{}, e
 	}
-	s := observe(ctx, p.addr, true)
+	s := verifyHandoff(ctx, p.addr)
 	if !s.verified || !p.ownsListener() {
 		p.stop()
 		return nil, s, errors.New("WARP verification failed after handoff")
