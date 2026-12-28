@@ -274,21 +274,7 @@ func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte
 		}
 		packet := append([]byte{5, 1, 0, atyp}, ip.AsSlice()...)
 		packet = append(packet, req[len(req)-2:]...)
-		reply := exchangeTCP(ctx, b, packet, 3*time.Second)
-		if reply != nil && reply[1] == 0 {
-			return b, reply, nil
-		}
-		b.Close()
-		c.mu.Lock()
-		if c.entries[name].ip == ip {
-			delete(c.entries, name)
-		}
-		c.mu.Unlock()
-		var err error
-		b, err = p.connectLocal(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
+		return p.cachedConnect(ctx, c, name, ip, b, packet, req)
 	}
 	reply := exchangeTCP(ctx, b, req, 10*time.Second)
 	if reply == nil {
@@ -297,6 +283,87 @@ func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte
 	}
 	return b, reply, nil
 }
+
+// Retain a slow cached CONNECT while the normal hostname retry runs.
+// Only SOCKS setup is concurrent. No client bytes go to the losing socket.
+func (p *warpProcess) cachedConnect(ctx context.Context, c *exitDNS, name string, ip netip.Addr, b *net.TCPConn, packet, req []byte) (*net.TCPConn, []byte, error) {
+	type result struct {
+		conn  *net.TCPConn
+		reply []byte
+		err   error
+	}
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan result, 2)
+	go func() { results <- result{b, exchangeTCP(attempt, b, packet, 10*time.Second), nil} }()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	trigger := timer.C
+	pending := 1
+	var host result
+	for {
+		select {
+		case r := <-results:
+			pending--
+			if ctx.Err() == nil && r.reply != nil && r.reply[1] == 0 {
+				// exchangeTCP has detached this socket from the attempt context.
+				cancel()
+				if pending != 0 {
+					if other := (<-results).conn; other != nil {
+						other.Close()
+					}
+				}
+				if host.conn != nil {
+					host.conn.Close()
+				}
+				return r.conn, r.reply, nil
+			}
+			if r.conn == b {
+				b.Close()
+				if ctx.Err() == nil {
+					c.mu.Lock()
+					if c.entries[name].ip == ip {
+						delete(c.entries, name)
+					}
+					c.mu.Unlock()
+				}
+			} else {
+				host = r
+			}
+		case <-trigger:
+		}
+		if trigger != nil && ctx.Err() == nil {
+			timer.Stop()
+			trigger = nil
+			pending++
+			go func() {
+				conn, err := p.connectLocal(attempt)
+				var reply []byte
+				if err == nil {
+					reply = exchangeTCP(attempt, conn, req, 10*time.Second)
+				}
+				results <- result{conn, reply, err}
+			}()
+		}
+		if pending == 0 {
+			break
+		}
+	}
+	if host.reply != nil && ctx.Err() == nil {
+		return host.conn, host.reply, nil
+	}
+	if host.conn != nil {
+		host.conn.Close()
+	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if host.err != nil {
+		return nil, nil, host.err
+	}
+	return nil, nil, errors.New("tunnel CONNECT failed")
+}
+
 func exchangeTCP(ctx context.Context, b *net.TCPConn, req []byte, timeout time.Duration) []byte {
 	stop := context.AfterFunc(ctx, func() { b.Close() })
 	defer stop()

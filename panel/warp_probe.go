@@ -19,6 +19,7 @@ const (
 type warpProbe struct {
 	client       *http.Client
 	baseline     time.Duration
+	nextFresh    time.Time
 	pending      <-chan bool
 	stopPending  context.CancelFunc
 	pendingSince time.Time
@@ -42,6 +43,12 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		case <-ctx.Done():
 		}
 	}()
+	// Reuse remains useful between samples, but pooled HTTPS can outlive
+	// the ability to establish new TCP streams through the worker.
+	if !confirm && !time.Now().Before(p.nextFresh) {
+		p.client.CloseIdleConnections()
+		p.nextFresh = time.Now().Add(30 * time.Second)
+	}
 	var s warpState
 	if geo {
 		s = exitState(ctx, p.client)
