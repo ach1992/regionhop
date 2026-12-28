@@ -164,60 +164,68 @@ func wireguardOutbound(raw string) (map[string]any, error) {
 
 // The proxy URL passed on argv contains no credentials. Only a private,
 // temporary Xray config holds the remote credentials.
-func (o warpOptions) customHelper(ctx context.Context) (string, func(), error) {
+func (o warpOptions) customHelper(ctx context.Context, probe func(context.Context, string, bool) warpState) (*warpProcess, string, error) {
 	ob, e := o.location.warpSettings().Bootstrap.outbound()
 	if e != nil {
-		return "", nil, e
+		return nil, "", e
 	}
 	addr, e := loopAddress()
 	if e != nil {
-		return "", nil, e
+		return nil, "", e
 	}
 	_, raw, _ := net.SplitHostPort(addr)
 	port, _ := strconv.Atoi(raw)
 	dir, e := os.MkdirTemp("", ".rh-bootstrap-*")
 	if e != nil {
-		return "", nil, e
+		return nil, "", e
 	}
 	path := filepath.Join(dir, "proxy.json")
 	body, e := json.Marshal(buildXrayConfig(ob, port))
 	if e != nil || os.WriteFile(path, body, 0600) != nil {
 		os.RemoveAll(dir)
-		return "", nil, errors.New("cannot stage bootstrap configuration")
+		return nil, "", errors.New("cannot stage bootstrap configuration")
 	}
 	p, e := runChild(dir, addr, filepath.Join(o.core, "xray"), "run", "-config", path)
 	if e != nil {
 		os.RemoveAll(dir)
-		return "", nil, errors.New("Xray unavailable; repair installation")
+		return nil, "", errors.New("Xray unavailable; repair installation")
 	}
 	p.cleanup = dir
 	for {
 		select {
 		case <-p.done:
 			p.stop()
-			return "", nil, errors.New("Xray rejected bootstrap configuration")
+			return nil, "", errors.New("Xray rejected bootstrap configuration")
 		case <-ctx.Done():
 			p.stop()
-			return "", nil, ctx.Err()
+			return nil, "", ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 			if !p.pinListener(ctx) {
 				continue
 			}
 			os.Remove(path)
-			if target := o.location.Region; target != "" {
-				state := observe(ctx, addr, true)
-				if state.country == "" || state.country != target || !p.ownsListener() {
-					p.stop()
-					if state.country == "" {
-						return "", nil, errors.New("bootstrap country unavailable")
-					}
-					if state.country != target {
-						return "", nil, fmt.Errorf("bootstrap expected %s, observed %s", target, state.country)
-					}
-					return "", nil, errors.New("bootstrap stopped during verification")
-				}
+			target := o.location.Region
+			if target == "" {
+				return p, "", nil
 			}
-			return "socks5://" + addr, p.stop, nil
+			state := probe(ctx, addr, true)
+			if !p.ownsListener() {
+				p.stop()
+				return nil, "", errors.New("bootstrap stopped during verification")
+			}
+			if state.country == "" && !state.up && !state.off {
+				p.stop()
+				return nil, "", errors.New("bootstrap connectivity check failed")
+			}
+			// A provider's IP geolocation is advisory. Verify WARP independently.
+			if state.country != target {
+				observed := state.country
+				if observed == "" {
+					observed = "?"
+				}
+				return p, observed, nil
+			}
+			return p, "", nil
 		}
 	}
 }

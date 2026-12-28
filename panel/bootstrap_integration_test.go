@@ -116,12 +116,18 @@ func TestBootstrapTransport(t *testing.T) {
 			o := warpOptions{core: root, location: Tunnel{Engine: warpEngine, Warp: &WarpSettings{Bootstrap: b}}}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			via, stop, e := o.customHelper(ctx)
+			o.location.Region = "AE"
+			helper, warning, e := o.customHelper(ctx, func(context.Context, string, bool) warpState {
+				return warpState{country: "FR", off: true}
+			})
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer stop()
-			u, _ := url.Parse(via)
+			defer helper.stop()
+			if warning != "FR" {
+				t.Fatal("missing advisory")
+			}
+			u, _ := url.Parse("socks5://" + helper.addr)
 			c := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}, Timeout: 6 * time.Second}
 			res, e := c.Get("http://192.0.2.1/")
 			if e != nil {
@@ -132,10 +138,51 @@ func TestBootstrapTransport(t *testing.T) {
 			if string(body) != "ok" {
 				t.Fatal("response mismatch")
 			}
-			stop()
+			helper.stop()
 			if conn, e := net.DialTimeout("tcp", u.Host, time.Second); e == nil {
 				conn.Close()
 				t.Fatal("helper still active")
+			}
+		})
+	}
+}
+
+func TestCustomBootstrapCountryChecks(t *testing.T) {
+	bin := os.Getenv("XRAY_BIN")
+	if bin == "" {
+		t.Skip("requires XRAY_BIN")
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(bin, filepath.Join(dir, "xray")); err != nil {
+		t.Fatal(err)
+	}
+	b := localPeer(t, "xray", bin, "127.0.0.1:1")
+	for _, tc := range []struct {
+		name, target string
+		state        warpState
+		want         string
+		fail         bool
+	}{
+		{"any", "", warpState{}, "", false},
+		{"match", "AE", warpState{country: "AE", off: true}, "", false},
+		{"unknown", "AE", warpState{up: true}, "?", false},
+		{"unreachable", "AE", warpState{}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := warpOptions{core: dir, location: Tunnel{Region: tc.target, Engine: warpEngine, Warp: &WarpSettings{Bootstrap: b}}}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			p, warn, err := o.customHelper(ctx, func(context.Context, string, bool) warpState {
+				if tc.target == "" {
+					t.Fatal("unexpected country probe")
+				}
+				return tc.state
+			})
+			if p != nil {
+				defer p.stop()
+			}
+			if (err != nil) != tc.fail || warn != tc.want || (p == nil) != tc.fail {
+				t.Fatalf("warning %q, err %v", warn, err)
 			}
 		})
 	}

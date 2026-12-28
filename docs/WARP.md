@@ -13,6 +13,8 @@ Select the dashboard WARP badge for the actual exit, IP, uptime, last check, rec
 
 The panel lists ISO 3166-1 countries and territories independently of provider coverage. For the UAE, select **United Arab Emirates (AE)** and **Xray**, then paste a supported VLESS link with a UAE exit. Check the actual exit on the dashboard. **Any** does not request country correction. **Custom** still accepts other two-letter codes.
 
+A ⚠ on the WARP badge opens details about the temporary connection. A custom bootstrap reporting another country (or an unknown country, shown as `?`, on a reachable connection) can still proceed. This observation belongs to the active handoff only. It does not change the requested country or verify the final exit. A failed connectivity check or lost proxy listener still stops setup.
+
 ## Temporary connections and groups
 
 1. Open **Settings → Connection groups**, name a group after the shared account, and set its concurrency and gap. For one session at a time use **1** and start with **15 seconds**. Adjust the interval to match the service. This is a local setting, not a provider guarantee.
@@ -29,7 +31,7 @@ The queue is shared by tunnel processes on one server. Admission and completion 
 | Health check | 5 s | HTTPS through the active proxy, with a second destination on failure |
 | Exit country | 60 s | Cloudflare trace through the proxy |
 | Consecutive mismatches | 2 | Start a replacement while continuing to serve the current exit |
-| Retry interval | 60 s | Retry correction or return from fallback. Offline attempts use increasing delays up to this interval or 60 s, whichever is shorter |
+| Retry interval | 60 s | First retry after failed country correction, or return from fallback. Offline attempts use increasing delays up to this interval or 60 s, whichever is shorter |
 
 Engine exit and confirmed local stalls can trigger earlier recovery. A single failed geographic lookup does not count as a mismatch. Existing flows may need to reconnect on cutover. WARP requires usable UDP and Cloudflare connectivity. Check Psiphon availability, the activation error and the location log when regional setup fails. To return to native service, edit the engine back to Psiphon.
 
@@ -42,6 +44,10 @@ First WARP use registers a MASQUE device with Cloudflare. Its private identity i
 Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.
 
 Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. During handoff the worker uses a new probe before and after releasing the helper. Each trace can take up to six seconds within the existing setup deadline. Routine country checks keep their two-second per-source timeout. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
+
+When a verified Cloudflare trace disagrees with a requested WARP country, RegionHop queries Country.is and IPLocation.net in parallel through the same proxy. Both receive the exact public exit IP in the URL. Only replies for that IP count. The two Cloudflare endpoints share one vote. Agreement from two of the three services determines the country, including before a healthy connection is replaced. Different services can share data sources. A majority is an estimate, not proof of physical location.
+
+Without consensus, the panel shows ⚠ and keeps the working exit. A missing trace country or an external lookup alone cannot trigger correction. After the configured consecutive mismatches the first correction starts immediately. Failed corrections retry after 1, 5, 15, 30 and then 60 minutes by default. The configured interval sets the first delay and a floor for later ones. Unknown results pause correction without resetting the delay. A confirmed match or a new active worker resets it. Connectivity recovery and Psiphon fallback use their existing timers.
 
 ## Applying worker updates
 

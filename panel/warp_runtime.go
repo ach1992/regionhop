@@ -18,7 +18,9 @@ import (
 )
 
 type WarpDetails struct {
+	CountryUncertain                 bool
 	State, IP, Region, Reason, Error string
+	BootstrapWarning                 string
 	Since, Checked, Recovered        int64
 	PID                              int
 }
@@ -40,11 +42,23 @@ func (d *WarpDetails) activated(next warpState, now time.Time) {
 			d.Reason = "connection retry"
 		}
 	}
+	d.CountryUncertain = next.uncertain
+	d.BootstrapWarning = next.bootstrapWarning
 	d.Region = next.country
 	d.IP = next.ip
 	d.Since = now.Unix()
 	d.Checked = d.Since
 	d.connected()
+}
+
+func (d *WarpDetails) withdrawn(why string) {
+	d.State = "reconnecting"
+	d.Reason = why
+	d.Since = 0
+	d.Region = ""
+	d.IP = ""
+	d.CountryUncertain = false
+	d.BootstrapWarning = ""
 }
 
 func warpDetails(name string) WarpDetails {
@@ -158,13 +172,15 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 	if err := o.ensureIdentity(ctx, repair); err != nil {
 		return nil, warpState{}, err
 	}
+	var warning string
 	acquire := func(ctx context.Context) (string, func(), error) {
 		if o.location.warpSettings().Method != "" {
-			addr, stop, err := o.customHelper(ctx)
+			helper, observed, err := o.customHelper(ctx, observe)
 			if err != nil {
 				return "", nil, fmt.Errorf("%w: %w", errBootstrap, err)
 			}
-			return addr, stop, nil
+			warning = observed
+			return "socks5://" + helper.addr, helper.stop, nil
 		}
 		if old != nil && old.fallback && old.ownsListener() {
 			return "socks5://" + old.addr, func() {}, nil
@@ -185,11 +201,12 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		}
 		return nil, warpState{}, e
 	}
-	s := verifyHandoff(ctx, p.addr)
+	s := verifyHandoff(ctx, p.addr, o.location.Region)
 	if !s.verified || !p.ownsListener() {
 		p.stop()
 		return nil, s, errors.New("WARP verification failed after handoff")
 	}
+	s.bootstrapWarning = warning
 	return p, s, nil
 }
 
@@ -231,6 +248,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	retryInterval := time.Duration(cfg.RetrySeconds) * time.Second
 	health := warpHealth{confirmations: cfg.Confirmations}
 	var nextGeo, retry time.Time
+	var correctionFailures int
 	var delay, backoff time.Duration
 	var probe *warpProbe
 	closeProbe := func() {
@@ -270,11 +288,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		closeProbe()
 		f.active.Store(nil)
 		warpNotice("Tunnels", "count", 0)
-		d.State = "reconnecting"
-		d.Reason = why
-		d.Since = 0
-		d.Region = ""
-		d.IP = ""
+		d.withdrawn(why)
 		save()
 		// A withdrawn WARP worker only owns its private engine directory.
 		// Start the next handshake while it terminates. A fallback must release
@@ -353,6 +367,10 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				if geo && health.misses == 0 {
 					nextGeo = time.Now().Add(geoInterval)
 					p.resetDNS(state)
+					d.CountryUncertain = state.uncertain
+					if state.country != "" && state.country == f.location.Region {
+						correctionFailures = 0
+					}
 					d.Region = state.country
 					d.IP = state.ip
 					if state.country != "" {
@@ -385,7 +403,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				save()
 				if !needs {
 					ticket.close()
-					retry = time.Time{}
+					if correctionFailures == 0 || !time.Now().Before(retry) {
+						retry = time.Time{}
+					}
 					continue
 				}
 				if time.Now().Before(retry) {
@@ -473,13 +493,22 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					delay = backoff
 				}
 			} else {
-				retry = time.Now().Add(retryInterval)
+				wait := retryInterval
+				if !p.fallback {
+					correctionFailures++
+					wait = correctionDelay(retryInterval, correctionFailures)
+				}
+				retry = time.Now().Add(wait)
 			}
 			save()
 			continue
 		}
 		closeProbe()
 		probe = newWarpProbe(candidate.addr)
+		correctionFailures = 0
+		if !candidate.fallback {
+			probe.target = f.location.Region
+		}
 		candidate.resetDNS(next)
 		f.active.Store(candidate)
 		now := time.Now()

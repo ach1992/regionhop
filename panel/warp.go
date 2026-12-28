@@ -263,7 +263,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 		case <-p.done:
 			return nil, errors.New("WARP engine exited during handoff")
 		case <-time.After(350 * time.Millisecond):
-			if state := verifyHandoff(ctx, p.addr); state.verified {
+			if state := verifyHandoff(ctx, p.addr, ""); state.verified {
 				if p.pinListener(ctx) {
 					if refreshed, e := os.ReadFile(key); e == nil && len(refreshed) > 0 && !bytes.Equal(refreshed, data) {
 						if e = writePrivateFile(o.identity, refreshed); e != nil {
@@ -281,8 +281,10 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 }
 
 type warpState struct {
-	up, verified, off bool
-	country, ip       string
+	traceCountry, uncertain bool
+	up, verified, off       bool
+	country, ip             string
+	bootstrapWarning        string
 }
 
 func observe(ctx context.Context, addr string, geo bool) warpState {

@@ -17,6 +17,7 @@ const (
 // One reusable transport per worker generation. Never carry a pooled connection
 // across a handoff, even if a local port is reused.
 type warpProbe struct {
+	target       string
 	client       *http.Client
 	baseline     time.Duration
 	nextFresh    time.Time
@@ -51,7 +52,7 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 	}
 	var s warpState
 	if geo {
-		s = exitState(ctx, p.client)
+		s = checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
 		if s.off || s.verified {
 			return s
 		}
