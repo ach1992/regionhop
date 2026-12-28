@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -219,6 +220,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 	}
 	save()
+	var retiring sync.WaitGroup
+	defer retiring.Wait()
 	withdraw := func(p *warpProcess, why string) {
 		f.active.Store(nil)
 		warpNotice("Tunnels", "count", 0)
@@ -228,7 +231,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		d.Region = ""
 		d.IP = ""
 		save()
-		p.stop()
+		// A withdrawn WARP worker only owns its private engine directory.
+		// Start the next handshake while it terminates. A fallback must release
+		// the shared Psiphon data store first.
+		if p.fallback {
+			p.stop()
+		} else {
+			retiring.Add(1)
+			go func() { defer retiring.Done(); p.stop() }()
+		}
 		retry = time.Time{}
 		health = warpHealth{confirmations: cfg.Confirmations}
 	}
