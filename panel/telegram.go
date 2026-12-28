@@ -513,7 +513,9 @@ func (a *app) tgAction(c *tgCtx, act, name string) {
 }
 
 func (a *app) probeNote(mode, name string) string {
-	r := a.probeLocation(mode, name)
+	return formatProbeNote(mode, a.probeLocation(mode, name))
+}
+func formatProbeNote(mode string, r probeResult) string {
 	ip := ""
 	if r.IP != "" {
 		ip = " · exit IP <code>" + html.EscapeString(r.IP) + "</code>"
@@ -524,6 +526,9 @@ func (a *app) probeNote(mode, name string) string {
 		result := "❌ " + html.EscapeString(sp.Error)
 		if r.OK && sp.Mbps != nil {
 			result = fmt.Sprintf("✅ <b>%.2f Mbps</b>", *sp.Mbps)
+		}
+		if sp.Origin != "" {
+			result += " · " + html.EscapeString(sp.Origin)
 		}
 		delivery := fmt.Sprintf("%d/%d B", sp.Bytes, sp.ExpectedBytes)
 		if sp.Direction == quality.Upload {

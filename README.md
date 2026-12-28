@@ -197,7 +197,7 @@ endpoint refuses the test (403, 429 or 5xx) or a request fails before any
 payload, they can try the LibreSpeed servers ams.speedtest.clouvider.net
 and amsspeed.sharktech.net in order through the same proxy. These public
 services see the exit IP. Results identify the actual destination.
-Compare rates for the same destination. Choose a numbered destination
+Compare rates for the same destination. Choose a specific URL
 in the Capacity selector to pin it without retries.
 
 Set `REGIONHOP_SPEED_ORIGIN` explicitly to pin the primary and disable

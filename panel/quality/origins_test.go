@@ -48,7 +48,7 @@ func TestAutoOrigins(t *testing.T) {
 		switch r.URL.Path {
 		case "/backend/garbage.php":
 			n, _ := strconv.ParseInt(r.URL.Query().Get("ckSize"), 10, 64)
-			if n != 1 && n != 3 {
+			if n < 1 || n > 3 {
 				t.Errorf("bad size %d", n)
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -116,6 +116,23 @@ func TestOriginsFailClosed(t *testing.T) {
 	}
 	b.Timeout = time.Nanosecond
 	if r = run(context.Background(), Download); r.OK || next.Load() != 1 {
+		t.Fatal(r)
+	}
+}
+
+func TestCapacityUploadFallback(t *testing.T) {
+	var received atomic.Int64
+	pool, d, c := poolFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) }, func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		received.Add(n)
+		if n > 0 {
+			time.Sleep(350 * time.Millisecond)
+		}
+		w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
+	})
+	opts := WindowOptions{1, 3, 32 << 20}
+	r := measurePool(context.Background(), DefaultBudget(), Mode{Upload, false}, &opts, d, pool, c)
+	if !r.OK || r.Window == nil || r.Origin != pool[1].origin || r.Confirmation != "receipt" || r.Bytes != received.Load() || r.AttemptedBytes > opts.Limit {
 		t.Fatal(r)
 	}
 }
