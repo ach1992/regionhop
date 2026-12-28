@@ -211,7 +211,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	var probe *warpProbe
 	closeProbe := func() {
 		if probe != nil {
-			probe.client.CloseIdleConnections()
+			probe.close()
 			probe = nil
 		}
 	}
@@ -341,7 +341,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					if geo {
 						nextGeo = time.Now().Add(interval)
 					}
-					delay = 250 * time.Millisecond
+					delay = warpConfirmDelay
 					continue
 				}
 				withdraw(p, "connectivity lost")

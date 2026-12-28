@@ -5,14 +5,23 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 )
 
-// One transport per worker generation. Never carry a pooled connection
+const (
+	warpConfirmBudget = 4 * time.Second
+	warpConfirmDelay  = 250 * time.Millisecond
+)
+
+// One reusable transport per worker generation. Never carry a pooled connection
 // across a handoff, even if a local port is reused.
 type warpProbe struct {
-	client   *http.Client
-	baseline time.Duration
+	client       *http.Client
+	baseline     time.Duration
+	pending      <-chan bool
+	stopPending  context.CancelFunc
+	pendingSince time.Time
 }
 
 func newWarpProbe(addr string) *warpProbe {
@@ -40,24 +49,24 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 			return s
 		}
 	}
-	if confirm {
-		p.client.CloseIdleConnections()
-	}
 	start := time.Now()
 	budget := p.budget()
+	var ok bool
 	if confirm {
-		budget = 4 * time.Second
+		budget = warpConfirmBudget
+		ok = p.confirm(ctx, budget)
+	} else {
+		ok = p.first(parent, done, budget)
 	}
-	ok := probeReachability(ctx, p.client, budget, budget/2)
 	elapsed := time.Since(start)
 	if !ok && ctx.Err() == nil {
-		log.Printf("WARP reachability failed: confirm=%t elapsed=%s budget=%s", confirm, elapsed.Round(time.Millisecond), budget)
+		log.Printf("WARP reachability miss: confirm=%t elapsed=%s budget=%s", confirm, elapsed.Round(time.Millisecond), budget)
 	}
-	if ok {
+	if ok && ctx.Err() == nil {
 		// Let slow samples raise the budget immediately; decay gradually.
 		p.baseline = max(elapsed, p.baseline*7/8)
 	}
-	s.up = ok
+	s.up = ok && ctx.Err() == nil
 	return s
 }
 
@@ -65,9 +74,21 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 // normally costs one HEAD. A slow or unavailable one cannot starve the other.
 func probeReachability(parent context.Context, client *http.Client, budget, hedge time.Duration) bool {
 	ctx, cancel := context.WithTimeout(parent, budget)
-	defer cancel()
+	// net/http may detach a pending SOCKS dial from the request context.
+	// Cancel both requests and let their waiters leave before closing the
+	// transport's orphaned dials. Keep the ordinary single success pooled.
+	var wg sync.WaitGroup
+	pooled := false
+	defer func() {
+		cancel()
+		wg.Wait()
+		if !pooled {
+			client.CloseIdleConnections()
+		}
+	}()
 	results := make(chan bool, 2)
 	request := func(host string) {
+		defer wg.Done()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/", nil)
 		res, err := client.Do(req)
 		if err == nil {
@@ -75,6 +96,7 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		}
 		results <- err == nil
 	}
+	wg.Add(1)
 	go request("example.com")
 	timer := time.NewTimer(hedge)
 	defer timer.Stop()
@@ -84,11 +106,13 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		return false
 	case ok := <-results:
 		if ok {
+			pooled = true
 			return true
 		}
 		remaining--
 	case <-timer.C:
 	}
+	wg.Add(1)
 	go request("www.cloudflare.com")
 	for ; remaining > 0; remaining-- {
 		select {
@@ -98,6 +122,90 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 			if ok {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// Only the manager accesses pending. A soft miss still schedules a fresh
+// confirmation. Keep the original requests' queue positions until then,
+// bounded by the existing two-round recovery deadline.
+func (p *warpProbe) clearPending() {
+	if p.stopPending != nil {
+		p.stopPending()
+	}
+	p.pending, p.stopPending = nil, nil
+	p.pendingSince = time.Time{}
+}
+func (p *warpProbe) close() {
+	p.clearPending()
+	p.client.CloseIdleConnections()
+}
+
+// stop waits for transport cleanup even when the other round wins.
+func startProbeRound(parent context.Context, client *http.Client, limit, hedge time.Duration) (<-chan bool, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	results := make(chan bool, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		results <- probeReachability(ctx, client, limit, hedge)
+	}()
+	return results, func() { cancel(); <-finished }
+}
+
+func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget time.Duration) bool {
+	p.clearPending()
+	start := time.Now()
+	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget, budget/2)
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case ok := <-results:
+		cancel()
+		return ok
+	case <-done:
+		cancel()
+	case <-parent.Done():
+		cancel()
+	case <-timer.C:
+		p.pending, p.stopPending, p.pendingSince = results, cancel, start
+	}
+	return false
+}
+
+func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
+	defer p.clearPending()
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	// The old transport may still have live requests. Use an independent
+	// pool so a late response cannot supply the confirmation connection.
+	p.client.CloseIdleConnections()
+	client := *p.client
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		client.Transport = tr.Clone()
+		defer client.CloseIdleConnections()
+	}
+	fresh, stop := startProbeRound(ctx, &client, budget, budget/2)
+	defer stop()
+	late := p.pending
+	for late != nil || fresh != nil {
+		select {
+		case <-ctx.Done():
+			return false
+		case ok := <-late:
+			if ok {
+				elapsed := time.Since(p.pendingSince)
+				p.baseline = max(p.baseline, elapsed)
+				log.Printf("WARP reachability recovered: delayed response during confirmation elapsed=%s", elapsed.Round(time.Millisecond))
+				return true
+			}
+			late = nil
+		case ok := <-fresh:
+			if ok {
+				return true
+			}
+			fresh = nil
 		}
 	}
 	return false
