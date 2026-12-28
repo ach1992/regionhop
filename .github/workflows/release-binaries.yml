@@ -1,6 +1,6 @@
 name: Build and attach release binaries
 
-# Builds psi-panel and ConsoleClient for every architecture regionhop's
+# Builds psi-panel, ConsoleClient and hola-proxy for every architecture regionhop's
 # installer knows how to auto-detect (see install.sh's detect_arch), packs
 # each architecture's pair into one regionhop-linux-<arch>.tar.gz, and
 # uploads those to the GitHub release matching the pushed tag -- one
@@ -33,6 +33,7 @@ jobs:
           echo "go=$GO_VERSION" >> "$GITHUB_OUTPUT"
           echo "psiphon=$PSIPHON_COMMIT" >> "$GITHUB_OUTPUT"
           echo "xray=$XRAY_TAG" >> "$GITHUB_OUTPUT"
+          echo "hola=$HOLA_COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -46,6 +47,14 @@ jobs:
           repository: Psiphon-Labs/psiphon-tunnel-core
           ref: ${{ steps.deps.outputs.psiphon }}
           path: psiphon-tunnel-core
+
+      - name: Checkout hola-proxy
+        uses: actions/checkout@v4
+        with:
+          repository: snawoot-proxies-forks/hola-proxy
+          ref: ${{ steps.deps.outputs.hola }}
+          path: hola-source
+          persist-credentials: false
 
       - name: Apply maintained Core patches and test native proxies
         run: |
@@ -149,7 +158,7 @@ jobs:
           [ "$before" = "$(sha256sum pfx/data/ssl/cert.pem)" ]
           echo "ssl helper OK"
 
-      - name: Build psi-panel + ConsoleClient and pack per-architecture bundles
+      - name: Build psi-panel + ConsoleClient + hola-proxy and pack per-architecture bundles
         run: |
           set -euo pipefail
           source release/dependencies.env
@@ -158,6 +167,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
           CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse HEAD)
           test "$CORE_VERSION" = "$PSIPHON_COMMIT"
+          test "$(git -C hola-source rev-parse HEAD)" = "$HOLA_COMMIT"
           REGIONHOP_COMMIT=$(git rev-parse HEAD)
           mkdir -p dist
           declare -A targets=( [amd64]="amd64" [arm64]="arm64" [armv7]="arm:7" )
@@ -171,13 +181,15 @@ jobs:
             workdir=$(mktemp -d)
             (cd panel && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$VERSION" -o "$workdir/psi-panel" .)
             (cd psiphon-tunnel-core/ConsoleClient && go build -mod=vendor -trimpath -o "$workdir/ConsoleClient" .)
+            (cd hola-source && go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$HOLA_COMMIT" -o "$workdir/hola-proxy" .)
             echo "$CORE_VERSION" > "$workdir/core-version.txt"
             cp "xray/$name/xray" "$workdir/xray"
-            printf '%s\n' "$VERSION" "$REGIONHOP_COMMIT" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT" > "$workdir/build-info.txt"
+            printf '%s\n' "$VERSION" "$REGIONHOP_COMMIT" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT" "$HOLA_COMMIT" > "$workdir/build-info.txt"
             cp LICENSE "$workdir/regionhop-license.txt"
             cp psiphon-tunnel-core/LICENSE "$workdir/psiphon-license.txt"
             cp "xray/$name/LICENSE" "$workdir/xray-license.txt"
-            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt
+            cp hola-source/LICENSE "$workdir/hola-proxy-license.txt"
+            tar -czf "dist/regionhop-linux-${name}.tar.gz" -C "$workdir" psi-panel ConsoleClient core-version.txt xray build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt hola-proxy hola-proxy-license.txt
             rm -rf "$workdir"
           done
 

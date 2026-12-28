@@ -119,7 +119,7 @@ idempotent.
 
 ## Before you add a location
 
-Choose **Psiphon** (default) or **WARP** in Add/Edit. WARP with a selected country uses Psiphon for setup. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
+Choose **Psiphon** (default) or **WARP** in Add/Edit. WARP with a selected country uses Psiphon (default) or Hola for setup. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
 
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
@@ -139,7 +139,7 @@ policy and authentication also take precedence over global deployment JSON.
 
 Open the panel URL printed at the end of setup, sign in, and:
 
-1. **Settings → Psiphon config** — paste your deployment config once for native Psiphon, regional WARP or optional fallback.
+1. **Settings → Psiphon config** — paste your deployment config once for native Psiphon, Psiphon bootstrap or optional fallback.
 2. Open **Add location** (collapsed by default). Set the name, region
    (including custom two-letter codes), output engine, SOCKS5 and/or HTTP, automatic or manual
    ports, network access and optional authentication. Existing locations stay

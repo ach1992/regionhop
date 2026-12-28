@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -101,7 +102,11 @@ func loopAddress() (string, error) {
 }
 
 func runChild(dir, addr, exe string, args ...string) (*warpProcess, error) {
+	return runChildWithStderr(dir, addr, exe, nil, args...)
+}
+func runChildWithStderr(dir, addr, exe string, stderr io.Writer, args ...string) (*warpProcess, error) {
 	cmd := exec.Command(exe, args...)
+	cmd.Stderr = stderr
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AETHER_REPROVISION=0"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}

@@ -42,6 +42,14 @@
           <span><bdi>WARP</bdi><small data-when="regional">{{t $lang "engine.warp"}}</small><small data-when="any">{{t $lang "engine.any"}}</small></span>
         </label>
       </div>
+      <div class="field" data-when="bootstrap">
+        <label for="warp-provider">{{t $lang "engine.provider"}}</label>
+        <select id="warp-provider" name="warp_provider" aria-describedby="warp-provider-help">
+          <option value="psiphon" {{if ne $f.Provider "hola"}}selected{{end}}>Psiphon</option>
+          <option value="hola" {{if eq $f.Provider "hola"}}selected{{end}}>Hola</option>
+        </select>
+        <small class="note" id="warp-provider-help">{{t $lang "engine.provider_help"}}</small>
+      </div>
     </fieldset>
   </div>
   <div class="location-band"><fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
@@ -175,7 +183,7 @@
     var access=selected('network_access').value, auth=selected('require_auth').checked;
     var warp=form.querySelector('[name="engine"][value="warp"]').checked;
     var regional=selected('region').value!=='';
-    var conditions={native:!warp,warp:warp,regional:regional,any:!regional,custom:selected('region').value==='custom',socks:socks,http:http,
+    var conditions={native:!warp,warp:warp,bootstrap:warp&&regional,regional:regional,any:!regional,custom:selected('region').value==='custom',socks:socks,http:http,
       'socks-manual':socks&&selected('socks_port_mode').value==='manual',
       'http-manual':http&&selected('http_port_mode').value==='manual',
       remote:access!=='local',interface:access!=='local'&&selected('interface_mode').value==='custom',

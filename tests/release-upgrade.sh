@@ -46,6 +46,7 @@ printf 'active\n' > "$root/system/psi-panel"
 printf 'active\n' > "$root/system/regionhop-upstream.service"
 printf 'enabled\n' > "$root/system/firewall"
 printf 'original engine\n' > "$PREFIX/core/aether"
+echo 'original hola' > "$PREFIX/core/hola-proxy"
 mkdir "$PREFIX/data/nl"
 printf 'private identity fixture\n' > "$PREFIX/data/nl/identity.toml"
 chmod 0600 "$PREFIX/data/nl/identity.toml"
@@ -78,7 +79,7 @@ fixture_artifacts() {
      "$(cat "$SRC_DIR/systemd/panel.service")" == 'published unit' ]] || return 1
   printf '%s %s\n' "$selected" "$published_head" >> "$root/artifact-selections"
   [[ "$scenario" != download_failure ]] || return 1
-  for member in psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt; do
+  for member in psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt hola-proxy hola-proxy-license.txt; do
     printf 'new %s\n' "$member" > "$path/$member"
   done
 }
@@ -146,6 +147,7 @@ expect_old() {
   [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
   [[ ! -e "$PREFIX/core/xray" && ! -e "$PREFIX/core/aether-license.txt" ]]
   [[ "$(cat "$PREFIX/core/aether")" == 'original engine' ]]
+  [[ "$(cat "$PREFIX/core/hola-proxy")" == 'original hola' ]]
   [[ "$(stat -c %a "$PREFIX/data/nl/identity.toml")" == 600 ]]
 }
 # Use a real child Bash (rather than a function simulating the child)
@@ -205,6 +207,7 @@ finish_source_stage "$stage" 0
 [[ "$(cat "$PREFIX/data/nl/identity.toml")" == 'private identity fixture' ]]
 [[ "$(stat -c %a "$PREFIX/data/nl/identity.toml")" == 600 ]]
 [[ "$(cat "$PREFIX/core/ConsoleClient")" == 'new ConsoleClient' ]]
+[[ "$(cat "$PREFIX/core/hola-proxy")" == 'new hola-proxy' ]]
 [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
 [[ "$(cat "$root/system/psi-panel")" == active ]]
 printf 'interactive release transaction, source migration and lock tests passed\n'

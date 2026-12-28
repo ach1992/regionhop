@@ -12,11 +12,12 @@ const warpEngine = "warp"
 func validWarpSeconds(v int) bool { return v > 0 && int64(v) <= int64((1<<63-1)/time.Second) }
 
 type WarpSettings struct {
-	HealthSeconds int  `json:"health_seconds"`
-	RegionSeconds int  `json:"region_seconds"`
-	Confirmations int  `json:"confirmations"`
-	RetrySeconds  int  `json:"retry_seconds"`
-	Fallback      bool `json:"fallback"`
+	HealthSeconds int    `json:"health_seconds"`
+	RegionSeconds int    `json:"region_seconds"`
+	Confirmations int    `json:"confirmations"`
+	RetrySeconds  int    `json:"retry_seconds"`
+	Provider      string `json:"provider,omitempty"`
+	Fallback      bool   `json:"fallback"`
 }
 
 func (l Tunnel) warpSettings() WarpSettings {
@@ -56,6 +57,14 @@ func (l *Tunnel) normalizeEngine(previous *Tunnel) error {
 		return fmt.Errorf("unknown output engine")
 	}
 	s := l.warpSettings()
+	switch s.Provider {
+	case "", "psiphon":
+		s.Provider = ""
+	case "hola":
+	default:
+		return fmt.Errorf("unknown WARP bootstrap provider")
+	}
+
 	for _, v := range []int{s.HealthSeconds, s.RegionSeconds, s.RetrySeconds} {
 		if !validWarpSeconds(v) {
 			return fmt.Errorf("invalid WARP interval in seconds")

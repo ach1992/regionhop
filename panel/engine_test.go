@@ -21,7 +21,7 @@ func TestEngineSelection(t *testing.T) {
 		t.Fatal("old record changed")
 	}
 	defaults := old.warpSettings()
-	if defaults != (WarpSettings{5, 60, 2, 60, false}) {
+	if defaults != (WarpSettings{HealthSeconds: 5, RegionSeconds: 60, Confirmations: 2, RetrySeconds: 60}) {
 		t.Fatal(defaults)
 	}
 	switched := old
@@ -88,7 +88,7 @@ func TestEngineForm(t *testing.T) {
 						t.Fatalf("missing %s in %s", part, lang.Code)
 					}
 				}
-			} else if err != nil || l.Engine != "warp" || l.Warp == nil || *l.Warp != (WarpSettings{7, 65, 3, 70, false}) || !l.httpEnabled() || !l.socksEnabled() {
+			} else if err != nil || l.Engine != "warp" || l.Warp == nil || *l.Warp != (WarpSettings{HealthSeconds: 7, RegionSeconds: 65, Confirmations: 3, RetrySeconds: 70}) || !l.httpEnabled() || !l.socksEnabled() {
 				t.Fatal(err, l)
 			}
 		}
@@ -150,5 +150,48 @@ func TestEngineSwitchRollbackAndBackup(t *testing.T) {
 	fresh := newLocationFixture(t)
 	if _, err = fresh.manager.save(backup.Tunnels[0], ""); err != nil || !reflect.DeepEqual(current, fresh.get(t, l.Name)) {
 		t.Fatal("restore", err)
+	}
+}
+
+func TestBootstrapProviderForm(t *testing.T) {
+	for _, region := range []string{"AE", "TR", ""} {
+		values := url.Values{"engine": {"warp"}, "name": {"fixture"}, "protocol": {"socks5"}, "network_access": {"local"}, "socks_port_mode": {"auto"}, "region": {"custom"}, "custom_region": {region}, "warp_provider": {"hola"}}
+		if region == "" {
+			values.Set("region", "")
+		}
+		req := httptest.NewRequest(http.MethodPost, "/tunnels/add?lang=fa", strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		out := httptest.NewRecorder()
+		l, err := parseLocationForm(out, req, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "hola"
+		if region == "" {
+			want = ""
+		}
+		if l.Region != region || l.warpSettings().Provider != want || l.warpSettings().Fallback {
+			t.Fatalf("wrong provider or fallback: %#v", l)
+		}
+		if region != "" {
+			f := submittedLocationForm(locationForm{}, req)
+			if f.Provider != "hola" || locationFormFor(l, true).Provider != "hola" {
+				t.Fatal("selection lost")
+			}
+			(&app{}).renderLocationForm(out, req, l, false, 400, "test")
+			if !strings.Contains(out.Body.String(), `value="hola" selected`) {
+				t.Fatal("provider draft not retained")
+			}
+		}
+	}
+	for _, provider := range []string{"", "psiphon", "hola", "invalid"} {
+		l := Tunnel{Engine: warpEngine, Region: "TR", Warp: &WarpSettings{Provider: provider}}
+		err := l.normalizeEngine(nil)
+		if (err != nil) != (provider == "invalid") {
+			t.Fatal(provider, err)
+		}
+		if err == nil && (l.warpSettings().Provider == "hola") != (provider == "hola") {
+			t.Fatal(provider, l.Warp)
+		}
 	}
 }

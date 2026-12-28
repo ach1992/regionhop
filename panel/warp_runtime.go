@@ -135,6 +135,13 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		return nil, warpState{}, err
 	}
 	acquire := func(ctx context.Context) (string, func(), error) {
+		if o.location.warpSettings().Provider == "hola" {
+			addr, release, err := o.hola(ctx, exitState)
+			if err != nil {
+				return "", nil, fmt.Errorf("%w: %w", errHola, err)
+			}
+			return addr, release, nil
+		}
 		if old != nil && old.fallback && old.ownsListener() {
 			return "socks5://" + old.addr, func() {}, nil
 		}
@@ -147,7 +154,7 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 	p, e := o.candidate(ctx, acquire)
 	if e != nil {
 		if errors.Is(e, context.DeadlineExceeded) {
-			return nil, warpState{}, errors.New("WARP handoff timed out; check Psiphon and direct UDP connectivity")
+			return nil, warpState{}, errors.New("WARP handoff timed out; check the bootstrap provider and direct UDP connectivity")
 		}
 		return nil, warpState{}, e
 	}
@@ -337,7 +344,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		primary, finish := context.WithTimeout(attempt, 64*time.Second)
 		candidate, next, e := o.start(primary, p, repair)
 		finish()
-		repair = e != nil
+		repair = e != nil && !errors.Is(e, errHola)
 
 		if ctx.Err() != nil {
 			cancel()

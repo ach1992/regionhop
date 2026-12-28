@@ -7,7 +7,7 @@ source "$root/release/dependencies.env"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/release" "$work/staged" "$work/input"
-members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt)
+members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt hola-proxy hola-proxy-license.txt)
 for f in "${members[@]}"; do printf 'test %s\n' "$f" > "$work/input/$f"; done
 printf '%s\n' "$PSIPHON_COMMIT" > "$work/input/core-version.txt"
 release_build_info > "$work/input/build-info.txt"
@@ -27,6 +27,11 @@ curl() {
 pack
 download_release_bundle "v$(repo_version)" amd64 "$work/staged"
 cmp "$work/staged/psi-panel" "$work/input/psi-panel"
+grep -Fxq "$HOLA_COMMIT" "$work/staged/build-info.txt"
+if (HOLA_COMMIT=wrong; download_release_bundle "v$(repo_version)" amd64 "$work/staged"); then
+  echo 'incorrect hola-proxy pin accepted' >&2
+  exit 1
+fi
 # A corrupted archive with the original checksum is rejected.
 printf 'corruption' >> "$work/release/$archive"
 if download_release_bundle "v$(repo_version)" amd64 "$work/staged"; then
@@ -101,7 +106,7 @@ chmod 755 "$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient"
 injected_failure=0
 atomic_install() {
   local src="$1" dest="$2" mode="$3" tmp
-  if [[ "$dest" == "$PREFIX/core/xray" && "$injected_failure" == 0 ]]; then
+  if [[ "$dest" == "$PREFIX/core/hola-proxy-license.txt" && "$injected_failure" == 0 ]]; then
     injected_failure=1
     return 1
   fi
@@ -112,6 +117,7 @@ if activate_release "$work/staged"; then echo 'injected write failure accepted' 
 [[ "$(cat "$PREFIX/panel/psi-panel")" == 'old panel' ]]
 [[ "$(cat "$PREFIX/core/ConsoleClient")" == 'old core' ]]
 [[ ! -e "$PREFIX/core/xray" ]]
+[[ ! -e "$PREFIX/core/hola-proxy" ]]
 [[ ! -e "$PREFIX/core/VERSION" ]]
 # Run again with a new staging directory and no injected fault.
 mkdir "$work/staged-success"
@@ -120,6 +126,9 @@ activate_release "$work/staged-success"
 cmp "$PREFIX/panel/psi-panel" "$work/input/psi-panel"
 cmp "$PREFIX/core/ConsoleClient" "$work/input/ConsoleClient"
 cmp "$PREFIX/core/xray" "$work/input/xray"
+cmp "$PREFIX/core/hola-proxy" "$work/input/hola-proxy"
+cmp "$PREFIX/core/hola-proxy-license.txt" "$work/input/hola-proxy-license.txt"
+[[ -x "$PREFIX/core/hola-proxy" && ! -x "$PREFIX/core/hola-proxy-license.txt" ]]
 cmp "$PREFIX/core/build-info.txt" "$work/input/build-info.txt"
 printf 'release bundle verification and binary rollback tests passed\n'
 

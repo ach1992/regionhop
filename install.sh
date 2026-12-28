@@ -503,6 +503,7 @@ fix_prefix_ownership() {
   chmod 0755 "$PREFIX" "$PREFIX/core" "$PREFIX/panel" 2>/dev/null || true
   [[ -f "$PREFIX/core/ConsoleClient" ]] && { chown root:root "$PREFIX/core/ConsoleClient"; chmod 0755 "$PREFIX/core/ConsoleClient"; }
   [[ -f "$PREFIX/core/xray" ]] && { chown root:root "$PREFIX/core/xray"; chmod 0755 "$PREFIX/core/xray"; }
+  [[ -f "$PREFIX/core/hola-proxy" ]] && { chown root:root "$PREFIX/core/hola-proxy"; chmod 0755 "$PREFIX/core/hola-proxy"; }
   [[ -f "$PREFIX/panel/psi-panel" ]] && { chown root:root "$PREFIX/panel/psi-panel"; chmod 0755 "$PREFIX/panel/psi-panel"; }
   [[ -f "$PANEL_ENV" ]] && { chown root:root "$PANEL_ENV"; chmod 0600 "$PANEL_ENV"; }
   mkdir -p "$PREFIX/configs" "$PREFIX/data"
@@ -601,7 +602,7 @@ latest_release_tag() {
 release_build_info() {
   local commit
   commit=$(git -C "$SRC_DIR" rev-parse HEAD) || return 1
-  printf '%s\n' "$(repo_version)" "$commit" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT"
+  printf '%s\n' "$(repo_version)" "$commit" "$PSIPHON_COMMIT" "$XRAY_TAG" "$XRAY_COMMIT" "$HOLA_COMMIT"
 }
 
 # A supported architecture must have a verified published bundle. An
@@ -613,7 +614,7 @@ download_release_bundle() {
   curl -fsSL "$url/SHA256SUMS" -o "$stage/SHA256SUMS" &&
     curl -fsSL "$url/$archive" -o "$stage/$archive" &&
     verify_release_file "$stage/SHA256SUMS" "$stage/$archive" || return 1
-  local -a members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt)
+  local -a members=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt hola-proxy hola-proxy-license.txt)
   # Only the expected files are accepted. Extract to individually opened
   # regular files instead of letting tar create archive-controlled paths.
   local actual expected
@@ -648,16 +649,19 @@ build_release_from_source() (
   export TMPDIR="$stage/tmp" GOTMPDIR="$stage/tmp"
   ensure_go "$stage" || return 1
   fetch_exact_source https://github.com/Psiphon-Labs/psiphon-tunnel-core.git "$PSIPHON_COMMIT" "$stage/psiphon" &&
-    fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" || return 1
+    fetch_exact_source https://github.com/XTLS/Xray-core.git "$XRAY_COMMIT" "$stage/xray-source" &&
+    fetch_exact_source https://github.com/snawoot-proxies-forks/hola-proxy.git "$HOLA_COMMIT" "$stage/hola-source" || return 1
   bash "$SRC_DIR/release/apply-core-patches.sh" "$stage/psiphon" || return 1
   (cd "$stage/psiphon/ConsoleClient" && go build -mod=vendor -trimpath -o "$stage/ConsoleClient" .) &&
     (cd "$stage/xray-source" && go build -mod=readonly -trimpath -o "$stage/xray" ./main) &&
+    (cd "$stage/hola-source" && go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$HOLA_COMMIT" -o "$stage/hola-proxy" .) &&
     (cd "$SRC_DIR/panel" && go build -mod=readonly -trimpath -ldflags "-X main.CurrentVersion=$(repo_version)" -o "$stage/psi-panel" .) || return 1
   printf '%s\n' "$PSIPHON_COMMIT" > "$stage/core-version.txt" &&
     release_build_info > "$stage/build-info.txt" &&
     cp "$SRC_DIR/LICENSE" "$stage/regionhop-license.txt" &&
     cp "$stage/psiphon/LICENSE" "$stage/psiphon-license.txt" &&
-    cp "$stage/xray-source/LICENSE" "$stage/xray-license.txt"
+    cp "$stage/xray-source/LICENSE" "$stage/xray-license.txt" &&
+    cp "$stage/hola-source/LICENSE" "$stage/hola-proxy-license.txt"
 )
 
 # Download Aether directly from upstream. Static builds avoid a host libc
@@ -767,20 +771,20 @@ restore_files() {
 # release_destinations is the common installation layout used by the
 # standalone reinstall and the complete upgrade transaction.
 release_destinations() {
-  destinations=("$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient" "$PREFIX/core/xray" "$PREFIX/core/VERSION" "$PREFIX/core/build-info.txt" "$PREFIX/core/regionhop-license.txt" "$PREFIX/core/psiphon-license.txt" "$PREFIX/core/xray-license.txt"
+  destinations=("$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient" "$PREFIX/core/xray" "$PREFIX/core/VERSION" "$PREFIX/core/build-info.txt" "$PREFIX/core/regionhop-license.txt" "$PREFIX/core/psiphon-license.txt" "$PREFIX/core/xray-license.txt" "$PREFIX/core/hola-proxy" "$PREFIX/core/hola-proxy-license.txt"
     "$PREFIX/core/aether-license.txt" "$PREFIX/core/aether-notices.txt" "$PREFIX/core/aether")
 }
 
 install_release_files() {
   local stage="$1" i mode
-  local -a files=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt) destinations
+  local -a files=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt hola-proxy hola-proxy-license.txt) destinations
   release_destinations
   if [[ -s "$stage/aether" ]]; then
     files+=(aether-license.txt aether-notices.txt aether)
   fi
   for i in "${!files[@]}"; do
     mode=0644
-    [[ $i -lt 3 || ${files[$i]} == aether ]] && mode=0755
+    [[ $i -lt 3 || ${files[$i]} == aether || ${files[$i]} == hola-proxy ]] && mode=0755
     atomic_install "$stage/${files[$i]}" "${destinations[$i]}" "$mode" || return 1
   done
 }

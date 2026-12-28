@@ -22,9 +22,9 @@ func warpInputs(s WarpSettings) []warpInput {
 }
 
 type locationForm struct {
-	Engine     string
-	WarpInputs []warpInput
-	Fallback   bool
+	Engine, Provider string
+	WarpInputs       []warpInput
+	Fallback         bool
 
 	Smart                                                                                   quality.Settings
 	Editing                                                                                 bool
@@ -41,7 +41,7 @@ type locationForm struct {
 
 func locationFormFor(t Tunnel, editing bool) locationForm {
 	ws := t.warpSettings()
-	f := locationForm{Engine: t.Engine, WarpInputs: warpInputs(ws), Fallback: ws.Fallback, Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize, TunnelPoolMax: maxTunnelPoolSize,
+	f := locationForm{Engine: t.Engine, Provider: ws.Provider, WarpInputs: warpInputs(ws), Fallback: ws.Fallback, Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize, TunnelPoolMax: maxTunnelPoolSize,
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}
@@ -113,6 +113,9 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 		f.Engine = get("engine")
 	}
 	if get("engine") == warpEngine {
+		if r.PostForm.Has("warp_provider") {
+			f.Provider = get("warp_provider")
+		}
 		f.Fallback = get("warp_fallback") == "on"
 		for i, input := range f.WarpInputs {
 			if r.PostForm.Has(input.Name) {
@@ -160,6 +163,12 @@ func parseEngine(r *http.Request, location *Tunnel) error {
 		return nil
 	}
 	ws := location.warpSettings()
+	if location.Region != "" {
+		ws.Provider = r.PostForm.Get("warp_provider")
+		if ws.Provider != "" && ws.Provider != "psiphon" && ws.Provider != "hola" {
+			return fmt.Errorf("%s", t(currentLang(r), "engine.provider_invalid"))
+		}
+	}
 	ws.Fallback = r.PostForm.Get("warp_fallback") == "on"
 	fields := []*int{&ws.HealthSeconds, &ws.RegionSeconds, &ws.Confirmations, &ws.RetrySeconds}
 	for i, input := range warpInputs(ws) {
