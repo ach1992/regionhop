@@ -38,7 +38,7 @@ func (p *warpProcess) resetDNS(s warpState) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &exitDNS{ctx: ctx, cancel: cancel, entries: make(map[string]dnsEntry), pending: make(map[string]chan struct{}), lookup: p.resolveA, country: s.country, ip: s.ip}
+	c := &exitDNS{ctx: ctx, cancel: cancel, entries: make(map[string]dnsEntry), pending: make(map[string]chan struct{}), lookup: p.resolveAddress, country: s.country, ip: s.ip}
 	if prev := p.dns.Swap(c); prev != nil {
 		prev.cancel()
 	}
@@ -123,7 +123,7 @@ func (c *exitDNS) fill(name string, wait chan struct{}) {
 	}
 	ttl = min(ttl, time.Hour)
 	end := start.Add(ttl)
-	if ctx.Err() != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || !time.Now().Before(end) {
+	if ctx.Err() != nil || (!ip.Is4() && !validProbeIPv6(name, ip)) || !ip.IsGlobalUnicast() || ip.IsPrivate() || !time.Now().Before(end) {
 		if e, ok := c.entries[name]; ok {
 			e.refresh = e.expires
 			c.entries[name] = e
@@ -146,9 +146,29 @@ func (c *exitDNS) fill(name string, wait chan struct{}) {
 	c.entries[name] = dnsEntry{ip, end, end.Add(-min(ttl/5, 30*time.Second))}
 }
 
+// This connectivity-check hostname has a working IPv6 service on WARP
+// exits where IPv4 returns a challenge. Keep other destinations IPv4-first.
+const connectivityHost = "cp.cloudflare.com"
+
+func validProbeIPv6(name string, ip netip.Addr) bool {
+	return name == connectivityHost && ip.Is6() && !ip.Is4In6() && ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+func (p *warpProcess) resolveAddress(ctx context.Context, name string) (netip.Addr, time.Duration) {
+	if name == connectivityHost {
+		v6, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		ip, ttl := p.resolveRecord(v6, name, dns.TypeAAAA)
+		cancel()
+		if validProbeIPv6(name, ip) && ttl > 0 {
+			return ip, ttl
+		}
+	}
+	return p.resolveRecord(ctx, name, dns.TypeA)
+}
+
 // Resolve only through this generation's owned SOCKS UDP association.
 // A failure leaves normal Aether resolution in charge, never the host resolver.
-func (p *warpProcess) resolveA(ctx context.Context, name string) (netip.Addr, time.Duration) {
+func (p *warpProcess) resolveRecord(ctx context.Context, name string, typ dns.Type) (netip.Addr, time.Duration) {
 	var zero netip.Addr
 	var id [2]byte
 	if _, e := rand.Read(id[:]); e != nil {
@@ -158,7 +178,7 @@ func (p *warpProcess) resolveA(ctx context.Context, name string) (netip.Addr, ti
 	if e != nil {
 		return zero, 0
 	}
-	q := dns.Question{Name: qn, Type: dns.TypeA, Class: dns.ClassINET}
+	q := dns.Question{Name: qn, Type: typ, Class: dns.ClassINET}
 	msg := dns.Message{Header: dns.Header{ID: binary.BigEndian.Uint16(id[:]), RecursionDesired: true}, Questions: []dns.Question{q}}
 	wire, e := msg.Pack()
 	if e != nil {
@@ -201,12 +221,12 @@ func (p *warpProcess) resolveA(ctx context.Context, name string) (netip.Addr, ti
 	if ans.Unpack(buf[10:n]) != nil {
 		return zero, 0
 	}
-	return answerA(msg, ans)
+	return answerAddress(msg, ans)
 }
 
-func answerA(query, ans dns.Message) (netip.Addr, time.Duration) {
+func answerAddress(query, ans dns.Message) (netip.Addr, time.Duration) {
 	var zero netip.Addr
-	if !ans.Response || ans.ID != query.ID || ans.OpCode != 0 || ans.Truncated || ans.RCode != dns.RCodeSuccess || len(ans.Questions) != 1 || ans.Questions[0] != query.Questions[0] {
+	if len(query.Questions) != 1 || !ans.Response || ans.ID != query.ID || ans.OpCode != 0 || ans.Truncated || ans.RCode != dns.RCodeSuccess || len(ans.Questions) != 1 || ans.Questions[0] != query.Questions[0] {
 		return zero, 0
 	}
 	owner := query.Questions[0].Name.String()
@@ -222,7 +242,13 @@ func answerA(query, ans dns.Message) (netip.Addr, time.Duration) {
 				next = v.CNAME.String()
 				ttl = min(ttl, rr.Header.TTL)
 			case *dns.AResource:
-				return netip.AddrFrom4(v.A), time.Duration(min(ttl, rr.Header.TTL)) * time.Second
+				if query.Questions[0].Type == dns.TypeA {
+					return netip.AddrFrom4(v.A), time.Duration(min(ttl, rr.Header.TTL)) * time.Second
+				}
+			case *dns.AAAAResource:
+				if query.Questions[0].Type == dns.TypeAAAA {
+					return netip.AddrFrom16(v.AAAA), time.Duration(min(ttl, rr.Header.TTL)) * time.Second
+				}
 			}
 		}
 		if next == "" {
@@ -242,7 +268,11 @@ func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte
 	}
 	ip := c.get(ctx, name)
 	if ip.IsValid() && p.dns.Load() == c {
-		packet := append([]byte{5, 1, 0, 1}, ip.AsSlice()...)
+		atyp := byte(1)
+		if ip.Is6() {
+			atyp = 4
+		}
+		packet := append([]byte{5, 1, 0, atyp}, ip.AsSlice()...)
 		packet = append(packet, req[len(req)-2:]...)
 		reply := exchangeTCP(ctx, b, packet, 3*time.Second)
 		if reply != nil && reply[1] == 0 {

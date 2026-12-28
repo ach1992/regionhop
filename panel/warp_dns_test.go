@@ -76,16 +76,16 @@ func TestCacheTTL(t *testing.T) {
 		{Header: dns.ResourceHeader{Name: b, Class: dns.ClassINET, TTL: 90}, Body: &dns.AResource{A: [4]byte{192, 0, 2, 1}}},
 		{Header: dns.ResourceHeader{Name: a, Class: dns.ClassINET, TTL: 20}, Body: &dns.CNAMEResource{CNAME: b}},
 	}
-	if ip, ttl := answerA(q, r); ttl != 20*time.Second || ip.String() != "192.0.2.1" {
+	if ip, ttl := answerAddress(q, r); ttl != 20*time.Second || ip.String() != "192.0.2.1" {
 		t.Fatal(ip, ttl)
 	}
 	r.ID++
-	if ip, _ := answerA(q, r); ip.IsValid() {
+	if ip, _ := answerAddress(q, r); ip.IsValid() {
 		t.Fatal("bad id")
 	}
 	r.ID--
 	r.Truncated = true
-	if ip, _ := answerA(q, r); ip.IsValid() {
+	if ip, _ := answerAddress(q, r); ip.IsValid() {
 		t.Fatal("truncated")
 	}
 }
@@ -177,5 +177,74 @@ func TestCacheFallback(t *testing.T) {
 	defer up.Close()
 	if reply[1] != 0 || !<-done || len(c.entries) != 0 {
 		t.Fatal("failed domain retry")
+	}
+}
+
+func TestConnectivityAAAA(t *testing.T) {
+	name := dns.MustNewName(connectivityHost + ".")
+	ip := netip.MustParseAddr("2001:db8::42")
+	query := dns.Message{Questions: []dns.Question{{Name: name, Class: dns.ClassINET, Type: dns.TypeAAAA}}}
+	ans := query
+	ans.Response = true
+	header := dns.ResourceHeader{Name: name, Class: dns.ClassINET, TTL: 30}
+	ans.Answers = []dns.Resource{{Header: header, Body: &dns.AResource{A: [4]byte{1, 2, 3, 4}}}, {Header: header, Body: &dns.AAAAResource{AAAA: ip.As16()}}}
+	if got, ttl := answerAddress(query, ans); got != ip || ttl != 30*time.Second {
+		t.Fatal(got, ttl)
+	}
+	ans.Answers = ans.Answers[:1]
+	if got, _ := answerAddress(query, ans); got.IsValid() {
+		t.Fatal("accepted wrong family")
+	}
+	for _, s := range []string{"::ffff:192.0.2.1", "::1", "fe80::1", "fc00::1", "ff02::1", "::"} {
+		if validProbeIPv6(connectivityHost, netip.MustParseAddr(s)) {
+			t.Fatal(s)
+		}
+	}
+	if validProbeIPv6("other.example", ip) || validProbeIPv6("evil."+connectivityHost, ip) {
+		t.Fatal("scope")
+	}
+}
+
+func TestConnectivityPacket(t *testing.T) {
+	p := &warpProcess{}
+	p.resetDNS(warpState{})
+	defer p.closeDNS()
+	ip := netip.MustParseAddr("2001:db8::42")
+	c := p.dns.Load()
+	c.lookup = func(context.Context, string) (netip.Addr, time.Duration) { return ip, time.Minute }
+	if c.get(context.Background(), "other.example").IsValid() {
+		t.Fatal("unexpected IPv6 cache")
+	}
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	b, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	server, err := l.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	got := make(chan []byte, 1)
+	go func() {
+		server.SetDeadline(time.Now().Add(2 * time.Second))
+		got <- readN(server, 22)
+		server.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	}()
+	req := append([]byte{5, 1, 0, 3, byte(len(connectivityHost))}, connectivityHost...)
+	_, reply, err := p.requestTCP(ctx, b, append(req, 1, 187))
+	if err != nil || reply[1] != 0 {
+		t.Fatal(err)
+	}
+	want := append([]byte{5, 1, 0, 4}, ip.AsSlice()...)
+	if !bytes.Equal(<-got, append(want, 1, 187)) {
+		t.Fatal("bad IPv6 CONNECT")
 	}
 }

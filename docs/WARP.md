@@ -52,3 +52,13 @@ For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker ca
 The cache holds up to 1,024 names. Concurrent misses for one name share a query, with at most 32 queries pending. Entries expire at the shortest applicable TTL including aliases, capped at one hour. Requests in the last 20% of that lifetime (up to 30 seconds) trigger background refresh. Cold queries can add up to 1.5 seconds. Unusable answers or capacity pressure leave resolution to Aether. If the IP connection fails within its three-second budget, the proxy retries by hostname before forwarding application data.
 
 This can reduce repeated connection setup time. Client TLS, established streams and physical route latency are unchanged. Measure cold and warm requests separately and check sustained throughput before rollout.
+
+For the Cloudflare connectivity check host `cp.cloudflare.com`, hostname
+CONNECT first looks up AAAA through the same worker (up to 900 ms inside
+the existing 1.5 s DNS budget). A missing or unusable IPv6 answer falls
+back to A. A failed cached connection retains the normal hostname retry.
+The original destination, port and TLS verification stay with the client.
+RegionHop never synthesizes a 204 or moves the probe to another exit.
+Literal IP requests, UDP, Psiphon and other hosts keep their existing
+behavior. A destination can challenge both families while WARP remains
+healthy. A challenge is not a reason to restart the location.
