@@ -49,6 +49,15 @@ func (d *WarpDetails) activated(next warpState, now time.Time) {
 	d.connected()
 }
 
+func (d *WarpDetails) withdrawn(why string) {
+	d.State = "reconnecting"
+	d.Reason = why
+	d.Since = 0
+	d.Region = ""
+	d.IP = ""
+	d.BootstrapWarning = ""
+}
+
 func warpDetails(name string) WarpDetails {
 	var d WarpDetails
 	if !validName(name) {
@@ -275,11 +284,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		closeProbe()
 		f.active.Store(nil)
 		warpNotice("Tunnels", "count", 0)
-		d.State = "reconnecting"
-		d.Reason = why
-		d.Since = 0
-		d.Region = ""
-		d.IP = ""
+		d.withdrawn(why)
 		save()
 		// A withdrawn WARP worker only owns its private engine directory.
 		// Start the next handshake while it terminates. A fallback must release

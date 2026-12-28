@@ -128,6 +128,11 @@ func TestBootstrapWarningIsIndependentOfExit(t *testing.T) {
 	if d.BootstrapWarning != "FR" || d.Region != "AE" || d.State != "connected" || d.Error != "" || d.Reason != "" || d.Recovered != 0 {
 		t.Fatal(d)
 	}
+	d.withdrawn("offline")
+	if d.BootstrapWarning != "" || d.Region != "" || d.State != "reconnecting" {
+		t.Fatal(d)
+	}
+	d.activated(s, time.Unix(234, 0))
 	s.verified = false
 	if promote(nil, warpState{}, s, "AE") {
 		t.Fatal("unverified exit accepted")
