@@ -118,18 +118,16 @@ func (f *warpFront) handle(c *net.TCPConn) {
 		if req == nil {
 			return
 		}
-		if _, err = b.Write(append(h, req...)); err != nil {
+		up, reply, err := p.requestTCP(context.Background(), b, append(h, req...))
+		if err != nil {
 			return
 		}
-		reply := readN(b, 4)
-		if reply == nil || reply[0] != 5 {
-			return
+		if up != b {
+			defer up.Close()
+			b = up
 		}
-		addr := socksAddress(b, reply[3])
-		if addr == nil {
-			return
-		}
-		if _, err = c.Write(append(reply, addr...)); err != nil || reply[1] != 0 {
+		c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if _, err = c.Write(reply); err != nil || reply[1] != 0 {
 			return
 		}
 		c.SetDeadline(time.Time{})

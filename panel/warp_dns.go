@@ -1,0 +1,286 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	dns "golang.org/x/net/dns/dnsmessage"
+)
+
+type dnsEntry struct {
+	ip               netip.Addr
+	expires, refresh time.Time
+}
+type exitDNS struct {
+	mu          sync.Mutex
+	entries     map[string]dnsEntry
+	pending     map[string]chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	lookup      func(context.Context, string) (netip.Addr, time.Duration)
+	country, ip string
+}
+
+func (p *warpProcess) resetDNS(s warpState) {
+	if p.fallback {
+		return
+	}
+	old := p.dns.Load()
+	if old != nil && (s.country == "" || s.country == old.country) && (s.ip == "" || s.ip == old.ip) {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &exitDNS{ctx: ctx, cancel: cancel, entries: make(map[string]dnsEntry), pending: make(map[string]chan struct{}), lookup: p.resolveA, country: s.country, ip: s.ip}
+	if prev := p.dns.Swap(c); prev != nil {
+		prev.cancel()
+	}
+}
+func (p *warpProcess) closeDNS() {
+	if c := p.dns.Swap(nil); c != nil {
+		c.cancel()
+	}
+}
+
+func cacheHost(host string) string {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 128 {
+			return ""
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if len(host) > 253 || !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return ""
+	}
+	for _, l := range strings.Split(host, ".") {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return ""
+		}
+		for _, r := range l {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return ""
+			}
+		}
+	}
+	return host
+}
+
+func (c *exitDNS) get(ctx context.Context, name string) netip.Addr {
+	if c == nil || name == "" || c.ctx.Err() != nil || ctx.Err() != nil {
+		return netip.Addr{}
+	}
+	c.mu.Lock()
+	now := time.Now()
+	e := c.entries[name]
+	hit := now.Before(e.expires)
+	wait := c.pending[name]
+	if wait == nil && len(c.pending) < 32 && (!hit || !now.Before(e.refresh)) {
+		wait = make(chan struct{})
+		c.pending[name] = wait
+		go c.fill(name, wait)
+	}
+	c.mu.Unlock()
+	if hit {
+		return e.ip
+	}
+	if wait == nil {
+		return netip.Addr{}
+	}
+	select {
+	case <-ctx.Done():
+		return netip.Addr{}
+	case <-c.ctx.Done():
+		return netip.Addr{}
+	case <-wait:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		e = c.entries[name]
+		if c.ctx.Err() == nil && time.Now().Before(e.expires) {
+			return e.ip
+		}
+		return netip.Addr{}
+	}
+}
+
+func (c *exitDNS) fill(name string, wait chan struct{}) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(c.ctx, 1500*time.Millisecond)
+	defer cancel()
+	ip, ttl := c.lookup(ctx, name)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer close(wait)
+	delete(c.pending, name)
+	if c.ctx.Err() != nil {
+		return
+	}
+	ttl = min(ttl, time.Hour)
+	end := start.Add(ttl)
+	if ctx.Err() != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || !time.Now().Before(end) {
+		if e, ok := c.entries[name]; ok {
+			e.refresh = e.expires
+			c.entries[name] = e
+		}
+		return
+	}
+	if len(c.entries) >= 1024 {
+		for key, v := range c.entries {
+			if !time.Now().Before(v.expires) {
+				delete(c.entries, key)
+			}
+		}
+		if len(c.entries) >= 1024 {
+			for key := range c.entries {
+				delete(c.entries, key)
+				break
+			}
+		}
+	}
+	c.entries[name] = dnsEntry{ip, end, end.Add(-min(ttl/5, 30*time.Second))}
+}
+
+// Resolve only through this generation's owned SOCKS UDP association.
+// A failure leaves normal Aether resolution in charge, never the host resolver.
+func (p *warpProcess) resolveA(ctx context.Context, name string) (netip.Addr, time.Duration) {
+	var zero netip.Addr
+	var id [2]byte
+	if _, e := rand.Read(id[:]); e != nil {
+		return zero, 0
+	}
+	qn, e := dns.NewName(name + ".")
+	if e != nil {
+		return zero, 0
+	}
+	q := dns.Question{Name: qn, Type: dns.TypeA, Class: dns.ClassINET}
+	msg := dns.Message{Header: dns.Header{ID: binary.BigEndian.Uint16(id[:]), RecursionDesired: true}, Questions: []dns.Question{q}}
+	wire, e := msg.Pack()
+	if e != nil {
+		return zero, 0
+	}
+	b, e := p.connectLocal(ctx)
+	if e != nil {
+		return zero, 0
+	}
+	defer b.Close()
+	stop := context.AfterFunc(ctx, func() { b.Close() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	b.SetDeadline(deadline)
+	if _, e = b.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); e != nil {
+		return zero, 0
+	}
+	rep := readN(b, 10)
+	if rep == nil || !bytes.Equal(rep[:4], []byte{5, 0, 0, 1}) {
+		return zero, 0
+	}
+	u, e := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(rep[8:]))})
+	if e != nil {
+		return zero, 0
+	}
+	defer u.Close()
+	stopUDP := context.AfterFunc(ctx, func() { u.Close() })
+	defer stopUDP()
+	u.SetDeadline(deadline)
+	hdr := []byte{0, 0, 0, 1, 1, 1, 1, 1, 0, 53}
+	if _, e = u.Write(append(hdr, wire...)); e != nil {
+		return zero, 0
+	}
+	buf := make([]byte, 4096)
+	n, e := u.Read(buf)
+	if e != nil || n <= 10 || n == len(buf) || !bytes.Equal(buf[:10], hdr) {
+		return zero, 0
+	}
+	var ans dns.Message
+	if ans.Unpack(buf[10:n]) != nil {
+		return zero, 0
+	}
+	return answerA(msg, ans)
+}
+
+func answerA(query, ans dns.Message) (netip.Addr, time.Duration) {
+	var zero netip.Addr
+	if !ans.Response || ans.ID != query.ID || ans.OpCode != 0 || ans.Truncated || ans.RCode != dns.RCodeSuccess || len(ans.Questions) != 1 || ans.Questions[0] != query.Questions[0] {
+		return zero, 0
+	}
+	owner := query.Questions[0].Name.String()
+	ttl := uint32(3600)
+	for depth := 0; depth < 16; depth++ {
+		next := ""
+		for _, rr := range ans.Answers {
+			if rr.Header.Class != dns.ClassINET || !strings.EqualFold(rr.Header.Name.String(), owner) {
+				continue
+			}
+			switch v := rr.Body.(type) {
+			case *dns.CNAMEResource:
+				next = v.CNAME.String()
+				ttl = min(ttl, rr.Header.TTL)
+			case *dns.AResource:
+				return netip.AddrFrom4(v.A), time.Duration(min(ttl, rr.Header.TTL)) * time.Second
+			}
+		}
+		if next == "" {
+			break
+		}
+		owner = next
+	}
+	return zero, 0
+}
+
+// Only retry before any application bytes or reply have been forwarded.
+func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte) (*net.TCPConn, []byte, error) {
+	var name string
+	c := p.dns.Load()
+	if c != nil && req[3] == 3 {
+		name = cacheHost(string(req[5 : len(req)-2]))
+	}
+	ip := c.get(ctx, name)
+	if ip.IsValid() && p.dns.Load() == c {
+		packet := append([]byte{5, 1, 0, 1}, ip.AsSlice()...)
+		packet = append(packet, req[len(req)-2:]...)
+		reply := exchangeTCP(ctx, b, packet, 3*time.Second)
+		if reply != nil && reply[1] == 0 {
+			return b, reply, nil
+		}
+		b.Close()
+		c.mu.Lock()
+		if c.entries[name].ip == ip {
+			delete(c.entries, name)
+		}
+		c.mu.Unlock()
+		var err error
+		b, err = p.connectLocal(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	reply := exchangeTCP(ctx, b, req, 10*time.Second)
+	if reply == nil {
+		b.Close()
+		return nil, nil, errors.New("tunnel CONNECT failed")
+	}
+	return b, reply, nil
+}
+func exchangeTCP(ctx context.Context, b *net.TCPConn, req []byte, timeout time.Duration) []byte {
+	stop := context.AfterFunc(ctx, func() { b.Close() })
+	defer stop()
+	b.SetDeadline(time.Now().Add(timeout))
+	if _, err := b.Write(req); err != nil {
+		return nil
+	}
+	h := readN(b, 4)
+	if h == nil || h[0] != 5 || h[2] != 0 {
+		return nil
+	}
+	addr := socksAddress(b, h[3])
+	if addr == nil {
+		return nil
+	}
+	return append(h, addr...)
+}

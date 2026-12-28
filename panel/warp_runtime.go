@@ -328,6 +328,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				d.Checked = time.Now().Unix()
 				if geo && health.misses == 0 {
 					nextGeo = time.Now().Add(geoInterval)
+					p.resetDNS(state)
 					d.Region = state.country
 					d.IP = state.ip
 					warpNotice("ConnectedServerRegion", "serverRegion", state.country)
@@ -453,6 +454,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		closeProbe()
 		probe = newWarpProbe(candidate.addr)
+		candidate.resetDNS(next)
 		f.active.Store(candidate)
 		now := time.Now()
 		if d.Reason != "" || d.Error != "" {
