@@ -122,3 +122,49 @@ cmp "$PREFIX/core/ConsoleClient" "$work/input/ConsoleClient"
 cmp "$PREFIX/core/xray" "$work/input/xray"
 cmp "$PREFIX/core/build-info.txt" "$work/input/build-info.txt"
 printf 'release bundle verification and binary rollback tests passed\n'
+
+# Independent upstream archive, verified from the release checkout, never
+# installed from archive paths or run by the root installer.
+(
+  SRC_DIR="$work/source"
+  PREFIX="$work/warp"
+  mkdir -p "$SRC_DIR/release" "$PREFIX/core" "$work/engine/LICENSES"
+  cp "$root/release/dependencies.env" "$SRC_DIR/release/"
+  printf 'fixture' > "$work/engine/aether"
+  printf 'license' > "$work/engine/LICENSES/aether-LICENSE.txt"
+  printf 'notices' > "$work/engine/LICENSES/THIRD-PARTY-NOTICES.txt"
+  name=aether-linux-x86_64-musl
+  tar -czf "$work/$name.tar.gz" -C "$work/engine" aether LICENSES
+  cp "$work/engine/aether" "$work/$name"
+  (cd "$work" && sha256sum "$name" "$name.tar.gz") > "$SRC_DIR/release/aether.sha256"
+  fixture="$work"
+  curl() {
+    local url=
+    while [[ $# -gt 0 && "$1" != -o ]]; do url="$1"; shift; done
+    [[ "$url" == "https://github.com/CluvexStudio/Aether/releases/download/$AETHER_TAG/aether-linux-x86_64-musl.tar.gz" ]] || return 1
+    cp "$fixture/${url##*/}" "$2"
+  }
+  mkdir "$work/valid" "$work/tampered" "$work/offline" "$work/unknown"
+  stage_aether "$work/valid" amd64
+  cmp "$work/valid/aether" "$work/engine/aether"
+  cmp "$work/valid/aether-license.txt" "$work/engine/LICENSES/aether-LICENSE.txt"
+  if stage_aether "$work/unknown" other; then exit 1; fi
+  printf 'corrupt' >> "$work/$name.tar.gz"
+  if stage_aether "$work/tampered" amd64; then echo 'corrupted WARP accepted' >&2; exit 1; fi
+  [[ ! -e "$work/tampered/aether" ]]
+  detect_arch() { echo amd64; }
+  download_release_bundle() { :; }
+  # Missing on first install: Psiphon remains usable. A bad upgrade must
+  # preserve the old engine. An already verified install works offline.
+  mkdir "$work/missing" "$work/broken"
+  stage_release "$work/missing"
+  [[ ! -e "$work/missing/aether" ]]
+  printf 'old' > "$PREFIX/core/aether"
+  if stage_release "$work/broken"; then echo 'failed update accepted' >&2; exit 1; fi
+  [[ "$(cat "$PREFIX/core/aether")" == old ]]
+  cp "$work/valid"/aether{,-license.txt,-notices.txt} "$PREFIX/core/"
+  chmod 0755 "$PREFIX/core/aether"
+  stage_release "$work/offline"
+  [[ ! -e "$work/offline/aether" ]]
+)
+printf 'WARP staging, integrity, degradation and offline reuse passed\n'

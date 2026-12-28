@@ -99,6 +99,15 @@ type app struct {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "-location" {
+		if len(os.Args) != 4 {
+			log.Fatal("expected location configuration and core directory")
+		}
+		if err := runLocation(os.Args[2], os.Args[3]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 4 && os.Args[1] == "-offline-action" {
 		if os.Geteuid() != 0 {
 			log.Fatal("offline service control requires root")
@@ -311,6 +320,7 @@ type regionOpt struct {
 }
 
 type row struct {
+	Warp        *WarpDetails
 	Name        string
 	DisplayName string
 	Binding     string
@@ -384,7 +394,11 @@ func (a *app) computeRows() ([]row, error) {
 		go func(i int, t Tunnel) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			info := tunnelStatusInfo(t.Name, states[t.Name])
+			st := states[t.Name]
+			info := tunnelInfo{State: "connecting"}
+			if t.Engine != warpEngine || st.Active != "active" {
+				info = tunnelStatusInfo(t.Name, st)
+			}
 			class := "unknown"
 			switch info.State {
 			case "active":
@@ -399,6 +413,16 @@ func (a *app) computeRows() ([]row, error) {
 				Name: t.Name, DisplayName: t.label(), Binding: display.bindingLabel(), Region: regionLabel(t.Region), SocksPort: t.SocksPort,
 				Status: info.State, StatusClass: class,
 				ExitRegion: exitRegionLabel(info.Region), ExitFlagURL: flagImageURL(info.Region),
+			}
+			if t.Engine == warpEngine {
+				var details WarpDetails
+				if st.Active == "active" && st.PID > 0 {
+					details = warpDetails(t.Name)
+					if details.PID != st.PID {
+						details = WarpDetails{}
+					}
+				}
+				rows[i].setWarp(details)
 			}
 		}(i, t)
 	}

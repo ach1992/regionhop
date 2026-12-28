@@ -4,7 +4,7 @@
 
 # regionhop
 
-**Multi-region Psiphon tunnel manager for a single Linux server.**
+**Multi-region Psiphon and WARP tunnel manager for a single Linux server.**
 Web panel + SSH CLI. Native SOCKS5 and HTTP proxies; local-only by default.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -121,6 +121,8 @@ idempotent.
 
 ## Before you add a location
 
+Choose **Psiphon** (default) or **WARP** in Add/Edit. WARP with a selected country uses Psiphon for setup. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
+
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
 [Psiphon Inc.](https://psiphon.ca) as a registered partner — regionhop has no
@@ -141,12 +143,12 @@ Open the panel URL printed at the end of setup, sign in, and:
 
 1. **Settings → Psiphon config** — paste your deployment config once
 2. Open **Add location** (collapsed by default). Set the name, region
-   (including custom two-letter codes), SOCKS5 and/or HTTP, automatic or manual
+   (including custom two-letter codes), output engine, SOCKS5 and/or HTTP, automatic or manual
    ports, network access and optional authentication. Existing locations stay
    the primary dashboard content; on narrow screens their endpoints and
    actions remain visible.
 3. Watch the status badge go **connecting** → **active**, and the Exit
-   column fill in with the region Psiphon actually landed on
+   column fill in with the observed exit country
 4. **Edit** / **Restart** / **Stop** / **Remove** / **Logs** per location, as needed. Renaming changes the displayed label without changing the service ID, data path or Xray tag.
 5. Use the ⚡ button (or **Test all**) to measure latency. The result also
    shows the exit IP under it, looked up through that location's tunnel via

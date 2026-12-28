@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -213,6 +214,7 @@ type tunnelInfo struct {
 
 // unitState is systemd's view of one location's unit.
 type unitState struct {
+	PID          int
 	Active       string // is-active value: active, inactive, failed, activating, ...
 	InvocationID string // identifies the unit's current run; changes on every (re)start
 }
@@ -239,7 +241,7 @@ func loadUnitStates(names []string) map[string]unitState {
 	}
 	states := map[string]unitState{}
 	if len(names) > 0 {
-		args := []string{"show", "-p", "Id", "-p", "ActiveState", "-p", "InvocationID"}
+		args := []string{"show", "-p", "Id", "-p", "ActiveState", "-p", "InvocationID", "-p", "MainPID"}
 		for _, n := range names {
 			args = append(args, unitName(n))
 		}
@@ -268,6 +270,8 @@ func parseUnitStates(out string) map[string]unitState {
 				id = v
 			case "ActiveState":
 				st.Active = v
+			case "MainPID":
+				st.PID, _ = strconv.Atoi(v)
 			case "InvocationID":
 				st.InvocationID = v
 			}

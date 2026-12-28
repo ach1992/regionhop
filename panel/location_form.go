@@ -10,7 +10,22 @@ import (
 	"strings"
 )
 
+type warpInput struct{ Name, Label, Value string }
+
+func warpInputs(s WarpSettings) []warpInput {
+	return []warpInput{
+		{"health_seconds", "engine.health", strconv.Itoa(s.HealthSeconds)},
+		{"region_seconds", "engine.region", strconv.Itoa(s.RegionSeconds)},
+		{"confirmations", "engine.confirm", strconv.Itoa(s.Confirmations)},
+		{"retry_seconds", "engine.retry", strconv.Itoa(s.RetrySeconds)},
+	}
+}
+
 type locationForm struct {
+	Engine     string
+	WarpInputs []warpInput
+	Fallback   bool
+
 	Smart                                                                                   quality.Settings
 	Editing                                                                                 bool
 	ID, Name, Region, CustomRegion, Access, InterfaceMode, InterfaceName, Allowed, Username string
@@ -25,7 +40,8 @@ type locationForm struct {
 }
 
 func locationFormFor(t Tunnel, editing bool) locationForm {
-	f := locationForm{Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize, TunnelPoolMax: maxTunnelPoolSize,
+	ws := t.warpSettings()
+	f := locationForm{Engine: t.Engine, WarpInputs: warpInputs(ws), Fallback: ws.Fallback, Editing: editing, ID: t.Name, Name: t.label(), Region: t.Region, SSHChannelWindowMax: maxSSHChannelWindowSize, TunnelPoolMax: maxTunnelPoolSize,
 		Access: t.accessMode(), Socks: t.socksEnabled(), HTTP: t.httpEnabled(),
 		Auth: t.AuthRequired, HasPassword: t.SocksPassword != "", Username: t.SocksUsername,
 		SocksPortMode: "auto", HTTPPortMode: "auto", Allowed: strings.Join(t.AllowedCIDRs, "\n")}
@@ -93,6 +109,17 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 		return f
 	}
 	get := r.PostForm.Get
+	if r.PostForm.Has("engine") {
+		f.Engine = get("engine")
+	}
+	if get("engine") == warpEngine {
+		f.Fallback = get("warp_fallback") == "on"
+		for i, input := range f.WarpInputs {
+			if r.PostForm.Has(input.Name) {
+				f.WarpInputs[i].Value = get(input.Name)
+			}
+		}
+	}
 	f.Name, f.Region, f.CustomRegion = get("name"), get("region"), get("custom_region")
 	f.Access, f.InterfaceMode, f.InterfaceName = get("network_access"), get("interface_mode"), get("interface_name")
 	f.Allowed, f.Username = get("allowed_cidrs"), get("username")
@@ -127,6 +154,29 @@ func locationRangeError(r *http.Request, key string, max int) string {
 	return fmt.Sprintf(t(currentLang(r), key), max)
 }
 
+func parseEngine(r *http.Request, location *Tunnel) error {
+	location.Engine = r.PostForm.Get("engine")
+	if location.Engine != warpEngine {
+		return nil
+	}
+	ws := location.warpSettings()
+	ws.Fallback = r.PostForm.Get("warp_fallback") == "on"
+	fields := []*int{&ws.HealthSeconds, &ws.RegionSeconds, &ws.Confirmations, &ws.RetrySeconds}
+	for i, input := range warpInputs(ws) {
+		if !r.PostForm.Has(input.Name) {
+			continue
+		}
+		n, err := strconv.Atoi(r.PostForm.Get(input.Name))
+		if err != nil || n < 1 || (input.Name != "confirmations" && !validWarpSeconds(n)) {
+			lang := currentLang(r)
+			return fmt.Errorf("%s · %s", t(lang, input.Label), t(lang, "engine.positive"))
+		}
+		*fields[i] = n
+	}
+	location.Warp = &ws
+	return nil
+}
+
 func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunnel, error) {
 	limitBody(w, r, 64<<10)
 	if err := r.ParseForm(); err != nil {
@@ -136,63 +186,68 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 		Access: r.PostForm.Get("network_access"), AuthRequired: r.PostForm.Get("require_auth") == "on",
 		SocksUsername: r.PostForm.Get("username"), SocksPassword: r.PostForm.Get("password"),
 		Protocols: append([]string{}, r.PostForm["protocol"]...)}
-	// Omission preserves an existing override. Blank or 0 explicitly
-	// restores inheritance. Both ranges come from the native Core contract.
-	for _, field := range []struct {
-		name, errorKey string
-		max            int
-		value          **int
-	}{
-		{"ssh_channel_window_size", "location.window_invalid", maxSSHChannelWindowSize, &t.SSHChannelWindowSize},
-		{"tunnel_pool_size", "location.pool_invalid", maxTunnelPoolSize, &t.TunnelPoolSize},
-	} {
-		if !r.PostForm.Has(field.name) {
-			continue
-		}
-		size := 0
-		if raw := strings.TrimSpace(r.PostForm.Get(field.name)); raw != "" {
-			v, err := strconv.Atoi(raw)
-			if err != nil || v < 0 || v > field.max {
-				return t, fmt.Errorf("%s", locationRangeError(r, field.errorKey, field.max))
-			}
-			size = v
-		}
-		*field.value = &size
+	if err := parseEngine(r, &t); err != nil {
+		return t, err
 	}
-	// An unchecked checkbox is an explicit off only for a form that
-	// knows about tuning; old forms must not clear the stored settings.
-	if r.PostForm.Get("tuning_present") == "1" {
-		t.Tuning = &quality.Tuning{
-			AdaptiveWindow:   r.PostForm.Get("adaptive_window") == "on",
-			QualityAwarePool: r.PostForm.Get("quality_aware_pool") == "on",
-		}
-	}
-	if r.PostForm.Get("smart_present") == "1" {
-		settings := quality.Settings{Enabled: r.PostForm.Get("smart_enabled") == "on"}
-		t.Smart = &settings
+	if t.Engine != warpEngine {
+		// Omission preserves an existing override. Blank or 0 explicitly
+		// restores inheritance. Both ranges come from the native Core contract.
 		for _, field := range []struct {
-			name  string
-			value *float64
+			name, errorKey string
+			max            int
+			value          **int
 		}{
-			{"smart_download", &settings.DownloadMbps}, {"smart_upload", &settings.UploadMbps},
+			{"ssh_channel_window_size", "location.window_invalid", maxSSHChannelWindowSize, &t.SSHChannelWindowSize},
+			{"tunnel_pool_size", "location.pool_invalid", maxTunnelPoolSize, &t.TunnelPoolSize},
 		} {
-			if raw := r.PostForm.Get(field.name); raw != "" {
-				v, err := strconv.ParseFloat(raw, 64)
-				if err != nil {
-					return t, fmt.Errorf("invalid speed target")
+			if !r.PostForm.Has(field.name) {
+				continue
+			}
+			size := 0
+			if raw := strings.TrimSpace(r.PostForm.Get(field.name)); raw != "" {
+				v, err := strconv.Atoi(raw)
+				if err != nil || v < 0 || v > field.max {
+					return t, fmt.Errorf("%s", locationRangeError(r, field.errorKey, field.max))
 				}
-				*field.value = v
+				size = v
+			}
+			*field.value = &size
+		}
+		// An unchecked checkbox is an explicit off only for a form that
+		// knows about tuning; old forms must not clear the stored settings.
+		if r.PostForm.Get("tuning_present") == "1" {
+			t.Tuning = &quality.Tuning{
+				AdaptiveWindow:   r.PostForm.Get("adaptive_window") == "on",
+				QualityAwarePool: r.PostForm.Get("quality_aware_pool") == "on",
 			}
 		}
-		if raw := r.PostForm.Get("smart_interval"); raw != "" {
-			v, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
-				return t, fmt.Errorf("invalid check interval")
+		if r.PostForm.Get("smart_present") == "1" {
+			settings := quality.Settings{Enabled: r.PostForm.Get("smart_enabled") == "on"}
+			t.Smart = &settings
+			for _, field := range []struct {
+				name  string
+				value *float64
+			}{
+				{"smart_download", &settings.DownloadMbps}, {"smart_upload", &settings.UploadMbps},
+			} {
+				if raw := r.PostForm.Get(field.name); raw != "" {
+					v, err := strconv.ParseFloat(raw, 64)
+					if err != nil {
+						return t, fmt.Errorf("invalid speed target")
+					}
+					*field.value = v
+				}
 			}
-			settings.IntervalMinutes = v
-		}
-		if err := settings.Validate(); err != nil {
-			return t, err
+			if raw := r.PostForm.Get("smart_interval"); raw != "" {
+				v, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					return t, fmt.Errorf("invalid check interval")
+				}
+				settings.IntervalMinutes = v
+			}
+			if err := settings.Validate(); err != nil {
+				return t, err
+			}
 		}
 	}
 	if strings.TrimSpace(t.Name) == "" {

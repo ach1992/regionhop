@@ -1,0 +1,294 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"time"
+)
+
+// Keep the public listener in the service MainPID. Aether speaks anonymous
+// SOCKS on loopback only. Never forward the caller's credentials to it.
+type warpFront struct {
+	location Tunnel
+	active   atomic.Pointer[warpProcess]
+	stalled  chan *warpProcess
+}
+
+func (f *warpFront) allowed(remote, local netip.Addr) bool {
+	remote = remote.Unmap()
+	if remote.IsLoopback() || f.location.Access == accessPublic {
+		return true
+	}
+	if f.location.Access != accessAllowlist {
+		return false
+	}
+	if remote == local.Unmap() {
+		return true
+	}
+	for _, s := range f.location.AllowedCIDRs {
+		if p, err := netip.ParsePrefix(s); err == nil && p.Contains(remote) {
+			return true
+		}
+	}
+	return false
+}
+
+func readN(r io.Reader, n int) []byte {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return nil
+	}
+	return b
+}
+func socksField(r io.Reader) []byte {
+	n := readN(r, 1)
+	if n == nil || n[0] == 0 {
+		return nil
+	}
+	return readN(r, int(n[0]))
+}
+func (f *warpFront) authenticate(c net.Conn) bool {
+	h := readN(c, 2)
+	if h == nil || h[0] != 5 {
+		return false
+	}
+	method := byte(0)
+	if f.location.AuthRequired {
+		method = 2
+	}
+	if !bytes.Contains(readN(c, int(h[1])), []byte{method}) {
+		c.Write([]byte{5, 255})
+		return false
+	}
+	if _, err := c.Write([]byte{5, method}); err != nil {
+		return false
+	}
+	if method == 0 {
+		return true
+	}
+	if !bytes.Equal(readN(c, 1), []byte{1}) {
+		return false
+	}
+	user, pass := socksField(c), socksField(c)
+	if subtle.ConstantTimeCompare(user, []byte(f.location.SocksUsername))&subtle.ConstantTimeCompare(pass, []byte(f.location.SocksPassword)) != 1 {
+		c.Write([]byte{1, 1})
+		return false
+	}
+	_, err := c.Write([]byte{1, 0})
+	return err == nil
+}
+
+func (f *warpFront) handle(c *net.TCPConn) {
+	defer c.Close()
+	if !f.allowed(c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), c.LocalAddr().(*net.TCPAddr).AddrPort().Addr()) {
+		return
+	}
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if !f.authenticate(c) {
+		return
+	}
+	p := f.active.Load()
+	if p == nil {
+		return
+	}
+	b, err := p.connectLocal(context.Background())
+	if err != nil {
+		// Coalesce concurrent failures. A stale generation cannot trigger a restart.
+		select {
+		case f.stalled <- p:
+		default:
+		}
+		return
+	}
+	defer b.Close()
+	b.SetDeadline(time.Now().Add(10 * time.Second))
+	h := readN(c, 4)
+	if h == nil || h[0] != 5 || h[2] != 0 {
+		return
+	}
+	switch h[1] {
+	case 1:
+		req := socksAddress(c, h[3])
+		if req == nil {
+			return
+		}
+		if _, err = b.Write(append(h, req...)); err != nil {
+			return
+		}
+		reply := readN(b, 4)
+		if reply == nil || reply[0] != 5 {
+			return
+		}
+		addr := socksAddress(b, reply[3])
+		if addr == nil {
+			return
+		}
+		if _, err = c.Write(append(reply, addr...)); err != nil || reply[1] != 0 {
+			return
+		}
+		c.SetDeadline(time.Time{})
+		b.SetDeadline(time.Time{})
+		done := make(chan struct{})
+		go func() { io.Copy(b, c); b.CloseWrite(); close(done) }()
+		io.Copy(c, b)
+		c.CloseWrite()
+		// The upstream may have closed during a generation change.
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+		case <-p.done:
+			c.Close()
+		}
+	case 3:
+		warpUDP(c, b, h[3])
+	default:
+		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+	}
+}
+
+// One association per authenticated control connection. The external UDP
+// peer is pinned to its TCP IP and the first accepted UDP source port.
+func warpUDP(c, b *net.TCPConn, atyp byte) {
+	hint := socksAddress(c, atyp)
+	if hint == nil {
+		return
+	}
+	peer := c.RemoteAddr().(*net.TCPAddr).IP
+	var portHint int
+	if atyp != 3 {
+		ip := net.IP(hint[:len(hint)-2])
+		if ip.IsUnspecified() || ip.Equal(peer) {
+			portHint = int(binary.BigEndian.Uint16(hint[len(hint)-2:]))
+		}
+	}
+	if _, err := b.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	reply := readN(b, 10)
+	if reply == nil || !bytes.Equal(reply[:4], []byte{5, 0, 0, 1}) {
+		return
+	}
+	backend, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(reply[8:]))})
+	if err != nil {
+		return
+	}
+	defer backend.Close()
+	ip := c.LocalAddr().(*net.TCPAddr).IP
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip})
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	family := byte(4)
+	if v := ip.To4(); v != nil {
+		ip = v
+		family = 1
+	}
+	addr := append([]byte{5, 0, 0, family}, ip...)
+	if _, err = c.Write(binary.BigEndian.AppendUint16(addr, uint16(client.LocalAddr().(*net.UDPAddr).Port))); err != nil {
+		return
+	}
+	c.SetDeadline(time.Time{})
+	b.SetDeadline(time.Time{})
+
+	done := make(chan struct{}, 3)
+	for _, control := range []*net.TCPConn{c, b} {
+		go func(conn net.Conn) { readN(conn, 1); done <- struct{}{} }(control)
+	}
+	go func() {
+		defer func() { done <- struct{}{} }()
+		buf := make([]byte, 65535)
+		var src *net.UDPAddr
+		for {
+			n, from, err := client.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if !peer.Equal(from.IP) || (portHint != 0 && portHint != from.Port) || !validDatagram(buf[:n]) {
+				continue
+			}
+			if src == nil {
+				src = from
+				go func(to *net.UDPAddr) {
+					buf := make([]byte, 65535)
+					for {
+						n, err := backend.Read(buf)
+						if err != nil {
+							return
+						}
+						if _, err = client.WriteToUDP(buf[:n], to); err != nil {
+							return
+						}
+					}
+				}(src)
+			}
+			if from.Port == src.Port {
+				if _, err = backend.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	<-done
+}
+
+func socksAddress(r io.Reader, atyp byte) []byte {
+	switch atyp {
+	case 1:
+		return readN(r, 6)
+	case 4:
+		return readN(r, 18)
+	case 3:
+		n := readN(r, 1)
+		if n == nil || n[0] == 0 {
+			return nil
+		}
+		v := readN(r, int(n[0])+2)
+		if v != nil {
+			return append(n, v...)
+		}
+	}
+	return nil
+}
+func validDatagram(b []byte) bool {
+	if len(b) < 7 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+		return false
+	}
+	var n int
+	switch b[3] {
+	case 1:
+		n = 10
+	case 4:
+		n = 22
+	case 3:
+		if b[4] == 0 {
+			return false
+		}
+		n = 7 + int(b[4])
+	default:
+		return false
+	}
+	return len(b) >= n && binary.BigEndian.Uint16(b[n-2:n]) != 0
+}
+
+// The anonymous method negotiation runs entirely on loopback. No WAN
+// request or geographic lookup is involved in detecting a stuck worker.
+func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error) {
+	ctx, cancel := context.WithTimeout(parent, 750*time.Millisecond)
+	defer cancel()
+	b, err := p.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = negotiateSocks(ctx, b, proxyEndpoint{}); err != nil {
+		b.Close()
+		return nil, err
+	}
+	return b, nil
+}

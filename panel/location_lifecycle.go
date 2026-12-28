@@ -22,6 +22,7 @@ type locationManager struct {
 	restore                             func(string, serviceRuntime, bool) error
 	start, stop, pause, resume, restart func(string) error
 	ready                               func(Tunnel) error
+	verifySwitch                        func(Tunnel) error
 }
 
 func (a *app) locations() locationManager {
@@ -39,7 +40,7 @@ func (a *app) locations() locationManager {
 		},
 		start: startTunnel,
 		stop:  stopTunnel, pause: pauseTunnel, resume: resumeTunnel, restart: restartTunnel,
-		ready: waitLocationListener}
+		ready: waitLocationListener, verifySwitch: waitEngineExit}
 }
 
 func activeLocation(state string) bool {
@@ -72,6 +73,23 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 		if input.Protocols == nil && previous.Protocols != nil {
 			input.Protocols = previous.Protocols
 		}
+	}
+	// WARP owns every enabled listener, including inherited HTTP ports.
+	if input.Engine == warpEngine && input.Protocols == nil {
+		legacy := input.LegacyHTTP
+		if previous != nil {
+			effective, e := m.effectiveLocation(*previous)
+			if e != nil {
+				return 400, e
+			}
+			legacy = effective.LegacyHTTP
+		}
+		input.Protocols = []string{"socks5"}
+		if legacy != nil && legacy.Enabled {
+			input.Protocols = append(input.Protocols, "http")
+			input.HTTPPort = legacy.Port
+		}
+		input.LegacyHTTP = nil
 	}
 	normalizePrevious := previous
 	if previous != nil && input.Protocols != nil {
@@ -306,6 +324,9 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			err = e
 		} else {
 			err = m.ready(effective)
+			if err == nil && m.verifySwitch != nil && ((previous == nil && input.Engine == warpEngine) || (previous != nil && previous.Engine != input.Engine)) {
+				err = m.verifySwitch(effective)
+			}
 		}
 	}
 	if err != nil {
@@ -419,7 +440,7 @@ func (a *app) saveLocationForm(input Tunnel, editID string) (int, error) {
 	defer a.mu.Unlock()
 	m := a.locations()
 	old, ok := locationInfoAt(m.registry, editID)
-	if ok && old.Protocols == nil && input.socksEnabled() && input.httpEnabled() && input.accessMode() == accessLocal && !input.AuthRequired {
+	if ok && input.Engine != warpEngine && old.Protocols == nil && input.socksEnabled() && input.httpEnabled() && input.accessMode() == accessLocal && !input.AuthRequired {
 		effective, err := m.effectiveLocation(old)
 		if err != nil {
 			return 400, err
