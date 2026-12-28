@@ -119,7 +119,7 @@ idempotent.
 
 ## Before you add a location
 
-Choose **Psiphon** (default) or **WARP** in Add/Edit. For WARP setup choose Psiphon, WireGuard, SOCKS5, HTTP or Xray. Use **Settings → Connection groups** to share a concurrency limit and delay across locations. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
+Choose **Psiphon** (default) or **WARP** in Add/Edit. For WARP setup choose Psiphon, WireGuard, SOCKS5, HTTP or Xray. In **Settings → Connection groups**, use one group per account. Set concurrency to 1 to serialize setup. Active WARP connections release their slots. WARP with **Any** can connect directly. [Setup, automatic updates, recovery and trust requirements](docs/WARP.md).
 
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
