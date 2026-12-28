@@ -27,19 +27,28 @@ func socketOwnersMatch(line string, pid int) bool {
 }
 
 func listenerOwned(ctx context.Context, pid, port int) bool {
+	return checkListenerOwner(ctx, pid, port) == nil
+}
+
+func checkListenerOwner(ctx context.Context, pid, port int) error {
 	if pid <= 0 || port <= 0 {
-		return false
+		return errUnownedProxy
 	}
 	out, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", port)).Output()
+	// A failed transfer cancels sibling dials. An interrupted inspection
+	// must stop this dial without marking the shared proxy as replaced.
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
-		return false
+		return errUnownedProxy
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if !socketOwnersMatch(line, pid) {
-			return false
+			return errUnownedProxy
 		}
 	}
-	return true
+	return nil
 }
 
 // The TCP connect itself carries no proxy credentials. Verify the exact
@@ -92,8 +101,11 @@ func dialOwnedService(ctx context.Context, unit string, expected serviceRuntime,
 		return nil, err
 	}
 	port, err := strconv.Atoi(rawPort)
-	if err != nil || !listenerOwned(ctx, expected.PID, port) {
+	if err != nil {
 		return nil, errUnownedProxy
+	}
+	if err := checkListenerOwner(ctx, expected.PID, port); err != nil {
+		return nil, err
 	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "tcp", address)
@@ -237,6 +249,9 @@ func (g *diagnosticGuard) valid() bool {
 func (g *diagnosticGuard) dial(ctx context.Context, address string) (net.Conn, error) {
 	g.app.mu.Lock()
 	defer g.app.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !g.currentLocked() {
 		g.invalid = true
 		return nil, errChangedProxy
