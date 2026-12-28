@@ -218,3 +218,26 @@ func TestOldSettingsFileHasNoGates(t *testing.T) {
 		t.Errorf("a schedule saved before the gates existed must behave as before: %+v", s)
 	}
 }
+
+func TestGeminiGeoStopsTheLoop(t *testing.T) {
+	f := &fake{}
+	d := f.deps()
+	d.fixedRegion = func() bool { return true }
+	d.gemini = func() geminiResult {
+		f.calls = append(f.calls, "gemini")
+		return geminiResult{Reached: true, Kind: "geo", Reason: `page says "not supported in your"`}
+	}
+	n, verdict := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 5}, d)
+	if n != 1 || !strings.HasPrefix(verdict, "stopped: ") || !strings.Contains(verdict, "restarting won't help") {
+		t.Fatalf("n=%d verdict=%q", n, verdict)
+	}
+	d.fixedRegion = func() bool { return false }
+	if n, _ := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 3}, d); n != 3 {
+		t.Fatal("variable exit should allow retry")
+	}
+	d.fixedRegion = func() bool { return true }
+	d.valid = func() bool { return false }
+	if _, why := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 3}, d); why != "location changed during diagnostics" {
+		t.Fatal(why)
+	}
+}

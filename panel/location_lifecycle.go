@@ -467,9 +467,6 @@ func (a *app) saveLocationLocked(input Tunnel, editID string) (int, error) {
 		delete(a.smartSchedule, input.Name)
 	}
 	invalidateRows()
-	if a.onLocationChanged != nil {
-		a.onLocationChanged()
-	}
 	return code, err
 }
 
@@ -484,8 +481,5 @@ func (a *app) locationAction(id, action string) error {
 		delete(a.smartSchedule, id)
 	}
 	invalidateRows()
-	if action == "remove" && a.onLocationChanged != nil {
-		a.onLocationChanged()
-	}
 	return err
 }

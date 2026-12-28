@@ -174,6 +174,10 @@ func invalidateNoticeCache(name string) {
 	runCacheMu.Lock()
 	delete(runCache, name)
 	runCacheMu.Unlock()
+	unitStatesMu.Lock()
+	unitStatesAt = time.Time{}
+	unitStatesGeneration++
+	unitStatesMu.Unlock()
 	invalidateRows()
 }
 
@@ -226,19 +230,23 @@ type unitState struct {
 const unitStatesTTL = 3 * time.Second
 
 var (
-	unitStatesMu  sync.Mutex
-	unitStatesAt  time.Time
-	unitStatesKey string
-	unitStatesVal map[string]unitState
+	unitStatesGeneration uint64
+	unitStatesMu         sync.Mutex
+	unitStatesAt         time.Time
+	unitStatesKey        string
+	unitStatesVal        map[string]unitState
 )
 
 func loadUnitStates(names []string) map[string]unitState {
 	key := strings.Join(names, ",")
 	unitStatesMu.Lock()
-	defer unitStatesMu.Unlock()
 	if key == unitStatesKey && time.Since(unitStatesAt) < unitStatesTTL {
-		return unitStatesVal
+		states := unitStatesVal
+		unitStatesMu.Unlock()
+		return states
 	}
+	generation := unitStatesGeneration
+	unitStatesMu.Unlock()
 	states := map[string]unitState{}
 	if len(names) > 0 {
 		args := []string{"show", "-p", "Id", "-p", "ActiveState", "-p", "InvocationID", "-p", "MainPID"}
@@ -248,7 +256,11 @@ func loadUnitStates(names []string) map[string]unitState {
 		out, _ := runSystemctl(args...)
 		states = parseUnitStates(out)
 	}
-	unitStatesKey, unitStatesAt, unitStatesVal = key, time.Now(), states
+	unitStatesMu.Lock()
+	if generation == unitStatesGeneration {
+		unitStatesKey, unitStatesAt, unitStatesVal = key, time.Now(), states
+	}
+	unitStatesMu.Unlock()
 	return states
 }
 
@@ -320,53 +332,72 @@ const (
 	runInfoTTLConnecting = 5 * time.Second
 )
 
-// tunnelRunInfo returns (state, exit region) for the unit's current run.
-// One bounded journal read feeds both. The region is a once-per-connection
-// notice that can scroll out of that window, so once found it is remembered
-// for the rest of the run instead of being searched for again.
-func tunnelRunInfo(name, invocationID string) (state, region string) {
+// Read only this systemd invocation. A small overlap covers the interval
+// between starting journalctl and receiving its output. An overflowing
+// window or clock adjustment falls back to a bounded snapshot.
+func journalWindow(id string, since time.Time) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := []string{"_SYSTEMD_INVOCATION_ID=" + id, "-o", "cat", "--no-pager", "-n", "201"}
+	if !since.IsZero() {
+		args = append(args, "--since", fmt.Sprintf("@%d", since.Add(-time.Second).Unix()))
+	}
+	b, err := exec.CommandContext(ctx, "journalctl", args...).Output()
+	return string(b), err
+}
+
+func tunnelRunInfo(name, invocationID string) (string, string) {
+	if invocationID == "" {
+		return "connecting", ""
+	}
+	started := time.Now()
 	runCacheMu.Lock()
 	e, ok := runCache[name]
+	runCacheMu.Unlock()
 	sameRun := ok && e.invocationID == invocationID
+	var since time.Time
 	if sameRun {
 		ttl := runInfoTTLConnecting
 		if e.state == "active" {
 			ttl = runInfoTTLActive
 		}
-		if time.Since(e.fetchedAt) < ttl {
-			runCacheMu.Unlock()
+		if started.Sub(e.fetchedAt) < ttl {
 			return e.state, e.region
 		}
-	}
-	prevRegion := ""
-	if sameRun {
-		prevRegion = e.region
-	}
-	runCacheMu.Unlock()
-
-	state, region = "connecting", ""
-	if out, err := tunnelLogs(name, 200); err == nil {
-		var found bool
-		state, region, found = scanNotices(out)
-		if !found {
-			// Heavy logging right after connect can push the one-time Tunnels
-			// notice out of the window; search just this run for evidence.
-			if s, ok := currentRunTunnelsState(invocationID); ok {
-				state = s
-			} else {
-				state = "connecting"
-			}
+		if started.Sub(e.fetchedAt) < 2*time.Minute && started.Unix() >= e.fetchedAt.Unix() {
+			since = e.fetchedAt
 		}
 	}
-	if region == "" {
-		region = prevRegion
+	out, err := journalWindow(invocationID, since)
+	if err != nil && !since.IsZero() {
+		since = time.Time{}
+		out, err = journalWindow(invocationID, since)
 	}
-	if region == "" && state == "active" {
+	if err != nil {
+		return "connecting", ""
+	}
+	state, region, found := scanNotices(out)
+	incremental := !since.IsZero() && strings.Count(out, "\n") < 201
+	if !found {
+		if incremental {
+			state = e.state
+		} else if s, ok := currentRunTunnelsState(invocationID); ok {
+			state = s
+		} else {
+			state = "connecting"
+		}
+	}
+	if region == "" && incremental {
+		region = e.region
+	}
+	if region == "" && state == "active" && (!incremental || e.state != "active") {
 		region = currentRunRegion(invocationID)
 	}
-
 	runCacheMu.Lock()
-	runCache[name] = runInfo{invocationID: invocationID, state: state, region: region, fetchedAt: time.Now()}
+	// A newer poll or a restart may have intervened during journal I/O.
+	if old, exists := runCache[name]; exists == ok && old == e {
+		runCache[name] = runInfo{invocationID: invocationID, state: state, region: region, fetchedAt: started}
+	}
 	runCacheMu.Unlock()
 	return state, region
 }

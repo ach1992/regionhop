@@ -30,7 +30,6 @@ Maintained fork of [freeb5d/regionhop](https://github.com/freeb5d/regionhop). Se
 - [Available regions](#available-regions)
 - [Exit region](#exit-region)
 - [Upstream](#upstream)
-- [Connect it to 3x-ui](#connect-it-to-3x-ui)
 - [HTTPS for the panel](#https-for-the-panel)
 - [Telegram bot](#telegram-bot)
 - [Managing it over SSH](#managing-it-over-ssh)
@@ -61,8 +60,7 @@ a `psictl` command.
 - 🌐 **Exit IP check** — the latency test also shows the address websites see for traffic through each location
 - 🔀 **Upstream proxy** — on servers whose network blocks Psiphon, send every tunnel through a SOCKS/HTTP proxy or a V2Ray link (VLESS/VMess/Trojan/Shadowsocks, run by a bundled Xray) first — see [Upstream](#upstream)
 - 🤖 **Telegram bot** — manage the panel from Telegram with buttons: add a location, restart, test, remove, get the backup
-- 🔗 **3x-ui integration** — every location is added to your 3x-ui panel as an authenticated or unauthenticated SOCKS/HTTP outbound, automatically
-- 🔐 **HTTPS for the panel** — use a certificate you already have (typed in, or read from 3x-ui)
+- 🔐 **HTTPS for the panel** — use a certificate you already have by entering its file paths
 - ⌨️ **SSH-side control** — `psictl list|locations|show|add|edit|start|stop|restart|remove|test|logs` for anyone who prefers the terminal
 - ⚙️ **systemd-native** — every tunnel and the panel itself are ordinary systemd services: `systemctl status`, `journalctl`, auto-restart on failure, all work as expected
 - 🔄 **Self-updating** — one command pulls the latest release and restarts the panel; the dashboard tells you when one's available
@@ -447,47 +445,16 @@ itself supports it).
 
 The upstream is included in the JSON backup available under **Settings → Backup**.
 
-## Connect it to 3x-ui
+## Connecting external clients
 
-If you use a 3x-ui panel on the same server, regionhop can add every location
-to it as a SOCKS or HTTP **outbound**, so you can route inbounds or users through a
-location with 3x-ui's own routing rules.
-
-1. In 3x-ui open **Settings → Security → API Token** and create a token.
-2. In regionhop open **Settings → 3x-ui panel**, tick *Send my locations to
-   3x-ui*, paste the panel address (with its web path, e.g.
-   `http://127.0.0.1:2053/yourpath`) and the token, and press **Test**, then
-   **Save**.
-
-> **Use the local address, not the server's public IP.** Write the address as
-> `127.0.0.1` (the server talking to itself), with 3x-ui's port and web path:
-> `http://127.0.0.1:<port>/<path>`. Do **not** use the server's public IP or
-> its domain name: connecting to the API that way usually fails (the request
-> goes out through the network and the firewall, or the certificate does not
-> match the address). To find the port and path, open 3x-ui's own settings
-> (Settings → Panel), or look at the address you use in your browser. If your
-> 3x-ui has SSL turned on, the `http://` address is switched to `https://`
-> automatically, and its certificate is not checked on `127.0.0.1`.
-
-Each location becomes an outbound named `regionhop-<id>` that points at its
-selected local proxy endpoint (SOCKS5 preferred when both are enabled). Adding a location creates its outbound, removing one deletes
-it, and the panel re-syncs when it starts. Only outbounds with the
-`regionhop-` prefix are ever touched, and nothing is written unless something
-changed (saving in 3x-ui restarts its Xray). The token is stored on the
-server in `/opt/psi-panel/data/xui.json` (mode 0600) and never shown again.
-
-If your 3x-ui uses HTTPS but you typed an `http://` address, regionhop follows
-3x-ui's redirect and switches to the `https://` address by itself. If the
-token is wrong or the web path is wrong, the error says which one it looks like.
+Configure the client with the location’s SOCKS5 or HTTP address, port and credentials. Allow the client address in the location policy. External panel synchronization and certificate discovery have been removed. Existing external routes are left untouched. Revoke the old integration token if no longer used and remove the obsolete private settings file `/opt/psi-panel/data/xui.json` after upgrading. Xray runs only for V2Ray upstream mode.
 
 ## HTTPS for the panel
 
 **Settings → SSL (HTTPS)** serves the panel over HTTPS with a certificate you
 already have. Enter the full paths of the certificate file (full chain) and the
 private key file on the server, for example `/root/cert/example.com/fullchain.pem`
-and `/root/cert/example.com/privkey.pem`, tick *Enable SSL* and save. If you
-also connected 3x-ui (see above), **Fill from 3x-ui** reads those two paths from
-its settings for you.
+and `/root/cert/example.com/privkey.pem`, tick *Enable SSL* and save.
 
 The files are checked (a real certificate, an unencrypted key that matches it,
 not expired), copied into the panel's data folder by a small root helper, and

@@ -24,7 +24,7 @@ type probeResult struct {
 	LatencyMs int               `json:"latencyMs"`
 	Error     string            `json:"error,omitempty"`
 	IP        string            `json:"ip,omitempty"`     // exit address as seen by websites; empty if the lookup failed
-	Google    string            `json:"google,omitempty"` // google mode only: "ok" or "blocked"
+	Google    string            `json:"google,omitempty"` // google mode only: "ok", "blocked" or "geo"
 	Detail    string            `json:"detail,omitempty"` // google mode only: why it was judged blocked
 }
 
@@ -397,7 +397,12 @@ const (
 )
 
 type geminiResult struct {
-	OK        bool
+	OK bool
+	// Kind says why it is not OK, because the cures differ: "geo" = this
+	// country is not offered Gemini (only another region helps), "blocked" =
+	// this IP is refused or asked for a CAPTCHA (a new IP can help). "" when
+	// the request itself failed.
+	Kind      string
 	Reached   bool // an HTTP answer came back at all (false = the request itself failed)
 	Reason    string
 	LatencyMs int
@@ -450,17 +455,14 @@ func checkGemini(endpoint proxyEndpoint) geminiResult {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	ok, why := classifyGemini(resp.StatusCode, resp.Request.URL, resp.Header.Get("Location"), resp.Header.Get("Content-Security-Policy"), string(body))
-	return geminiResult{OK: ok, Reached: true, Reason: why, LatencyMs: int(time.Since(start).Milliseconds())}
+	kind, why := classifyGeminiKind(resp.StatusCode, resp.Request.URL, resp.Header.Get("Location"), resp.Header.Get("Content-Security-Policy"), string(body))
+	return geminiResult{OK: kind == "ok", Kind: kind, Reached: true, Reason: why, LatencyMs: int(time.Since(start).Milliseconds())}
 }
 
-// Phrases that never appear on the normal Gemini page (checked against it)
-// but do on Google's block / unsupported pages.
-var geminiBlockPhrases = []string{
-	"unusual traffic", "captcha",
-	"not supported in your", "isn't supported in your",
-	"not available in your", "isn't available in your",
-}
+// Do not treat positive availability text, unrelated features or a
+// CAPTCHA as a reason to abandon the configured restart attempts.
+var geminiGeoPhrase = regexp.MustCompile(`(?i)\b(?:(?:not|isn't)\s+(?:currently\s+)?(?:supported|available)\s+in\s+your\s+(?:country|region|location)|user location is not supported)\b`)
+var geminiBlockPhrases = []string{"unusual traffic", "captcha"}
 
 var titleRE = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
@@ -485,6 +487,14 @@ func htmlTitle(body string) string {
 // report-uri names the app ("BardChatUi"). The title still counts if it
 // happens to be in the part that was read.
 func classifyGemini(status int, u *url.URL, location, csp, body string) (bool, string) {
+	kind, why := classifyGeminiKind(status, u, location, csp, body)
+	return kind == "ok", why
+}
+
+// classifyGeminiKind judges what Google answered: "ok", "geo" (this country
+// is not offered Gemini: another region is needed) or "blocked" (this IP is
+// refused: a new IP may help), with the reason.
+func classifyGeminiKind(status int, u *url.URL, location, csp, body string) (string, string) {
 	title := htmlTitle(body)
 	suffix := ""
 	if title != "" {
@@ -493,39 +503,46 @@ func classifyGemini(status int, u *url.URL, location, csp, body string) (bool, s
 	if status >= 300 && status < 400 {
 		loc, err := u.Parse(location)
 		if err != nil || location == "" {
-			return false, fmt.Sprintf("HTTP %d redirect with no usable address", status)
+			return "blocked", fmt.Sprintf("HTTP %d redirect with no usable address", status)
 		}
 		host := strings.ToLower(loc.Hostname())
 		switch {
+		case host == "gemini.google.com" && (loc.Fragment == "available-regions" || strings.HasSuffix(loc.Path, "/available-regions")):
+			return "geo", "Google redirected to its list of countries where Gemini is offered"
 		case strings.HasPrefix(loc.Path, "/sorry"):
-			return false, "Google is asking for a CAPTCHA (unusual traffic from this IP)"
+			return "blocked", "Google is asking for a CAPTCHA (unusual traffic from this IP)"
 		case strings.HasPrefix(host, "consent."):
-			return true, "Google served its consent page"
+			return "ok", "Google served its consent page"
 		}
-		return false, fmt.Sprintf("redirected to %s%s (HTTP %d)", host, loc.Path, status)
+		return "blocked", fmt.Sprintf("redirected to %s%s (HTTP %d)", host, loc.Path, status)
 	}
 	if strings.HasPrefix(u.Path, "/sorry") {
-		return false, "Google is asking for a CAPTCHA (unusual traffic from this IP)"
+		return "blocked", "Google is asking for a CAPTCHA (unusual traffic from this IP)"
 	}
 	if status == 429 {
-		return false, "HTTP 429: too many requests / unusual traffic" + suffix
+		return "blocked", "HTTP 429: too many requests / unusual traffic" + suffix
 	}
-	if status >= 400 {
-		return false, fmt.Sprintf("HTTP %d%s", status, suffix)
-	}
-	lower := strings.ToLower(body)
+	lower := strings.ToLower(strings.ReplaceAll(body, "\u2019", "'"))
 	for _, p := range geminiBlockPhrases {
 		if strings.Contains(lower, p) {
-			return false, "page says \"" + p + "\"" + suffix
+			return "blocked", fmt.Sprintf("page says %q%s", p, suffix)
 		}
+	}
+	if status == 200 || status == 403 {
+		if phrase := geminiGeoPhrase.FindString(lower); phrase != "" {
+			return "geo", fmt.Sprintf("page says %q%s", phrase, suffix)
+		}
+	}
+	if status >= 400 {
+		return "blocked", fmt.Sprintf("HTTP %d%s", status, suffix)
 	}
 	isGemini := strings.Contains(strings.ToLower(title), "gemini") ||
 		strings.Contains(lower, `og:site_name" content="gemini"`) ||
 		strings.Contains(csp, "BardChatUi")
 	if !isGemini {
-		return false, "unexpected page" + suffix
+		return "blocked", "unexpected page" + suffix
 	}
-	return true, ""
+	return "ok", ""
 }
 
 // probeGoogle is the dashboard's "Google" test: OK means the request got an
@@ -539,6 +556,9 @@ func probeGoogle(endpoint proxyEndpoint) probeResult {
 	r := probeResult{OK: true, LatencyMs: g.LatencyMs, Detail: g.Reason, Google: "blocked"}
 	if g.OK {
 		r.Google = "ok"
+	} else if g.Kind == "geo" {
+		r.Google = "geo"
+		r.Detail = "Gemini is unavailable in this region: " + g.Reason
 	}
 	return r
 }

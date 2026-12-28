@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,8 +23,7 @@ import (
 // no restart and old http:// bookmarks keep working (they're redirected to
 // https while SSL is on).
 //
-// The certificate and key come from files the user names -- either typed in
-// or read from the 3x-ui panel's settings. The panel runs unprivileged and
+// Operators enter the certificate and key paths. The panel runs unprivileged and
 // such files are usually root-only, so a fixed root-owned script
 // (install-cert.sh, run through sudo) validates them and copies them into
 // sslDir, where the panel loads them. They're re-copied every 12 hours so a
@@ -184,6 +182,18 @@ type peekConn struct {
 
 func (c *peekConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
+// Match the HTTP server's bounded accept backoff. Resource pressure
+// can clear without closing either HTTP or TLS.
+func acceptMixed(ln net.Listener) (net.Conn, error) {
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		c, err := ln.Accept()
+		if ne, ok := err.(net.Error); !ok || !ne.Temporary() {
+			return c, err
+		}
+		time.Sleep(delay)
+	}
+}
+
 // serveMixed listens on addr and hands TLS connections to tlsSrv and the rest
 // to plainSrv. It blocks until the listener fails.
 func serveMixed(addr string, plainSrv, tlsSrv *http.Server) error {
@@ -191,13 +201,15 @@ func serveMixed(addr string, plainSrv, tlsSrv *http.Server) error {
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	plainL, tlsL := newChanListener(ln.Addr()), newChanListener(ln.Addr())
 	go tlsSrv.Serve(tls.NewListener(tlsL, &tls.Config{GetCertificate: getCertificate, MinVersion: tls.VersionTLS12}))
 	go func() {
+		defer plainL.Close()
+		defer tlsL.Close()
 		for {
-			c, err := ln.Accept()
+			c, err := acceptMixed(ln)
 			if err != nil {
-				plainL.Close()
 				return
 			}
 			go func() {
@@ -234,29 +246,6 @@ func redirectWhenSSL(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
-}
-
-// ---- reading the paths from 3x-ui ----
-
-func xuiCertPaths(s *xuiSettings) (cert, key string, err error) {
-	if s.URL == "" || s.Token == "" {
-		return "", "", fmt.Errorf("set up the 3x-ui connection first (the 3x-ui section above)")
-	}
-	obj, err := xuiCall(s, "/panel/api/setting/all", url.Values{})
-	if err != nil {
-		return "", "", err
-	}
-	var v struct {
-		WebCertFile string `json:"webCertFile"`
-		WebKeyFile  string `json:"webKeyFile"`
-	}
-	if err := json.Unmarshal(unquoteJSON(obj), &v); err != nil {
-		return "", "", fmt.Errorf("unexpected answer from 3x-ui")
-	}
-	if v.WebCertFile == "" || v.WebKeyFile == "" {
-		return "", "", fmt.Errorf("3x-ui has no certificate configured (Settings → Panel → certificate paths)")
-	}
-	return v.WebCertFile, v.WebKeyFile, nil
 }
 
 // ---- handlers ----
@@ -321,28 +310,4 @@ func (a *app) handleSSL(w http.ResponseWriter, r *http.Request) {
 		data["SSLSaved"] = true
 	}
 	tmpl.ExecuteTemplate(w, "settings.html", withLang(r, data))
-}
-
-func (a *app) handleSSLFromXUI(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.NotFound(w, r)
-		return
-	}
-	xs := loadXUI()
-	before := xs.URL
-	cert, key, err := xuiCertPaths(&xs)
-	if xs.URL != before { // 3x-ui redirected to https: keep the working address
-		xuiMu.Lock()
-		cur := loadXUI()
-		cur.URL = xs.URL
-		saveXUI(cur)
-		xuiMu.Unlock()
-	}
-	res := map[string]any{"ok": err == nil}
-	if err != nil {
-		res["error"] = err.Error()
-	} else {
-		res["cert"], res["key"] = cert, key
-	}
-	writeJSON(w, res)
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -287,36 +286,11 @@ func observe(ctx context.Context, addr string, geo bool) warpState {
 	proxy := &url.URL{Scheme: "socks5", Host: addr}
 	tr := &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}
 	client := http.Client{Transport: tr, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var observed warpState
 	if geo {
-		req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.cloudflare.com/cdn-cgi/trace", nil)
-		if res, err := client.Do(req); err == nil {
-			b, e := io.ReadAll(io.LimitReader(res.Body, 8192))
-			res.Body.Close()
-			if e == nil && res.StatusCode == 200 {
-				var loc, warp, ip string
-				for _, line := range strings.Split(string(b), "\n") {
-					k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
-					switch k {
-					case "ip":
-						if net.ParseIP(v) != nil {
-							ip = v
-						}
-					case "loc":
-						loc = v
-					case "warp":
-						warp = v
-					}
-				}
-				if warp == "off" {
-					return warpState{off: true, country: loc, ip: ip}
-				}
-				if warp == "on" || warp == "plus" {
-					if !validRegionCode(loc) {
-						loc = ""
-					}
-					return warpState{up: true, verified: true, country: loc, ip: ip}
-				}
-			}
+		observed = exitState(ctx, &client)
+		if observed.off || observed.verified {
+			return observed
 		}
 	}
 	client.Timeout = 1500 * time.Millisecond
@@ -324,7 +298,8 @@ func observe(ctx context.Context, addr string, geo bool) warpState {
 		req, _ := http.NewRequestWithContext(ctx, "HEAD", "https://"+host+"/", nil)
 		if res, err := client.Do(req); err == nil {
 			res.Body.Close()
-			return warpState{up: true}
+			observed.up = true
+			return observed
 		}
 	}
 	return warpState{}

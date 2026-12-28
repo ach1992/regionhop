@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -88,14 +87,13 @@ func coreVersion() string {
 }
 
 type app struct {
-	mu                sync.Mutex
-	smartSchedule     map[string]smartDue
-	smartActive       map[string]*smartOperation
-	sessions          *sessionStore
-	adminHash         string
-	creds             psiphonCreds
-	locationStore     *locationManager
-	onLocationChanged func()
+	mu            sync.Mutex
+	smartSchedule map[string]smartDue
+	smartActive   map[string]*smartOperation
+	sessions      *sessionStore
+	adminHash     string
+	creds         psiphonCreds
+	locationStore *locationManager
 }
 
 func main() {
@@ -153,10 +151,9 @@ func main() {
 	}
 
 	a := &app{
-		sessions:          newSessionStore([]byte(secretHex)),
-		adminHash:         adminHash,
-		creds:             credsFromEnv(),
-		onLocationChanged: xuiSyncAsync,
+		sessions:  newSessionStore([]byte(secretHex)),
+		adminHash: adminHash,
+		creds:     credsFromEnv(),
 	}
 
 	if err := a.startLocationControl(os.Getenv("REGIONHOP_CONTROL_SOCKET")); err != nil {
@@ -167,7 +164,6 @@ func main() {
 	ensureNoEstablishTimeout(configsDir)
 	startSSL()
 	a.startTelegram()
-	xuiSyncAsync()
 
 	// Everything is served under basePath (e.g. "/x7k9m2p4") when
 	// PANEL_PATH_PREFIX is set: a request to the bare "/" or "/login" then
@@ -191,10 +187,6 @@ func main() {
 	mux.HandleFunc(basePath+"/settings/upstream/test", a.requireAuth(a.handleUpstreamTest))
 	mux.HandleFunc(basePath+"/settings/telegram", a.requireAuth(a.handleTelegram))
 	mux.HandleFunc(basePath+"/settings/ssl", a.requireAuth(a.handleSSL))
-	mux.HandleFunc(basePath+"/settings/ssl/from-xui", a.requireAuth(a.handleSSLFromXUI))
-	mux.HandleFunc(basePath+"/settings/xui", a.requireAuth(a.handleXUI))
-	mux.HandleFunc(basePath+"/settings/xui/test", a.requireAuth(a.handleXUITest))
-	mux.HandleFunc(basePath+"/settings/xui/sync", a.requireAuth(a.handleXUISync))
 	mux.HandleFunc(basePath+"/settings/autorestart", a.requireAuth(a.handleAutoRestart))
 	mux.HandleFunc(basePath+"/backup/export", a.requireAuth(a.handleBackupExport))
 	mux.HandleFunc(basePath+"/backup/import", a.requireAuth(a.handleBackupImport))
@@ -343,31 +335,66 @@ type row struct {
 // always fresh.
 const rowsTTL = 3 * time.Second
 
-var (
-	rowsMu  sync.Mutex
-	rowsVal []row
-	rowsAt  time.Time
-	rowsGen atomic.Int64
-)
-
-func invalidateRows() { rowsGen.Add(1) }
-
-func (a *app) buildRows() ([]row, error) {
-	rowsMu.Lock()
-	defer rowsMu.Unlock()
-	gen := rowsGen.Load()
-	if rowsVal != nil && gen == rowsGenSeen && time.Since(rowsAt) < rowsTTL {
-		return rowsVal, nil
-	}
-	rows, err := a.computeRows()
-	if err != nil {
-		return nil, err
-	}
-	rowsVal, rowsAt, rowsGenSeen = rows, time.Now(), gen
-	return rows, nil
+type rowSnapshot struct {
+	done chan struct{}
+	rows []row
+	err  error
+	at   time.Time
 }
 
-var rowsGenSeen int64
+type rowCache struct {
+	mu              sync.Mutex
+	latest, pending *rowSnapshot
+}
+
+var dashboardRows rowCache
+
+func (c *rowCache) invalidate() {
+	c.mu.Lock()
+	c.latest, c.pending = nil, nil
+	c.mu.Unlock()
+}
+
+func invalidateRows() { dashboardRows.invalidate() }
+
+// Never hold the cache lock across registry, systemd or journal calls.
+// A page can render a recent snapshot during a refresh. Polls and management
+// requests wait for the shared result. A mutation detaches any in-flight
+// read, so it cannot restore stale rows after invalidation.
+func (c *rowCache) get(compute func() ([]row, error), page bool) ([]row, error) {
+	c.mu.Lock()
+	previous := c.latest
+	if previous != nil && time.Since(previous.at) < rowsTTL {
+		c.mu.Unlock()
+		return previous.rows, nil
+	}
+	next := c.pending
+	if next == nil {
+		next = &rowSnapshot{done: make(chan struct{})}
+		c.pending = next
+		go func() {
+			next.rows, next.err = compute()
+			next.at = time.Now()
+			c.mu.Lock()
+			if c.pending == next {
+				if next.err == nil {
+					c.latest = next
+				}
+				c.pending = nil
+			}
+			close(next.done)
+			c.mu.Unlock()
+		}()
+	}
+	c.mu.Unlock()
+	if page && previous != nil && time.Since(previous.at) < 3*rowsTTL {
+		return previous.rows, nil
+	}
+	<-next.done
+	return next.rows, next.err
+}
+
+func (a *app) buildRows() ([]row, error) { return dashboardRows.get(a.computeRows, false) }
 
 func (a *app) computeRows() ([]row, error) {
 	list, err := loadRegistry(registryPath)
@@ -437,7 +464,7 @@ func (a *app) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// is replaced atomically) and slow per-location status lookups, and
 	// holding the global lock across them made add/remove/settings queue
 	// behind every page load and status poll.
-	rows, err := a.buildRows()
+	rows, err := dashboardRows.get(a.computeRows, true)
 	if err != nil {
 		http.Error(w, "failed to load tunnels: "+err.Error(), 500)
 		return
@@ -595,7 +622,6 @@ func credsTemplateData(c psiphonCreds, saved bool, errMsg string) map[string]any
 		"Upstream":      loadUpstream(),
 		"UpstreamState": upstreamServiceState(),
 		"XrayAvailable": xrayErr == nil,
-		"XUI":           xuiTemplateData(),
 		"SSL":           sslTemplateData(),
 		"TG":            telegramTemplateData(),
 	}

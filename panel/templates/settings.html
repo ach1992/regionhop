@@ -28,7 +28,6 @@
       <nav class="settings-nav" id="settings-nav" aria-label="{{t .Lang "settings.title"}}">
         <a href="#psiphon">{{t .Lang "creds.title"}}</a>
         <a href="#upstream">{{t .Lang "upstream.title"}}</a>
-        <a href="#xui">{{t .Lang "xui.title"}}</a>
         <a href="#ssl">{{t .Lang "ssl.title"}}</a>
         <a href="#telegram">{{t .Lang "tg.title"}}</a>
         <a href="#autorestart">{{t .Lang "autorestart.title"}}</a>
@@ -118,39 +117,6 @@
           </form>
         </details>
 
-        <!-- ───────── 3x-ui ───────── -->
-        <details class="set-card" id="xui" {{if or .XUISaved .XUIError}}open data-feedback{{end}}>
-          <summary class="set-head">
-            <span class="set-heading">{{t .Lang "xui.title"}}</span>
-            <span class="set-description">{{t .Lang "xui.desc"}}</span>
-          </summary>
-          <form method="post" action="{{url "/settings/xui"}}" id="xui-form">
-            <div class="set-body">
-              {{if .XUISaved}}<div class="alert alert-success" role="status">{{t .Lang "xui.saved"}}</div>{{end}}
-              {{if .XUIError}}<div class="alert alert-error" role="alert">{{.XUIError}}</div>{{end}}
-              <label class="check"><input type="checkbox" name="xui_enabled" value="1" {{if .XUI.Enabled}}checked{{end}}> {{t .Lang "xui.enable"}}</label>
-              <div class="field">
-                <label for="xui-url">{{t .Lang "xui.url"}}</label>
-                <input type="text" id="xui-url" dir="ltr" name="xui_url" autocomplete="off" spellcheck="false" value="{{.XUI.URL}}" placeholder="http://127.0.0.1:2053/yourpath">
-              </div>
-              <div class="field">
-                <label for="xui-token">{{t .Lang "xui.token"}}</label>
-                <input type="password" id="xui-token" dir="ltr" name="xui_token" autocomplete="new-password" spellcheck="false" placeholder="{{if .XUI.HasToken}}{{t .Lang "xui.token.saved"}}{{else}}{{t .Lang "xui.token.hint"}}{{end}}">
-              </div>
-              <p class="hint">{{t .Lang "xui.note"}}</p>
-              <p class="hint"><strong>{{t .Lang "xui.local"}}</strong></p>
-              {{if .XUI.LastSync}}<p class="hint">{{t .Lang "xui.last"}}: {{.XUI.LastSync}}{{if .XUI.LastError}} — {{.XUI.LastError}}{{end}}</p>{{end}}
-              <div class="test-result" id="xui-result" role="status" aria-live="polite"></div>
-            </div>
-            <footer class="set-foot">
-              <span class="spacer"></span>
-              <button type="button" class="btn-ghost" id="xui-test-btn">{{t .Lang "xui.test"}}</button>
-              <button type="button" class="btn-ghost" id="xui-sync-btn">{{t .Lang "xui.sync"}}</button>
-              <button type="submit">{{t .Lang "xui.submit"}}</button>
-            </footer>
-          </form>
-        </details>
-
         <!-- ───────── SSL ───────── -->
         <details class="set-card" id="ssl" {{if or .SSLSaved .SSLError}}open data-feedback{{end}}>
           <summary class="set-head">
@@ -172,11 +138,9 @@
               </div>
               <p class="hint">{{t .Lang "ssl.note"}}</p>
               {{if .SSL.HasCert}}<p class="hint">{{t .Lang "ssl.installed"}}: <span dir="ltr">{{.SSL.Subject}}{{if .SSL.Expires}} · {{.SSL.Expires}}{{end}}</span>{{if .SSL.LastError}} — {{.SSL.LastError}}{{end}}</p>{{end}}
-              <div class="test-result" id="ssl-result" role="status" aria-live="polite"></div>
             </div>
             <footer class="set-foot">
               <span class="spacer"></span>
-              <button type="button" class="btn-ghost" id="ssl-xui-btn">{{t .Lang "ssl.fromxui"}}</button>
               <button type="submit">{{t .Lang "ssl.submit"}}</button>
             </footer>
           </form>
@@ -335,12 +299,11 @@
 
   // One result slot per settings section. A draft-dependent result belongs
   // to the submitted form, not to whatever the operator is editing later.
-  // Saved-settings operations (3x-ui Sync) do not depend on the draft.
   function settingsRequests(form, out) {
     var latest = null;
     function snapshot() { return new URLSearchParams(new FormData(form)).toString(); }
     function invalidateDraft() {
-      if (latest && latest.draftBound) {
+      if (latest) {
         latest = null;
         out.textContent = "";
         out.className = "test-result";
@@ -350,13 +313,13 @@
     form.addEventListener("change", invalidateDraft);
     return function run(btn, path, options) {
       if (btn.disabled) return;
-      var request = {draftBound: options.draftBound};
-      var draft = request.draftBound ? snapshot() : null;
+      var request = {};
+      var draft = snapshot();
       latest = request;
       function current() {
         if (latest !== request) return false;
         // Also catch autofill or script-driven changes without an input event.
-        if (request.draftBound && snapshot() !== draft) {
+        if (snapshot() !== draft) {
           invalidateDraft();
           return false;
         }
@@ -404,7 +367,6 @@
       if (btn.disabled) return;
       busy = true;
       run(btn, {{url "/settings/upstream/test"}}, {
-        draftBound: true,
         body: new URLSearchParams(new FormData(form)),
         working: {{t .Lang "upstream.testing"}},
         success: function (res) {
@@ -418,51 +380,8 @@
     });
   })();
 
-  // 3x-ui: Test reads the current draft; Sync acts on saved configuration.
-  (function () {
-    var form = $("xui-form"), tb = $("xui-test-btn"), sb = $("xui-sync-btn");
-    var run = settingsRequests(form, $("xui-result"));
-    function failure(res) { return res.error || {{t .Lang "xui.fail"}}; }
-    tb.addEventListener("click", function () {
-      run(tb, {{url "/settings/xui/test"}}, {
-        draftBound: true,
-        body: new URLSearchParams(new FormData(form)),
-        working: {{t .Lang "xui.working"}},
-        failure: failure,
-        success: function (res) {
-          if (res.url) $("xui-url").value = res.url;
-          return {{t .Lang "xui.ok"}};
-        }
-      });
-    });
-    sb.addEventListener("click", function () {
-      run(sb, {{url "/settings/xui/sync"}}, {
-        draftBound: false,
-        working: {{t .Lang "xui.working"}},
-        failure: failure,
-        success: function (res) { return res.changed ? {{t .Lang "xui.synced"}} : {{t .Lang "xui.nochange"}}; }
-      });
-    });
-  })();
-
-  // SSL: discovery may fill both paths, but never replace a newer draft.
-  (function () {
-    var btn = $("ssl-xui-btn"), link = $("ssl-link");
-    var run = settingsRequests($("ssl-form"), $("ssl-result"));
-    if (link) { link.href = "https://" + location.host + location.pathname; }
-    btn.addEventListener("click", function () {
-      run(btn, {{url "/settings/ssl/from-xui"}}, {
-        draftBound: true,
-        working: {{t .Lang "ssl.working"}},
-        failure: function (res) { return res.error || "?"; },
-        success: function (res) {
-          $("ssl-cert").value = res.cert;
-          $("ssl-key").value = res.key;
-          return {{t .Lang "ssl.filled"}};
-        }
-      });
-    });
-  })();
+  var sslLink = $("ssl-link");
+  if (sslLink) sslLink.href = "https://" + location.host + location.pathname;
 
   // Auto restart: the location list only matters for "selected".
   (function () {
