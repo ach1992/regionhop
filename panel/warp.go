@@ -263,7 +263,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 		case <-p.done:
 			return nil, errors.New("WARP engine exited during handoff")
 		case <-time.After(350 * time.Millisecond):
-			if state := observe(ctx, p.addr, true); state.verified {
+			if state := verifyHandoff(ctx, p.addr); state.verified {
 				if p.pinListener(ctx) {
 					if refreshed, e := os.ReadFile(key); e == nil && len(refreshed) > 0 && !bytes.Equal(refreshed, data) {
 						if e = writePrivateFile(o.identity, refreshed); e != nil {

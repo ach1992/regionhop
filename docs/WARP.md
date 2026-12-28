@@ -39,7 +39,7 @@ First WARP use registers a MASQUE device with Cloudflare. Its private identity i
 
 Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.
 
-Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
+Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. During handoff the worker uses a new probe before and after releasing the helper. Each trace can take up to six seconds within the existing setup deadline. Routine country checks keep their two-second per-source timeout. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
 
 ## Applying worker updates
 
