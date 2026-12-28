@@ -694,10 +694,8 @@ func (a *app) showDetail(c *tgCtx, name, note string) {
 func (a *app) showRegionPicker(c *tgCtx) {
 	type reg struct{ code, label string }
 	var regs []reg
-	for code, label := range regionCodes {
-		if code != "" {
-			regs = append(regs, reg{code, label})
-		}
+	for _, code := range telegramRegionCodes {
+		regs = append(regs, reg{code, countryNames[code]})
 	}
 	sort.Slice(regs, func(i, j int) bool { return regs[i].label < regs[j].label })
 	kb := [][]tgBtn{{{"🌍 Any (Psiphon chooses)", "ar:ANY"}}}
@@ -800,16 +798,11 @@ func (a *app) doRestartAll(c *tgCtx) {
 }
 
 func tgRegions() string {
-	var codes []string
-	for code := range regionCodes {
-		if code != "" {
-			codes = append(codes, code)
-		}
-	}
+	codes := append([]string(nil), telegramRegionCodes...)
 	sort.Strings(codes)
 	parts := make([]string, len(codes))
 	for i, code := range codes {
-		parts[i] = tgFlag(code) + " <code>" + code + "</code> " + regionCodes[code]
+		parts[i] = tgFlag(code) + " <code>" + code + "</code> " + countryNames[code]
 	}
 	return "🗺 <b>Region codes</b> (or <code>ANY</code>)\n" + strings.Join(parts, "\n")
 }

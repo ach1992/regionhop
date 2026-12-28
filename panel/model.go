@@ -52,39 +52,8 @@ func validName(name string) bool {
 	return namePattern.MatchString(name)
 }
 
-// regionCodes are common choices, not a provider capability allowlist.
-var regionCodes = map[string]string{
-	"":   "Any (no preference)",
-	"AT": "Austria",
-	"BE": "Belgium",
-	"BG": "Bulgaria",
-	"CH": "Switzerland",
-	"CZ": "Czechia",
-	"DE": "Germany",
-	"DK": "Denmark",
-	"EE": "Estonia",
-	"FI": "Finland",
-	"FR": "France",
-	"GB": "United Kingdom",
-	"IT": "Italy",
-	"LT": "Lithuania",
-	"NL": "Netherlands",
-	"NO": "Norway",
-	"PL": "Poland",
-	"RO": "Romania",
-	"RS": "Serbia",
-	"SE": "Sweden",
-	"ES": "Spain",
-	"IE": "Ireland",
-	"IN": "India",
-	"ID": "Indonesia",
-	"JP": "Japan",
-	"SG": "Singapore",
-	"CA": "Canada",
-	"US": "United States",
-	"BR": "Brazil",
-	"AU": "Australia",
-}
+// Keep Telegram shortcuts compact.
+var telegramRegionCodes = []string{"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "EE", "FI", "FR", "GB", "IT", "LT", "NL", "NO", "PL", "RO", "RS", "SE", "ES", "IE", "IN", "ID", "JP", "SG", "CA", "US", "BR", "AU"}
 
 // portAvailable reports whether nothing on this machine is listening on the
 // TCP port right now. Other processes can hold unregistered ports.

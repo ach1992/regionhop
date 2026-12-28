@@ -512,23 +512,18 @@ func (a *app) handleTunnelsStatus(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(rows)
 }
 
-// exitRegionLabel formats a connected server's region code for display —
-// unlike regionLabel (which is for the Any/preference dropdown), an unknown
-// code here is shown as-is rather than falling back to "Any", since Psiphon
-// can connect through more regions than are in our curated egress-region
-// dropdown list.
 func exitRegionLabel(code string) string {
 	if code == "" {
 		return ""
 	}
-	if l, ok := regionCodes[code]; ok {
+	if l, ok := countryNames[code]; ok {
 		return code + " - " + l
 	}
 	return code
 }
 
 func regionLabel(code string) string {
-	if l, ok := regionCodes[code]; ok && code != "" {
+	if l, ok := countryNames[code]; ok && code != "" {
 		return code + " - " + l
 	}
 	if code != "" {

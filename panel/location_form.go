@@ -75,14 +75,15 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 			f.SmartIntervalValue = strconv.FormatInt(f.Smart.IntervalMinutes, 10)
 		}
 	}
-	if _, ok := regionCodes[t.Region]; !ok {
+	if _, ok := countryNames[t.Region]; !ok && t.Region != "" {
 		f.Region = "custom"
 		f.CustomRegion = t.Region
 	}
-	for code, label := range regionCodes {
-		f.Regions = append(f.Regions, regionOpt{Code: code, Label: label})
+	for code, label := range countryNames {
+		f.Regions = append(f.Regions, regionOpt{Code: code, Label: label + " (" + code + ")"})
 	}
 	sort.Slice(f.Regions, func(i, j int) bool { return f.Regions[i].Label < f.Regions[j].Label })
+	f.Regions = append([]regionOpt{{Label: "Any (no preference)"}}, f.Regions...)
 	switch t.ListenInterface {
 	case "":
 		f.InterfaceMode = "auto"
