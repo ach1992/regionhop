@@ -17,6 +17,7 @@ import (
 type warpFront struct {
 	location Tunnel
 	active   atomic.Pointer[warpProcess]
+	stalled  chan *warpProcess
 }
 
 func (f *warpFront) allowed(remote, local netip.Addr) bool {
@@ -96,16 +97,17 @@ func (f *warpFront) handle(c *net.TCPConn) {
 	if p == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	b, err := p.dial(ctx)
+	b, err := p.connectLocal(context.Background())
 	if err != nil {
+		// Coalesce concurrent failures. A stale generation cannot trigger a restart.
+		select {
+		case f.stalled <- p:
+		default:
+		}
 		return
 	}
 	defer b.Close()
-	if negotiateSocks(ctx, b, proxyEndpoint{}) != nil {
-		return
-	}
+	b.SetDeadline(time.Now().Add(10 * time.Second))
 	h := readN(c, 4)
 	if h == nil || h[0] != 5 || h[2] != 0 {
 		return
@@ -273,4 +275,20 @@ func validDatagram(b []byte) bool {
 		return false
 	}
 	return len(b) >= n && binary.BigEndian.Uint16(b[n-2:n]) != 0
+}
+
+// The anonymous method negotiation runs entirely on loopback. No WAN
+// request or geographic lookup is involved in detecting a stuck worker.
+func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error) {
+	ctx, cancel := context.WithTimeout(parent, 750*time.Millisecond)
+	defer cancel()
+	b, err := p.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = negotiateSocks(ctx, b, proxyEndpoint{}); err != nil {
+		b.Close()
+		return nil, err
+	}
+	return b, nil
 }

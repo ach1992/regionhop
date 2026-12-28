@@ -160,3 +160,28 @@ func TestWarpFront(t *testing.T) {
 		}
 	}
 }
+
+func TestWarpStalledWorker(t *testing.T) {
+	if _, err := exec.LookPath("ss"); err != nil {
+		t.Skip("Linux ss required")
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	self, _ := os.FindProcess(os.Getpid())
+	p := &warpProcess{cmd: &exec.Cmd{Process: self}, addr: l.Addr().String(), done: make(chan struct{})}
+	if !p.pinListener(context.Background()) {
+		t.Fatal("listener pin")
+	}
+	// TCP connects, but a frozen engine never completes method selection.
+	start := time.Now()
+	if c, e := p.connectLocal(context.Background()); e == nil {
+		c.Close()
+		t.Fatal("accepted stalled worker")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("local negotiation waited for WAN timeout")
+	}
+}

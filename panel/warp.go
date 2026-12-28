@@ -324,7 +324,7 @@ func runWarp(path, identity, core string) error {
 	defer l.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
-	front := &warpFront{location: o.location}
+	front := &warpFront{location: o.location, stalled: make(chan *warpProcess, 1)}
 	go func() {
 		for {
 			c, e := l.Accept()
@@ -377,12 +377,27 @@ func (f *warpFront) manage(ctx context.Context, start func(context.Context) (*wa
 	for ctx.Err() == nil {
 		p := f.active.Load()
 		var done <-chan struct{}
+		stalled := false
 		if p != nil {
 			done = p.done
 		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case failed := <-f.stalled:
+			if failed != p || p == nil {
+				delay = 0
+				continue
+			}
+			// Confirm with a fresh socket. Leave the current path in place while
+			// building a replacement, even if the failure was transient.
+			if c, err := p.connectLocal(ctx); err == nil {
+				c.Close()
+				delay = 0
+				continue
+			}
+			health.misses = 2
+			stalled = true
 		case <-done:
 			f.active.Store(nil)
 			p.stop()
@@ -401,7 +416,7 @@ func (f *warpFront) manage(ctx context.Context, start func(context.Context) (*wa
 			geo := !now.Before(nextGeo)
 			if !p.ownsListener() {
 				state.off = true
-			} else {
+			} else if !stalled {
 				state = observe(ctx, p.addr, geo)
 			}
 			if state.off {
@@ -412,7 +427,7 @@ func (f *warpFront) manage(ctx context.Context, start func(context.Context) (*wa
 				delay = time.Millisecond
 				continue
 			}
-			if geo {
+			if geo && !stalled {
 				if state.up {
 					warpNotice("ConnectedServerRegion", "serverRegion", state.country)
 					warpNotice("Tunnels", "count", 1)
