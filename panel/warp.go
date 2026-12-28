@@ -217,7 +217,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 		return nil, errors.New("missing or insecure WARP identity")
 	}
 	args := []string{}
-	if o.location.Region != "" {
+	if o.location.usesBootstrap() {
 		via, release, err := acquire(ctx)
 		if err != nil {
 			return nil, err

@@ -27,6 +27,7 @@
     <div class="settings-layout">
       <nav class="settings-nav" id="settings-nav" aria-label="{{t .Lang "settings.title"}}">
         <a href="#psiphon">{{t .Lang "creds.title"}}</a>
+        <a href="#groups">{{t .Lang "boot.groups"}}</a>
         <a href="#upstream">{{t .Lang "upstream.title"}}</a>
         <a href="#ssl">{{t .Lang "ssl.title"}}</a>
         <a href="#telegram">{{t .Lang "tg.title"}}</a>
@@ -78,6 +79,29 @@
           </form>
         </details>
 
+        <details class="set-card" id="groups" {{if or .GroupSaved .GroupError}}open data-feedback{{end}}>
+          <summary class="set-head"><span class="set-heading">{{t .Lang "boot.groups"}}</span>
+          <span class="set-description">{{t .Lang "boot.help"}}</span></summary>
+          <div class="set-body">
+            {{if .GroupError}}<div class="alert alert-error" role="alert">{{.GroupError}}</div>{{end}}
+            {{if .GroupSaved}}<div class="alert alert-success" role="status">{{t .Lang "boot.saved"}}</div>{{end}}
+            {{range $name,$g:=.Groups}}
+            <form method="post" action="{{url "/settings/groups"}}">
+              <input type="hidden" name="group" value="{{$name}}"><strong>{{$name}}</strong>
+              <label class="field">{{t $.Lang "boot.limit"}}<input name="limit" type="number" min="1" required value="{{$g.Limit}}"></label>
+              <label class="field">{{t $.Lang "boot.gap"}}<input name="gap" type="number" min="0" required value="{{$g.Gap}}"></label>
+              <button name="action" value="update">{{t $.Lang "boot.save"}}</button>
+              <button class="btn-ghost" name="action" value="delete">{{t $.Lang "boot.delete"}}</button>
+            </form>
+            {{end}}
+            <form method="post" action="{{url "/settings/groups"}}">
+              <label class="field">{{t .Lang "boot.group"}}<input name="group" required maxlength="64" placeholder="Personal"></label>
+              <label class="field">{{t .Lang "boot.limit"}}<input name="limit" type="number" min="1" required value="1"></label>
+              <label class="field">{{t .Lang "boot.gap"}}<input name="gap" type="number" min="0" required value="15"></label>
+              <button name="action" value="create">{{t .Lang "boot.save"}}</button>
+            </form>
+          </div>
+        </details>
         <!-- ───────── Upstream ───────── -->
         <details class="set-card" id="upstream" {{if or .UpstreamSaved .UpstreamError}}open data-feedback{{end}}>
           <summary class="set-head">

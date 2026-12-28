@@ -5,11 +5,20 @@
 In **Add location** or **Edit**, choose the output engine. Psiphon is the default for existing and new locations. WARP keeps the same Location ID, credentials, allowed addresses, and proxy ports. Use SOCKS5 (including UDP), HTTP forward/CONNECT or both. A switch can interrupt existing connections. If activation fails during a switch on a running location, the panel restores the previous configuration. Stopped locations are checked on startup.
 
 - **Psiphon** carries customer traffic as before. Native Smart, pool and SSH controls apply to this mode.
-- **WARP with a country** uses the existing Psiphon deployment as a temporary regional proxy for the handshake. Aether moves the H3 connection onto direct UDP to Cloudflare. RegionHop releases the helper and verifies WARP before serving. A successful migration does not guarantee an exit country.
-- **WARP with Any** connects without a regional helper. The host's default route stays unchanged.
+- **WARP with a country** uses the selected bootstrap (Psiphon by default) as a temporary regional proxy for the handshake. Aether moves the H3 connection onto direct UDP to Cloudflare. RegionHop releases the helper and verifies WARP before serving. A successful migration does not guarantee an exit country.
+- **WARP with Any** uses Direct when no custom method is selected. An explicit custom method also works without a country preference. The host's default route stays unchanged.
 - **Fallback to Psiphon** is off by default. Enabling it allows customer traffic through Psiphon during an outage. It requires a working Psiphon deployment. A verified fallback can bootstrap a replacement. The temporary provider interface is separate from the WARP engine.
 
 Select the dashboard WARP badge for the actual exit, IP, uptime, last check, recovery and error. A working WARP exit stays available during country correction. Unknown geography alone never forces a restart. Recovery can initially restore another WARP country when the requested one is unavailable. Avoid this mode if the exit must always match.
+
+## Temporary connections and groups
+
+1. Open **Settings → Connection groups**, name a group after the shared account, and set its concurrency and gap. For one session at a time use **1** and start with **15 seconds**. Adjust the interval to match the service. This is a local setting, not a provider guarantee.
+2. In **Add/Edit → WARP**, choose a country and a bootstrap method. Assign all configurations for the same account to the same group. Separate accounts can have independent queues. Without a group there is no shared limit. **Direct** selects **Any**.
+3. Paste a configuration or load a local file. For HTTP CONNECT and SOCKS5 use a URL such as `socks5://user:password@host:1080`. Percent-encode special characters. For Xray provide a proxy outbound, a config with a proxy outbound, or a supported share link. For WireGuard provide one Interface and one Peer with keys, addresses, AllowedIPs and an endpoint. The bundled Xray runs a temporary userspace tunnel. Host DNS, routes and interfaces are unchanged. Host hooks are unsupported.
+4. An empty configuration on edit retains the saved secret for the same method. The private registry, generated service configuration and backup contain the credentials. Protect them accordingly. CLI reads omit the credentials. CLI writes use `warp.bootstrap` (psiphon, direct, socks5, http, wireguard or xray), `warp.bootstrap_config` and `warp.group`.
+
+The queue is shared by tunnel processes on one server. Admission and completion both start a gap. A crashed helper owner releases its slot and the next worker restarts the gap. Disconnected locations take priority over country corrections, with FIFO within each class. Queueing does not use the handshake timeout. A new location can remain queued after save. A busy group during a running switch can cause the previous configuration to be restored. Group limits apply to setup only. A working WARP exit stays active during corrections. Optional Psiphon fallback is separate and can carry traffic. The panel checks the temporary country for custom regional setups, closes the helper after handoff and checks the independent WARP exit again. A VPN provider may retain its session after local teardown.
 
 ## Recovery defaults
 

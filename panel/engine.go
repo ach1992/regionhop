@@ -12,6 +12,7 @@ const warpEngine = "warp"
 func validWarpSeconds(v int) bool { return v > 0 && int64(v) <= int64((1<<63-1)/time.Second) }
 
 type WarpSettings struct {
+	Bootstrap
 	HealthSeconds int  `json:"health_seconds"`
 	RegionSeconds int  `json:"region_seconds"`
 	Confirmations int  `json:"confirmations"`
@@ -56,6 +57,28 @@ func (l *Tunnel) normalizeEngine(previous *Tunnel) error {
 		return fmt.Errorf("unknown output engine")
 	}
 	s := l.warpSettings()
+	if s.Method == "psiphon" {
+		s.Method = ""
+	}
+	if s.Group != "" && !groupName.MatchString(s.Group) {
+		return fmt.Errorf("invalid connection group")
+	}
+	if s.Method == "" || s.Method == "direct" {
+		s.Config = ""
+		if s.Method == "direct" {
+			s.Group = ""
+			if l.Engine == warpEngine && l.Region != "" {
+				return fmt.Errorf("Direct requires Any region")
+			}
+		}
+	} else {
+		if s.Config == "" && previous != nil && previous.warpSettings().Method == s.Method {
+			s.Config = previous.warpSettings().Config
+		}
+		if _, e := s.outbound(); e != nil {
+			return e
+		}
+	}
 	for _, v := range []int{s.HealthSeconds, s.RegionSeconds, s.RetrySeconds} {
 		if !validWarpSeconds(v) {
 			return fmt.Errorf("invalid WARP interval in seconds")
@@ -85,7 +108,7 @@ func (r *row) setWarp(d WarpDetails) {
 		r.Status, r.StatusClass = d.State, "connecting"
 	case "failed":
 		r.Status, r.StatusClass = "failed", "engine-failed"
-	case "starting":
+	case "starting", "queued":
 		r.Status, r.StatusClass = "connecting", "connecting"
 	}
 }
