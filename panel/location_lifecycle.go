@@ -100,6 +100,15 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 	if err != nil {
 		return 400, err
 	}
+	if group := input.warpSettings().Group; group != "" {
+		gs, e := loadGroups()
+		if e != nil {
+			return 500, e
+		}
+		if _, ok := gs[group]; !ok {
+			return 400, fmt.Errorf("unknown connection group")
+		}
+	}
 	for _, t := range list {
 		if t.Name == editID {
 			continue
@@ -324,8 +333,13 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			err = e
 		} else {
 			err = m.ready(effective)
-			if err == nil && m.verifySwitch != nil && ((previous == nil && input.Engine == warpEngine) || (previous != nil && previous.Engine != input.Engine)) {
+			if err == nil && m.verifySwitch != nil && verifyActivation(previous, input) {
 				err = m.verifySwitch(effective)
+				// A new location can wait behind an arbitrarily long group queue.
+				// A live edit must still verify its replacement or restore the old service.
+				if previous == nil && errors.Is(err, errQueued) {
+					err = nil
+				}
 			}
 		}
 	}
@@ -482,4 +496,11 @@ func (a *app) locationAction(id, action string) error {
 	}
 	invalidateRows()
 	return err
+}
+
+func verifyActivation(old *Tunnel, next Tunnel) bool {
+	if old == nil {
+		return next.Engine == warpEngine
+	}
+	return old.Engine != next.Engine || next.Engine == warpEngine && (old.Region != next.Region || old.warpSettings().Bootstrap != next.warpSettings().Bootstrap)
 }

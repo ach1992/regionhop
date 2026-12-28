@@ -183,6 +183,7 @@ func main() {
 	mux.HandleFunc(basePath+"/tunnels/add", a.requireAuth(a.handleAdd))
 	mux.HandleFunc(basePath+"/tunnels/", a.requireAuth(a.handleTunnelAction))
 	mux.HandleFunc(basePath+"/settings", a.requireAuth(a.handleSettings))
+	mux.HandleFunc(basePath+"/settings/groups", a.requireAuth(a.handleGroups))
 	mux.HandleFunc(basePath+"/settings/upstream", a.requireAuth(a.handleUpstream))
 	mux.HandleFunc(basePath+"/settings/upstream/test", a.requireAuth(a.handleUpstreamTest))
 	mux.HandleFunc(basePath+"/settings/telegram", a.requireAuth(a.handleTelegram))
@@ -619,6 +620,7 @@ func credsTemplateData(c psiphonCreds, saved bool, errMsg string) map[string]any
 		"ConfigJSON":    c.ConfigJSON,
 		"Saved":         saved,
 		"Error":         errMsg,
+		"Groups":        groupSettings(),
 		"Upstream":      loadUpstream(),
 		"UpstreamState": upstreamServiceState(),
 		"XrayAvailable": xrayErr == nil,

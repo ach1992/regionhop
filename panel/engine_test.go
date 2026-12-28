@@ -21,7 +21,7 @@ func TestEngineSelection(t *testing.T) {
 		t.Fatal("old record changed")
 	}
 	defaults := old.warpSettings()
-	if defaults != (WarpSettings{5, 60, 2, 60, false}) {
+	if defaults != (WarpSettings{HealthSeconds: 5, RegionSeconds: 60, Confirmations: 2, RetrySeconds: 60}) {
 		t.Fatal(defaults)
 	}
 	switched := old
@@ -88,7 +88,7 @@ func TestEngineForm(t *testing.T) {
 						t.Fatalf("missing %s in %s", part, lang.Code)
 					}
 				}
-			} else if err != nil || l.Engine != "warp" || l.Warp == nil || *l.Warp != (WarpSettings{7, 65, 3, 70, false}) || !l.httpEnabled() || !l.socksEnabled() {
+			} else if err != nil || l.Engine != "warp" || l.Warp == nil || *l.Warp != (WarpSettings{HealthSeconds: 7, RegionSeconds: 65, Confirmations: 3, RetrySeconds: 70}) || !l.httpEnabled() || !l.socksEnabled() {
 				t.Fatal(err, l)
 			}
 		}

@@ -102,6 +102,33 @@
   </fieldset>
   </div>
   <div class="location-band" data-when="warp">
+    <fieldset class="location-fieldset">
+      <legend>{{t $lang "boot.title"}}</legend>
+      <div class="field"><label for="bootstrap">{{t $lang "boot.method"}}</label>
+        <select id="bootstrap" name="bootstrap">
+          <option value="" {{if not $f.Method}}selected{{end}}>Psiphon</option>
+          <option value="direct" {{if eq $f.Method "direct"}}selected{{end}}>Direct</option>
+          <option value="wireguard" {{if eq $f.Method "wireguard"}}selected{{end}}>WireGuard</option>
+          <option value="socks5" {{if eq $f.Method "socks5"}}selected{{end}}>SOCKS5</option>
+          <option value="http" {{if eq $f.Method "http"}}selected{{end}}>HTTP</option>
+          <option value="xray" {{if eq $f.Method "xray"}}selected{{end}}>Xray</option>
+        </select>
+      </div>
+      <div class="field" data-when="bootconfig">
+        <label for="boot-config">{{t $lang "boot.config"}}</label>
+        <textarea id="boot-config" rows="4" dir="ltr" spellcheck="false" autocomplete="off" name="bootstrap_config"></textarea>
+        <input type="file" id="boot-file" accept=".conf,.json,.txt" aria-label="{{t $lang "boot.config"}}">
+        {{if $f.HasConfig}}<small>{{t $lang "boot.keep"}}</small>{{end}}
+      </div>
+      <div class="field" data-when="grouped">
+        <label for="boot-group">{{t $lang "boot.group"}}</label>
+        <select name="group" id="boot-group"><option value="">—</option>
+          {{range $name,$g:=$f.Groups}}<option value="{{$name}}" {{if eq $name $f.Group}}selected{{end}}>{{$name}} · {{$g.Limit}} / {{$g.Gap}}s</option>{{end}}
+          {{if and $f.Group (not (index $f.Groups $f.Group).Limit)}}<option selected value="{{$f.Group}}">{{$f.Group}} ⚠</option>{{end}}
+        </select>
+        <a href="{{url "/settings"}}#groups" target="_blank" rel="noopener">{{t $lang "boot.groups"}}</a>
+      </div>
+    </fieldset>
     <details class="more" {{if or $f.Fallback (and .Error (eq $f.Engine "warp"))}}open{{end}}>
       <summary>{{t $lang "engine.advanced"}}</summary>
       <div class="card-sub">{{t $lang "engine.recovery"}}</div>
@@ -169,13 +196,28 @@
 (function(){
   var form=document.currentScript.previousElementSibling;
   function selected(name){return form.querySelector('[name="'+name+'"]');}
+  var file=form.querySelector('#boot-file');
+  file.addEventListener('change',async function(){
+    var f=file.files[0]; if(!f)return;
+    try{var text=await f.text();if(file.files[0]===f)selected('bootstrap_config').value=text;}
+    catch(e){file.setCustomValidity({{t $lang "boot.config"}});file.reportValidity();}
+  });
+  file.addEventListener('change',function(){file.setCustomValidity('');});
+  selected('bootstrap').addEventListener('change',function(){
+    selected('bootstrap_config').value='';file.value='';file.setCustomValidity('');
+    if(this.value==='direct')selected('region').value='';
+  });
+  selected('region').addEventListener('change',function(){if(this.value&&selected('bootstrap').value==='direct')selected('bootstrap').value='';});
   function update(){
     var socks=form.querySelector('[name="protocol"][value="socks5"]').checked;
     var http=form.querySelector('[name="protocol"][value="http"]').checked;
     var access=selected('network_access').value, auth=selected('require_auth').checked;
     var warp=form.querySelector('[name="engine"][value="warp"]').checked;
     var regional=selected('region').value!=='';
-    var conditions={native:!warp,warp:warp,regional:regional,any:!regional,custom:selected('region').value==='custom',socks:socks,http:http,
+    var method=selected('bootstrap').value;
+    var config=selected('bootstrap_config');
+    config.placeholder=({socks5:'socks5://user:password@host:1080',http:'http://user:password@host:8080',wireguard:'[Interface] … [Peer]',xray:'VLESS / VMess / Trojan / Shadowsocks / JSON'})[method]||'';
+    var conditions={bootconfig:!!method&&method!=='direct',grouped:method!=='direct'&&(regional||!!method),native:!warp,warp:warp,regional:regional,any:!regional,custom:selected('region').value==='custom',socks:socks,http:http,
       'socks-manual':socks&&selected('socks_port_mode').value==='manual',
       'http-manual':http&&selected('http_port_mode').value==='manual',
       remote:access!=='local',interface:access!=='local'&&selected('interface_mode').value==='custom',

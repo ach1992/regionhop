@@ -18,6 +18,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/psi-panel/data/%i
+StateDirectory=regionhop-queue
+StateDirectoryMode=0700
 PrivateTmp=true
 
 [Install]

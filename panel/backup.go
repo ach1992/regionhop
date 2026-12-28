@@ -23,11 +23,12 @@ const backupFormatVersion = 3
 // install already generates its own of, and carrying them across servers
 // would be a step backward for security, not a convenience.
 type backupFile struct {
-	FormatVersion int      `json:"format_version"`
-	ExportedAt    string   `json:"exported_at"`
-	PanelVersion  string   `json:"panel_version"`
-	Tunnels       []Tunnel `json:"tunnels"`
-	ExtraConfig   string   `json:"extra_config_json"`
+	Groups        connectionGroups `json:"connection_groups,omitempty"`
+	FormatVersion int              `json:"format_version"`
+	ExportedAt    string           `json:"exported_at"`
+	PanelVersion  string           `json:"panel_version"`
+	Tunnels       []Tunnel         `json:"tunnels"`
+	ExtraConfig   string           `json:"extra_config_json"`
 	// Pointer so a backup made before upstream support existed (field
 	// absent) leaves the current server's upstream alone on import.
 	Upstream *upstreamSettings `json:"upstream,omitempty"`
@@ -50,6 +51,10 @@ func (a *app) buildBackup() ([]byte, string, error) {
 		}
 	}
 	creds := a.creds
+	groups, ge := loadGroups()
+	if err == nil {
+		err = ge
+	}
 	upstream := loadUpstream()
 	autoRestart := loadAutoRestart()
 	a.mu.Unlock()
@@ -58,13 +63,13 @@ func (a *app) buildBackup() ([]byte, string, error) {
 	}
 
 	b := backupFile{
-		FormatVersion: backupFormatVersion,
-		ExportedAt:    time.Now().UTC().Format(time.RFC3339),
-		PanelVersion:  CurrentVersion,
-		Tunnels:       list,
-		ExtraConfig:   creds.ConfigJSON,
-		Upstream:      &upstream,
-		AutoRestart:   &autoRestart,
+		Groups: groups, FormatVersion: backupFormatVersion,
+		ExportedAt:   time.Now().UTC().Format(time.RFC3339),
+		PanelVersion: CurrentVersion,
+		Tunnels:      list,
+		ExtraConfig:  creds.ConfigJSON,
+		Upstream:     &upstream,
+		AutoRestart:  &autoRestart,
 	}
 	body, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
@@ -175,6 +180,9 @@ func readBackup(r *http.Request) (backupFile, bool, error) {
 // Validate all global settings before persisting any. Individual location
 // conflicts remain best-effort and are reported explicitly by the import.
 func normalizeBackup(b *backupFile) error {
+	if e := b.Groups.validate(); e != nil {
+		return e
+	}
 	if b.FormatVersion < 1 || b.FormatVersion > backupFormatVersion {
 		return fmt.Errorf("unsupported format version %d", b.FormatVersion)
 	}
@@ -231,7 +239,10 @@ func (s backupSettingFile) restore() error {
 func (a *app) applyBackupSettings(b backupFile) error {
 	oldCreds := a.creds
 	var snapshots []backupSettingFile
-	for _, path := range []string{extraConfigPath, autoRestartPath} {
+	for _, path := range []string{extraConfigPath, autoRestartPath, groupsPath} {
+		if path == groupsPath && len(b.Groups) == 0 {
+			continue
+		}
 		if path == autoRestartPath && b.AutoRestart == nil {
 			continue
 		}
@@ -251,6 +262,21 @@ func (a *app) applyBackupSettings(b backupFile) error {
 			return errors.Join(cause, fmt.Errorf("settings rollback incomplete: %w", recovery))
 		}
 		return cause
+	}
+	if len(b.Groups) > 0 {
+		gs, e := loadGroups()
+		if e != nil {
+			return e
+		}
+		for name, g := range b.Groups {
+			if old, ok := gs[name]; ok && old != g {
+				return fmt.Errorf("conflicting group %s", name)
+			}
+			gs[name] = g
+		}
+		if e = saveGroups(gs); e != nil {
+			return restore(e)
+		}
 	}
 	if err := saveExtraConfigJSON(b.ExtraConfig); err != nil {
 		return restore(fmt.Errorf("saving deployment config: %w", err))

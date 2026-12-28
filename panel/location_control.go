@@ -47,6 +47,11 @@ func (a *app) locationControl(w http.ResponseWriter, r *http.Request) {
 		// Omit passwords from CLI output, including JSON and error paths.
 		for i := range list {
 			list[i].SocksPassword = ""
+			if list[i].Warp != nil {
+				ws := *list[i].Warp
+				ws.Config = ""
+				list[i].Warp = &ws
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if len(parts) == 1 {

@@ -135,6 +135,13 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		return nil, warpState{}, err
 	}
 	acquire := func(ctx context.Context) (string, func(), error) {
+		if o.location.warpSettings().Method != "" {
+			addr, stop, err := o.customHelper(ctx)
+			if err != nil {
+				return "", nil, fmt.Errorf("%w: %w", errBootstrap, err)
+			}
+			return addr, stop, nil
+		}
 		if old != nil && old.fallback && old.ownsListener() {
 			return "socks5://" + old.addr, func() {}, nil
 		}
@@ -146,8 +153,11 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 	}
 	p, e := o.candidate(ctx, acquire)
 	if e != nil {
+		if errors.Is(e, errBootstrap) {
+			return nil, warpState{}, e
+		}
 		if errors.Is(e, context.DeadlineExceeded) {
-			return nil, warpState{}, errors.New("WARP handoff timed out; check Psiphon and direct UDP connectivity")
+			return nil, warpState{}, errors.New("WARP handoff timed out; check bootstrap and direct UDP connectivity")
 		}
 		return nil, warpState{}, e
 	}
@@ -198,6 +208,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	health := warpHealth{confirmations: cfg.Confirmations}
 	var nextGeo, retry time.Time
 	var delay, backoff time.Duration
+	var ticket groupTicket
+	defer ticket.close()
 	var repair bool
 	d := WarpDetails{State: "starting", PID: os.Getpid()}
 	statusPath := filepath.Join(o.dir, "warp-status.json")
@@ -325,6 +337,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				}
 				save()
 				if !needs {
+					ticket.close()
 					retry = time.Time{}
 					continue
 				}
@@ -333,11 +346,48 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				}
 			}
 		}
+		if cfg.Group != "" && o.location.usesBootstrap() {
+			groups, err := loadGroups()
+			policy, ok := groups[cfg.Group]
+			ready := false
+			if err == nil && !ok {
+				err = errors.New("connection group unavailable")
+			}
+			if err == nil {
+				ready, err = ticket.try(cfg.Group, p == nil, policy)
+			}
+			if !ready {
+				retry = time.Time{}
+				if err != nil {
+					ticket.close()
+					d.Error = err.Error()
+					if p == nil {
+						d.State = "failed"
+					}
+					delay = 5 * time.Second
+				} else {
+					if p == nil {
+						d.State = "queued"
+					}
+					d.Reason = "Waiting for " + cfg.Group
+					delay = time.Second
+				}
+				save()
+				continue
+			}
+			d.Error = ""
+			d.Reason = ""
+			if p == nil {
+				d.State = "starting"
+				save()
+			}
+		}
 		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
 		primary, finish := context.WithTimeout(attempt, 64*time.Second)
 		candidate, next, e := o.start(primary, p, repair)
 		finish()
-		repair = e != nil
+		ticket.close()
+		repair = e != nil && !errors.Is(e, errBootstrap)
 
 		if ctx.Err() != nil {
 			cancel()
@@ -372,6 +422,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					backoff = min(backoff*2, time.Minute)
 				}
 				delay = min(backoff, retryInterval)
+				if cfg.Method != "" {
+					delay = backoff
+				}
 			} else {
 				retry = time.Now().Add(retryInterval)
 			}
@@ -411,7 +464,10 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 
 // Activation is transactional. A bound listener alone cannot prove that
 // a newly selected engine is serving traffic.
+var errQueued = errors.New("connection group busy; previous settings restored, retry after the group interval")
+
 func waitEngineExit(t Tunnel) error {
+	started := time.Now()
 	deadline := time.Now().Add(95 * time.Second)
 	if t.Engine != warpEngine {
 		deadline = time.Now().Add(45 * time.Second)
@@ -429,6 +485,10 @@ func waitEngineExit(t Tunnel) error {
 			d := warpDetails(t.Name)
 			if d.PID == s.PID {
 				switch d.State {
+				case "queued":
+					if t.warpSettings().Group != "" && time.Since(started) > 2*time.Second {
+						return errQueued
+					}
 				case "failed":
 					return fmt.Errorf("WARP activation: %s", d.Error)
 				case "connected", "correcting":
