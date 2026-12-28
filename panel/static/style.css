@@ -785,3 +785,31 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 #warp-details dt { overflow-wrap:anywhere; }
 #warp-details dd { margin:0; }
 @media(max-width:900px){.tunnel-table .status-cell .badge { white-space:normal; overflow-wrap:anywhere; }}
+
+/* Temporary WARP connections */
+#groups form {
+  display:grid;
+  grid-template-columns:minmax(0,1.5fr) repeat(2,minmax(0,1fr));
+  align-items:end;
+  gap:1rem;
+}
+#groups form + form { margin-top:1.25rem; padding-top:1.25rem; border-top:1px solid var(--border); }
+#groups form strong { align-self:center; overflow-wrap:anywhere; }
+#groups form .field { margin:0; min-width:0; }
+#groups form input { display:block; margin-top:.35rem; }
+#groups form button { justify-self:start; white-space:normal; }
+.bootstrap-fields { margin-bottom:1rem; }
+.bootstrap-fields .field + .field { margin-top:1rem; }
+.bootstrap-fields small, .bootstrap-fields a { display:block; margin-top:.45rem; color:var(--text-muted); font-size:.8rem; }
+.bootstrap-fields a { color:var(--accent-hover); width:fit-content; }
+#boot-file { display:block; margin-top:.6rem; width:100%; font:inherit; font-size:.8rem; color:var(--text-muted); }
+#boot-file::file-selector-button {
+  font:inherit; font-weight:600; color:var(--text); background:var(--bg-elevated);
+  border:1px solid var(--border); border-radius:8px; cursor:pointer;
+  padding:.5rem .8rem; margin-inline-end:.65rem;
+}
+#boot-file::file-selector-button:hover { border-color:var(--accent); }
+@media (max-width:640px) {
+  #groups form { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #groups form > :is(strong,label:first-child) { grid-column:1/-1; }
+}
