@@ -90,15 +90,15 @@
               <input type="hidden" name="group" value="{{$name}}"><strong>{{$name}}</strong>
               <label class="field">{{t $.Lang "boot.limit"}}<input name="limit" type="number" min="1" required value="{{$g.Limit}}"></label>
               <label class="field">{{t $.Lang "boot.gap"}}<input name="gap" type="number" min="0" required value="{{$g.Gap}}"></label>
-              <button name="action" value="update">{{t $.Lang "boot.save"}}</button>
-              <button class="btn-ghost" name="action" value="delete">{{t $.Lang "boot.delete"}}</button>
+              <button type="submit" name="action" value="update">{{t $.Lang "boot.save"}}</button>
+              <button type="submit" class="btn-danger" name="action" value="delete">{{t $.Lang "boot.delete"}}</button>
             </form>
             {{end}}
             <form method="post" action="{{url "/settings/groups"}}">
-              <label class="field">{{t .Lang "boot.group"}}<input name="group" required maxlength="64" placeholder="Personal"></label>
+              <label class="field">{{t .Lang "boot.group"}}<input type="text" name="group" required maxlength="64" placeholder="Personal"></label>
               <label class="field">{{t .Lang "boot.limit"}}<input name="limit" type="number" min="1" required value="1"></label>
               <label class="field">{{t .Lang "boot.gap"}}<input name="gap" type="number" min="0" required value="15"></label>
-              <button name="action" value="create">{{t .Lang "boot.save"}}</button>
+              <button type="submit" name="action" value="create">{{t .Lang "boot.save"}}</button>
             </form>
           </div>
         </details>
