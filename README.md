@@ -175,10 +175,33 @@ Open the panel URL printed at the end of setup, sign in, and:
 
 ## Throughput diagnostics and Smart Optimization
 
-The location test toolbar measures Download or Upload using one flow, or
-Concurrent for aggregate throughput. A failed or incomplete transfer is
-reported as an error, not zero Mbps. Measured speed includes HTTPS setup
-and transfer time; short samples are not sustained capacity guarantees.
+For Download and Upload the dashboard defaults to **Capacity** with four
+parallel connections. Select 1, 4 or 8 connections and a 5 or 10 second
+window. Each flow reuses its own HTTPS transport through the selected
+location. The first 2 seconds warm up the route. Average and peak use
+complete one-second intervals after warm-up. Peak is the best aligned
+one-second interval. The panel also shows measured payload and time,
+then total transferred bytes and elapsed time including setup and drain.
+Upload samples track application body reads, subject to subsequent HTTP
+acceptance or receipt validation. They do not measure arrival time at the
+remote host. Incomplete requests invalidate the speed.
+
+Capacity requests use up to 4 MiB per GET and 1 MiB per POST. In-flight
+requests finish validation after the window, within the overall timeout.
+Set `REGIONHOP_SPEED_CAP_MIB` to change the total payload cap per exit
+(default 128 MiB including warm-up, at most a quarter reserved during
+warm-up). Test All runs sequentially and can consume this much per exit.
+A capped window reports its actual duration or an error if too short.
+Set `REGIONHOP_SPEED_ORIGINS` to a comma-separated list of trusted HTTPS
+origins implementing the protocol below to add choices alongside the
+primary endpoint. The browser sends an index. A rejected request such as
+HTTP 403 is an endpoint failure. Choose another configured endpoint.
+
+**Quick** and **Quick · Concurrent** retain fixed total payloads and include
+HTTPS setup. CLI, Telegram and automatic optimization keep their existing
+fixed-budget behavior. Neither mode measures the path from your device
+to the panel host.
+
 Manual proxy measurements do not assert Core protocol or region from
 asynchronous journal notices. Native automatic comparisons report the
 exact measured member/candidate diagnostic IDs, tunnel protocol and

@@ -123,7 +123,8 @@ type Result struct {
 	Error          string  `json:"error,omitempty"`
 	// For uploads, a controlled origin returns an exact receipt. The
 	// public default supplies HTTP acceptance, not an exact remote count.
-	Confirmation string `json:"confirmation,omitempty"`
+	Confirmation string        `json:"confirmation,omitempty"`
+	Window       *WindowResult `json:"window,omitempty"`
 }
 
 type Dial func(context.Context, string) (net.Conn, error)
@@ -194,48 +195,8 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	result.ExpectedBytes, result.Flows = n, flows
 	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
 	defer cancel()
-	port := u.Port()
-	if port == "" {
-		port = "443"
-	}
-	addr := net.JoinHostPort(u.Hostname(), port)
-	// No environment proxies, redirects, compression, or connection reuse.
-	// Every TCP socket is obtained from the caller's exact tunnel.
-	var dialMu sync.Mutex
-	var dials sync.WaitGroup
-	var conns []net.Conn
-	finished := false
-	tr := &http.Transport{
-		DisableCompression: true, DisableKeepAlives: true, TLSClientConfig: tlsConfig,
-		DialContext: func(_ context.Context, network, target string) (net.Conn, error) {
-			if network != "tcp" || target != addr {
-				return nil, errors.New("unexpected speed test destination")
-			}
-			dialMu.Lock()
-			if finished || ctx.Err() != nil {
-				dialMu.Unlock()
-				return nil, context.Canceled
-			}
-			dials.Add(1)
-			dialMu.Unlock()
-			defer dials.Done()
-			c, err := dial(ctx, addr)
-			if ctx.Err() != nil && c != nil {
-				c.Close()
-				return nil, ctx.Err()
-			}
-			if c != nil {
-				dialMu.Lock()
-				conns = append(conns, c)
-				dialMu.Unlock()
-			}
-			return c, err
-		},
-	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	client, closeClient := tunnelClient(ctx, u, dial, tlsConfig, false)
+	defer closeClient()
 	controlled := strings.TrimSuffix(b.Origin, "/") != DefaultOrigin
 	// Launch a single bounded batch, with a shared start and deadline.
 	done := make(chan sample)
@@ -281,20 +242,13 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	// net/http may have returned a canceled request before its dial
 	// goroutine returns. Close admission before waiting for actual dials.
 	cancel()
-	dialMu.Lock()
-	finished = true
-	dialMu.Unlock()
-	dials.Wait()
-	// Do not release the shared diagnostic budget while a transport-owned
-	// connection can still carry measurement payload. No more dials can
-	// append after the admission barrier and wait above.
-	for _, c := range conns {
-		_ = c.Close()
-	}
 	return result
 }
 
 func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Direction, size int64, controlled bool) sample {
+	return transferProgress(ctx, c, origin, direction, size, controlled, nil)
+}
+func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, direction Direction, size int64, controlled bool, progress func(int)) sample {
 	u := *origin
 	method := http.MethodGet
 	var body *countReader
@@ -309,6 +263,9 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 		// the byte budget. Never upload a local file or user data.
 		body = &countReader{r: io.LimitReader(rand.Reader, size)}
 		reader = body
+		if progress != nil {
+			reader = observedReader{body, progress}
+		}
 		wrote = make(chan error, 1)
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -357,7 +314,11 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 		if resp.ContentLength >= 0 && resp.ContentLength != size {
 			return sample{err: errors.New("unexpected download content length")}
 		}
-		n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, size+1))
+		var src io.Reader = resp.Body
+		if progress != nil {
+			src = observedReader{src, progress}
+		}
+		n, err := io.Copy(io.Discard, io.LimitReader(src, size+1))
 		if err != nil || n != size {
 			return sample{n, errors.New("incomplete or oversized download")}
 		}
@@ -387,4 +348,63 @@ func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Di
 		return sample{count(), errors.New("upload receipt does not match requested bytes")}
 	}
 	return sample{count(), nil}
+}
+
+// Every diagnostic uses an isolated transport scoped to the verified endpoint.
+func tunnelClient(ctx context.Context, u *url.URL, dial Dial, tlsConfig *tls.Config, reuse bool) (*http.Client, func()) {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	addr := net.JoinHostPort(u.Hostname(), port)
+	// No environment proxies, redirects or compression. Reuse stays within one flow.
+	// Every TCP socket is obtained from the caller's exact tunnel.
+	var dialMu sync.Mutex
+	var dials sync.WaitGroup
+	var conns []net.Conn
+	finished := false
+	tr := &http.Transport{
+		DisableCompression: true, DisableKeepAlives: !reuse, TLSClientConfig: tlsConfig,
+		DialContext: func(_ context.Context, network, target string) (net.Conn, error) {
+			if network != "tcp" || target != addr {
+				return nil, errors.New("unexpected speed test destination")
+			}
+			dialMu.Lock()
+			if finished || ctx.Err() != nil {
+				dialMu.Unlock()
+				return nil, context.Canceled
+			}
+			dials.Add(1)
+			dialMu.Unlock()
+			defer dials.Done()
+			c, err := dial(ctx, addr)
+			if ctx.Err() != nil && c != nil {
+				c.Close()
+				return nil, ctx.Err()
+			}
+			if c != nil {
+				dialMu.Lock()
+				conns = append(conns, c)
+				dialMu.Unlock()
+			}
+			return c, err
+		},
+	}
+
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	return client, func() {
+		tr.CloseIdleConnections()
+		dialMu.Lock()
+		finished = true
+		dialMu.Unlock()
+		dials.Wait()
+		// Do not release the shared diagnostic budget while a transport-owned
+		// connection can still carry measurement payload. No more dials can
+		// append after the admission barrier and wait above.
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
 }

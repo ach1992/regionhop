@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"psi-panel/quality"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -63,7 +65,18 @@ type throughputResult struct {
 // measurement. Only the authenticated diagnostic handler changes its
 // deadline, and the final response receives a fresh bounded write window.
 func (a *app) respondProbe(w http.ResponseWriter, r *http.Request, mode, name string) {
-	writeProbeResult(w, mode, func() probeResult { return a.probeLocationContext(r.Context(), mode, name) })
+	writeProbeResult(w, mode, func() probeResult {
+		q := r.URL.Query()
+		if !q.Has("flows") && !q.Has("seconds") && !q.Has("origin") {
+			return a.probeLocationContext(r.Context(), mode, name)
+		}
+		m, ok := quality.ParseMode(mode)
+		if !ok || m.Aggregate || r.Method != http.MethodPost {
+			return probeResult{Error: "invalid capacity mode"}
+		}
+		speed := a.measureWithOptions(r.Context(), m, name, q)
+		return probeResult{OK: speed.OK, Error: speed.Error, Speed: &speed}
+	})
 }
 func writeProbeResult(w http.ResponseWriter, mode string, probe func() probeResult) {
 	if _, speed := quality.ParseMode(mode); speed {
@@ -83,11 +96,64 @@ func writeProbeResult(w http.ResponseWriter, mode string, probe func() probeResu
 }
 
 func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name string) throughputResult {
+	return a.measureWithOptions(ctx, mode, name, nil)
+}
+
+type capacitySettings struct {
+	Origins []string
+	MiB     int64
+	Error   string
+}
+
+func panelCapacity() capacitySettings {
+	b, err := throughputBudget()
+	if err != nil {
+		return capacitySettings{Error: err.Error()}
+	}
+	cfg := capacitySettings{Origins: []string{b.Origin}, MiB: 128}
+	if v := os.Getenv("REGIONHOP_SPEED_CAP_MIB"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 || n > (1<<43)-1 {
+			return capacitySettings{Error: "invalid REGIONHOP_SPEED_CAP_MIB"}
+		}
+		cfg.MiB = n
+	}
+	for _, raw := range strings.Split(os.Getenv("REGIONHOP_SPEED_ORIGINS"), ",") {
+		b.Origin = strings.TrimSpace(raw)
+		if b.Origin == "" {
+			continue
+		}
+		if b.Validate() != nil {
+			return capacitySettings{Error: "invalid REGIONHOP_SPEED_ORIGINS"}
+		}
+		cfg.Origins = append(cfg.Origins, b.Origin)
+	}
+	return cfg
+}
+func (a *app) measureWithOptions(ctx context.Context, mode quality.Mode, name string, q url.Values) throughputResult {
 	r := throughputResult{Direction: mode.Direction, Aggregate: mode.Aggregate}
 	b, err := throughputBudget()
 	if err != nil {
 		r.Error = err.Error()
 		return r
+	}
+	var opts quality.WindowOptions
+	if q != nil {
+		cfg := panelCapacity()
+		if cfg.Error != "" {
+			r.Error = cfg.Error
+			return r
+		}
+		index, err := strconv.Atoi(q.Get("origin"))
+		if err != nil || index < 0 || index >= len(cfg.Origins) {
+			r.Error = "invalid diagnostic destination"
+			return r
+		}
+		b.Origin = cfg.Origins[index]
+		opts.Flows, _ = strconv.Atoi(q.Get("flows"))
+		opts.Seconds, _ = strconv.Atoi(q.Get("seconds"))
+		opts.Limit = cfg.MiB << 20
+		r.Aggregate = opts.Flows > 1
 	}
 	// Acquire the same kernel-owned slot used by native optimization.
 	// Snapshot and acquisition serialize with the managed location lifecycle.
@@ -116,7 +182,7 @@ func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name strin
 	}
 	defer lease.Close()
 	r.ProxyProtocol = e.kind()
-	r.Result = quality.Measure(ctx, b, mode, func(ctx context.Context, addr string) (net.Conn, error) {
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
 		host, rawPort, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
@@ -126,9 +192,14 @@ func (a *app) measureLocation(ctx context.Context, mode quality.Mode, name strin
 			return nil, err
 		}
 		return proxyConnect(ctx, e, host, port)
-	})
+	}
+	if q == nil {
+		r.Result = quality.Measure(ctx, b, mode, dial)
+	} else {
+		r.Result = quality.MeasureWindow(ctx, b, mode.Direction, opts, dial)
+	}
 	if !e.guard.valid() {
-		r.OK, r.Mbps = false, nil
+		r.OK, r.Mbps, r.Window = false, nil, nil
 		r.Error = "location changed or proxy ownership was lost during diagnostics"
 	}
 	// A proxy connection carries no authoritative native generation metadata.

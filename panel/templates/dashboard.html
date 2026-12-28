@@ -49,7 +49,20 @@
         <button type="button" data-mode="download" aria-pressed="false">{{t .Lang "probe.mode.download"}}</button>
         <button type="button" data-mode="upload" aria-pressed="false">{{t .Lang "probe.mode.upload"}}</button>
       </div>
-      <label class="check probe-aggregate" id="probe-aggregate-label" hidden><input id="probe-aggregate" type="checkbox"> {{t .Lang "probe.aggregate"}}</label>
+      <div class="speed-controls" id="probe-aggregate-label" hidden>
+        <select id="probe-aggregate" aria-label="{{t .Lang "probe.throughput"}}">
+          <option value="4">{{t .Lang "probe.capacity"}} · 4 {{t .Lang "probe.flows"}}</option>
+          <option value="1">{{t .Lang "probe.capacity"}} · 1</option>
+          <option value="8">{{t .Lang "probe.capacity"}} · 8</option>
+          <option value="quick">{{t .Lang "probe.quick"}}</option>
+          <option value="aggregate">{{t .Lang "probe.quick"}} · {{t .Lang "probe.aggregate"}}</option>
+        </select>
+        <div id="probe-window" class="speed-controls">
+          <select id="probe-seconds" aria-label="{{t .Lang "probe.duration"}}"><option value="5">5 s</option><option value="10">10 s</option></select>
+          <select id="probe-origin" dir="ltr" aria-label="{{t .Lang "probe.destination"}}">{{range $i,$v := .Capacity.Origins}}<option value="{{$i}}">{{$v}}</option>{{end}}</select>
+          <small>{{if .Capacity.Error}}{{.Capacity.Error}}{{else}}{{t .Lang "probe.warm"}} 2 s · {{t .Lang "probe.cap"}} {{.Capacity.MiB}} MiB{{end}}</small>
+        </div>
+      </div>
       <button type="button" class="btn-muted btn-sm" id="probe-test-all">{{t .Lang "probe.testall"}}</button>
       <details class="probe-help more"><summary>{{t .Lang "probe.help"}}</summary><p class="hint">{{t .Lang "probe.tooltip"}}</p></details>
     </div>
@@ -287,9 +300,18 @@
   var aggregate = document.getElementById("probe-aggregate");
   var aggregateLabel = document.getElementById("probe-aggregate-label");
   function speedMode(m) { return m === "download" || m === "upload"; }
-  function currentMode() { return mode + (speedMode(mode) && aggregate.checked ? "-aggregate" : ""); }
+  var windowOptions = document.getElementById("probe-window");
+  var seconds = document.getElementById("probe-seconds");
+  var originSelect = document.getElementById("probe-origin");
+  function capacity() { return ["1","4","8"].includes(aggregate.value); }
+  function currentMode() {
+    if (!speedMode(mode)) return mode;
+    if (!capacity()) return mode + (aggregate.value === "aggregate" ? "-aggregate" : "");
+    return mode + "&flows=" + aggregate.value + "&seconds=" + seconds.value + "&origin=" + originSelect.value;
+  }
   function resultTitle() {
     aggregateLabel.hidden = !speedMode(mode);
+    windowOptions.hidden = !capacity();
     var label = speedMode(mode) ? {{t .Lang "probe.throughput"}} :
       mode === "google" ? {{t .Lang "probe.availability"}} : {{t .Lang "probe.latency"}};
     document.getElementById("probe-result-title").textContent = label;
@@ -303,7 +325,7 @@
     });
     resultTitle();
   }
-  aggregate.addEventListener("change", changedSelection);
+  [aggregate, seconds, originSelect].forEach(function (el) { el.addEventListener("change", changedSelection); });
   var timeoutMsg = {{t .Lang "probe.timeout"}};
   var ipTitle = {{t .Lang "probe.ip"}};
   var googleOK = {{t .Lang "probe.google.ok"}};
@@ -350,6 +372,16 @@
         if (res.speed) {
           var sp = res.speed;
           latencyEl.textContent = res.ok && Number.isFinite(sp.mbps) ? sp.mbps.toFixed(2) + " Mbps" : (sp.error || res.error || timeoutMsg);
+          if (res.ok && sp.window && Number.isFinite(sp.window.peakMbps)) {
+            latencyEl.textContent = {{t .Lang "probe.average"}} + " " + sp.mbps.toFixed(2) + " Mbps";
+            var peak = document.createElement("div");
+            peak.textContent = {{t .Lang "probe.peak"}} + " " + sp.window.peakMbps.toFixed(2) + " Mbps";
+            latencyEl.appendChild(peak);
+            var measured = document.createElement("div");
+            measured.className = "note";
+            measured.textContent = (sp.window.measuredBytes / 1048576).toFixed(2) + " MiB · " + (sp.window.measuredMs / 1000).toFixed(2) + " s" + (sp.window.capped ? " · " + {{t .Lang "probe.capped"}} : "");
+            latencyEl.appendChild(measured);
+          }
           if (sp.expectedBytes > 0 && sp.flows > 0) {
             var detail = document.createElement("div");
             detail.className = "note";
