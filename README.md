@@ -192,10 +192,24 @@ Set `REGIONHOP_SPEED_CAP_MIB` to change the total payload cap per exit
 (default 128 MiB including warm-up, at most a quarter reserved during
 warm-up). Test All runs sequentially and can consume this much per exit.
 A capped window reports its actual duration or an error if too short.
-Set `REGIONHOP_SPEED_ORIGINS` to a comma-separated list of trusted HTTPS
-origins implementing the protocol below to add choices alongside the
-primary endpoint. The browser sends an index. A rejected request such as
-HTTP 403 is an endpoint failure. Choose another configured endpoint.
+Manual Quick and Capacity (Auto) try speed.cloudflare.com first. If the
+endpoint refuses the test (403, 429 or 5xx) or a request fails before any
+payload, they can try the LibreSpeed servers ams.speedtest.clouvider.net
+and amsspeed.sharktech.net in order through the same proxy. These public
+services see the exit IP. Results identify the actual destination.
+Compare rates for the same destination. Choose a specific URL
+in the Capacity selector to pin it without retries.
+
+Set `REGIONHOP_SPEED_ORIGIN` explicitly to pin the primary and disable
+built-in alternatives. `REGIONHOP_SPEED_ORIGINS` adds comma-separated
+trusted HTTPS endpoints implementing the controlled protocol below and
+also disables built-in alternatives. The browser sends only auto or an
+index. All attempts share one deadline. With alternatives, uploads first
+probe with an empty POST. Measurement excludes rejected attempts and
+preflight. No retry follows payload transfer or failed receipt validation.
+LibreSpeed downloads require whole MiB per request. Incompatible Quick
+sizes skip these servers and Capacity rounds the per-flow cap down to
+whole MiB. Public uploads report HTTP acceptance only.
 
 **Quick** and **Quick · Concurrent** retain fixed total payloads and include
 HTTPS setup. CLI, Telegram and automatic optimization keep their existing

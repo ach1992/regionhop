@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"psi-panel/quality"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +28,24 @@ func TestCapacityConfig(t *testing.T) {
 	t.Setenv("REGIONHOP_SPEED_CAP_MIB", "0")
 	if panelCapacity().Error != "invalid REGIONHOP_SPEED_CAP_MIB" {
 		t.Fatal("cap")
+	}
+}
+
+func TestOriginList(t *testing.T) {
+	t.Setenv("REGIONHOP_SPEED_ORIGINS", "https://speed.cloudflare.com/,https://one.example,https://ONE.example/")
+	origins, err := speedOrigins(quality.DefaultBudget())
+	extra := alternatives(origins)
+	if err != "" || len(origins) != 4 || origins[2] != "https://one.example" || len(extra) != 1 || extra[0] != origins[2] {
+		t.Fatal(origins, err)
+	}
+}
+func TestProbeOriginNote(t *testing.T) {
+	rate := 12.5
+	for _, ok := range []bool{false, true} {
+		sp := throughputResult{Result: quality.Result{Origin: "https://second.example/<unsafe>", Mbps: &rate, OK: ok}}
+		note := formatProbeNote("download", probeResult{OK: ok, Speed: &sp})
+		if !strings.Contains(note, "https://second.example/&lt;unsafe&gt;") {
+			t.Fatal(note)
+		}
 	}
 }

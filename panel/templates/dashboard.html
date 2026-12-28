@@ -59,7 +59,7 @@
         </select>
         <div id="probe-window" class="speed-controls">
           <select id="probe-seconds" aria-label="{{t .Lang "probe.duration"}}"><option value="3">3 s</option><option value="5">5 s</option></select>
-          <select id="probe-origin" dir="ltr" aria-label="{{t .Lang "probe.destination"}}">{{range $i,$v := .Capacity.Origins}}<option value="{{$i}}">{{$v}}</option>{{end}}</select>
+          <select id="probe-origin" dir="ltr" aria-label="{{t .Lang "probe.destination"}}"><option value="auto">{{t .Lang "probe.auto"}}</option>{{range $i,$v := .Capacity.Origins}}<option value="{{$i}}">{{$v}}</option>{{end}}</select>
           <small>{{if .Capacity.Error}}{{.Capacity.Error}}{{else}}{{t .Lang "probe.load"}} · {{t .Lang "probe.warm"}} 1.5 s · {{t .Lang "probe.cap"}} {{.Capacity.MiB}} MiB{{end}}</small>
         </div>
       </div>
@@ -400,7 +400,7 @@
           if (sp.proxyProtocol) {
             var protocol = document.createElement("div");
             protocol.className = "note";
-            protocol.textContent = sp.proxyProtocol;
+            protocol.textContent = sp.proxyProtocol + (sp.origin ? " · " + sp.origin.replace(/^https:\/\//, "") : "");
             latencyEl.appendChild(protocol);
           }
         } else if (m === "google" && res.ok && res.google) {
