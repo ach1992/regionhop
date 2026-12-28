@@ -44,12 +44,13 @@ func validateGates(s autoRestartSettings) error {
 // gateDeps is everything restartUntilGood needs from the outside world, so
 // the retry logic can be tested without a tunnel.
 type gateDeps struct {
-	restart   func() bool        // false: the location was stopped or removed
-	connected func() bool        // waits until the location carries traffic again
-	latency   func() probeResult // real-delay probe, best of two
-	exitIP    func() string
-	gemini    func() geminiResult
-	valid     func() bool
+	fixedRegion func() bool
+	restart     func() bool        // false: the location was stopped or removed
+	connected   func() bool        // waits until the location carries traffic again
+	latency     func() probeResult // real-delay probe, best of two
+	exitIP      func() string
+	gemini      func() geminiResult
+	valid       func() bool
 }
 
 // restartUntilGood restarts one location and, when gates are configured,
@@ -72,12 +73,16 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 			verdict = "did not reconnect in time"
 			continue
 		}
-		ok, why := checkGates(s, before, d)
+		ok, why, final := checkGates(s, before, d)
 		if d.valid != nil && !d.valid() {
 			return restarts, "location changed during diagnostics"
 		}
 		if ok {
 			return restarts, ""
+		}
+		if final {
+			// No new IP can fix this, so don't burn the remaining tries.
+			return restarts, "stopped: " + why
 		}
 		verdict = why
 	}
@@ -85,15 +90,16 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 }
 
 // checkGates runs the ticked checks, cheapest first.
-func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string) {
+// final is true when restarting again cannot help (the region itself is refused).
+func checkGates(s autoRestartSettings, before string, d gateDeps) (ok bool, why string, final bool) {
 	ip := ""
 	if s.MaxLatencyMs > 0 {
 		r := d.latency()
 		if !r.OK {
-			return false, "the real-delay test failed: " + r.Error
+			return false, "the real-delay test failed: " + r.Error, false
 		}
 		if r.LatencyMs > s.MaxLatencyMs {
-			return false, fmt.Sprintf("real delay %d ms is over %d ms", r.LatencyMs, s.MaxLatencyMs)
+			return false, fmt.Sprintf("real delay %d ms is over %d ms", r.LatencyMs, s.MaxLatencyMs), false
 		}
 		ip = r.IP
 	}
@@ -105,19 +111,37 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (bool, string)
 			ip = d.exitIP()
 		}
 		if ip != "" && ip == before {
-			return false, "the exit IP did not change (" + ip + ")"
+			return false, "the exit IP did not change (" + ip + ")", false
 		}
 	}
 	if s.Gemini {
 		if g := d.gemini(); !g.OK {
-			return false, "Gemini is blocked: " + g.Reason
+			if g.Kind == "geo" && d.fixedRegion != nil && d.fixedRegion() {
+				return false, "this region does not offer Gemini (" + g.Reason + "): choose another region, restarting won't help", true
+			}
+			return false, "Gemini is blocked: " + g.Reason, false
 		}
 	}
-	return true, ""
+	return true, "", false
 }
 
 func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
+		fixedRegion: func() bool {
+			a.mu.Lock()
+			registry := a.locations().registry
+			a.mu.Unlock()
+			t, ok := locationInfoAt(registry, name)
+			if !ok || t.Region == "" {
+				return false
+			}
+			// WARP prioritizes service availability and may have a different exit.
+			if t.Engine == warpEngine {
+				d := warpDetails(name)
+				return endpoint.guard != nil && d.PID == endpoint.guard.expected.runtime.PID && d.Region == t.Region
+			}
+			return true
+		},
 		restart: func() bool {
 			next, ok := a.restartIfRunning(name, endpoint)
 			if ok {

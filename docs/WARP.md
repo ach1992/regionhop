@@ -2,7 +2,7 @@
 
 ## Choose an exit
 
-In **Add location** or **Edit**, choose the output engine. Psiphon is the default for existing and new locations. WARP keeps the same Location ID, credentials, allowed addresses, proxy ports and Xray tag. Use SOCKS5 (including UDP), HTTP forward/CONNECT or both. A switch can interrupt existing connections. If activation fails during a switch on a running location, the panel restores the previous configuration. Stopped locations are checked on startup.
+In **Add location** or **Edit**, choose the output engine. Psiphon is the default for existing and new locations. WARP keeps the same Location ID, credentials, allowed addresses, and proxy ports. Use SOCKS5 (including UDP), HTTP forward/CONNECT or both. A switch can interrupt existing connections. If activation fails during a switch on a running location, the panel restores the previous configuration. Stopped locations are checked on startup.
 
 - **Psiphon** carries customer traffic as before. Native Smart, pool and SSH controls apply to this mode.
 - **WARP with a country** uses the existing Psiphon deployment as a temporary regional proxy for the handshake. Aether moves the H3 connection onto direct UDP to Cloudflare. RegionHop releases the helper and verifies WARP before serving. A successful migration does not guarantee an exit country.
@@ -29,3 +29,5 @@ RegionHop's install and update procedures fetch the pinned [Aether release](http
 First WARP use registers a MASQUE device with Cloudflare. Its private identity is stored in the location data directory as warp.toml (0600), reused on restart and preserved on updates. Recovery can ask Aether to refresh an existing identity or replace a refused one. Failed repairs retain the previous file. The portable panel backup includes engine settings, not device keys. Restoring onto a fresh host can register a new device. Removing a location removes its local data, without remote device revocation. Do not post identities or deployment configs in support requests.
 
 Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.
+
+Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.

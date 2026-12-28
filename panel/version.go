@@ -90,8 +90,8 @@ func checkForUpdateNow() {
 // caches the result; the dashboard reads the cache so page loads never block
 // on a network call to GitHub.
 func startUpdateChecker(interval time.Duration) {
-	checkForUpdateNow()
 	go func() {
+		checkForUpdateNow()
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for range t.C {

@@ -512,13 +512,11 @@ func parseVLESSOrTrojan(link, proto string) (map[string]any, error) {
 		if f := q.Get("flow"); f != "" {
 			user["flow"] = f
 		}
-		settings = map[string]any{"vnext": []any{map[string]any{
-			"address": u.Hostname(), "port": port, "users": []any{user},
-		}}}
+		user["address"] = u.Hostname()
+		user["port"] = port
+		settings = user
 	} else {
-		settings = map[string]any{"servers": []any{map[string]any{
-			"address": u.Hostname(), "port": port, "password": u.User.Username(),
-		}}}
+		settings = map[string]any{"address": u.Hostname(), "port": port, "password": u.User.Username()}
 	}
 	defaultSec := "none"
 	if proto == "trojan" {
@@ -582,11 +580,8 @@ func parseVMess(link string) (map[string]any, error) {
 		serviceName: str("path"), defaultHost: str("add"),
 	})
 	return map[string]any{
-		"protocol": "vmess",
-		"settings": map[string]any{"vnext": []any{map[string]any{
-			"address": str("add"), "port": port,
-			"users": []any{map[string]any{"id": str("id"), "alterId": aid, "security": firstNonEmpty(str("scy"), "auto")}},
-		}}},
+		"protocol":       "vmess",
+		"settings":       map[string]any{"address": str("add"), "port": port, "id": str("id"), "alterId": aid, "security": firstNonEmpty(str("scy"), "auto")},
 		"streamSettings": stream,
 	}, nil
 }
@@ -631,9 +626,9 @@ func parseShadowsocks(link string) (map[string]any, error) {
 	}
 	return map[string]any{
 		"protocol": "shadowsocks",
-		"settings": map[string]any{"servers": []any{map[string]any{
+		"settings": map[string]any{
 			"address": u.Hostname(), "port": port, "method": method, "password": password,
-		}}},
+		},
 	}, nil
 }
 

@@ -7,7 +7,7 @@ import (
 )
 
 func TestFindFreePortSkipsPortsInUseByOtherSoftware(t *testing.T) {
-	// Hold a real listener (as a 3x-ui panel would) on the first candidate.
+	// Hold a real listener on the first candidate.
 	l, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Skip("cannot listen:", err)

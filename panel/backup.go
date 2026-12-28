@@ -141,9 +141,6 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	invalidateRows()
-	if a.onLocationChanged != nil {
-		a.onLocationChanged()
-	}
 
 	data := credsTemplateData(a.creds, false, "")
 	data["ImportResult"] = result
