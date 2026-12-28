@@ -42,6 +42,15 @@ func TestWarpEngineTransition(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := f.get(t, "old")
+		next = got
+		settings := got.warpSettings()
+		settings.Provider = "hola"
+		next.Warp = &settings
+		blocked := errors.New("Hola temporarily blocked")
+		m.verifySwitch = func(Tunnel) error { return blocked }
+		if _, err := save(); !errors.Is(err, blocked) || f.get(t, "old").warpSettings().Provider != "" || f.states["old"] != "active" {
+			t.Fatal("bootstrap rollback", err)
+		}
 		if !got.httpEnabled() || got.HTTPPort != 17812 || got.SocksPort != 17811 || got.LegacyHTTP != nil || got.Engine != warpEngine {
 			t.Fatalf("migration: %+v", got)
 		}

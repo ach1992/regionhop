@@ -1,11 +1,8 @@
 name: Build and attach release binaries
 
-# Builds psi-panel, ConsoleClient and hola-proxy for every architecture regionhop's
-# installer knows how to auto-detect (see install.sh's detect_arch), packs
-# each architecture's pair into one regionhop-linux-<arch>.tar.gz, and
-# uploads those to the GitHub release matching the pushed tag -- one
-# download per architecture instead of two, per install.sh's
-# download_release_bundle. Runs on a real Linux runner because
+# Builds psi-panel, ConsoleClient and hola-proxy for the installer targets.
+# Packs them with Xray and their licenses into regionhop-linux-<arch>.tar.gz
+# and attaches each bundle to the matching GitHub release. Runs on Linux because
 # ConsoleClient's dependencies (blake3, psiphon-tls/fips140, etc.) use
 # hand-written assembly that some Go toolchains can't cross-compile
 # reliably from other host OSes.

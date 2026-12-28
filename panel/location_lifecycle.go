@@ -324,7 +324,7 @@ func (m locationManager) save(input Tunnel, editID string) (int, error) {
 			err = e
 		} else {
 			err = m.ready(effective)
-			if err == nil && m.verifySwitch != nil && ((previous == nil && input.Engine == warpEngine) || (previous != nil && previous.Engine != input.Engine)) {
+			if err == nil && m.verifySwitch != nil && needsExitCheck(previous, input) {
 				err = m.verifySwitch(effective)
 			}
 		}
@@ -482,4 +482,15 @@ func (a *app) locationAction(id, action string) error {
 	}
 	invalidateRows()
 	return err
+}
+
+func needsExitCheck(previous *Tunnel, next Tunnel) bool {
+	if previous == nil {
+		return next.Engine == warpEngine
+	}
+	if previous.Engine != next.Engine {
+		return true
+	}
+	return next.Engine == warpEngine && next.Region != "" &&
+		(previous.Region == "" || previous.warpSettings().Provider != next.warpSettings().Provider)
 }
