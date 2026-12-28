@@ -175,8 +175,8 @@ Open the panel URL printed at the end of setup, sign in, and:
 
 ## Throughput diagnostics and Smart Optimization
 
-For Download and Upload the dashboard defaults to **Capacity** with four
-parallel connections. Select 1, 4 or 8 connections and a 5 or 10 second
+For Download and Upload the dashboard keeps **Quick** as the default.
+**Capacity** can saturate a busy link and affect existing connections. Select 1, 4 or 8 connections and a 5 or 10 second
 window. Each flow reuses its own HTTPS transport through the selected
 location. The first 2 seconds warm up the route. Average and peak use
 complete one-second intervals after warm-up. Peak is the best aligned

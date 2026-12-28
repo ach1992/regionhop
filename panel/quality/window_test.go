@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,12 +27,16 @@ func TestWindowTransfers(t *testing.T) {
 			b, dial, tls, calls := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "POST" {
 					n, _ := io.Copy(io.Discard, r.Body)
-					time.Sleep(300 * time.Millisecond)
+					time.Sleep(420 * time.Millisecond)
 					w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
 					w.WriteHeader(204)
 				} else {
 					n, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
-					time.Sleep(600 * time.Millisecond)
+					time.Sleep(550 * time.Millisecond)
+					w.WriteHeader(200)
+					io.CopyN(w, zeros{}, n/2)
+					time.Sleep(200 * time.Millisecond)
+					n -= n / 2
 					io.CopyN(w, zeros{}, n)
 				}
 			})
@@ -86,5 +91,76 @@ func TestWindowRetainsReceiptsOnFailure(t *testing.T) {
 	r := runWindow(context.Background(), b, Upload, WindowOptions{1, 5, 2 << 20}, dial, tls, 300*time.Millisecond)
 	if r.OK || r.Bytes != 512<<10 || r.AttemptedBytes != 1536<<10 || r.Completed != 0 || r.Mbps != nil || r.Window != nil || r.Error != "speed test origin HTTP 403" {
 		t.Fatalf("%+v", r)
+	}
+}
+func TestWindowDelayedReceipt(t *testing.T) {
+	b, dial, tls, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		if n == 768<<10 {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
+		w.WriteHeader(204)
+	})
+	r := runWindow(context.Background(), b, Upload, WindowOptions{1, 5, 1 << 20}, dial, tls, 250*time.Millisecond)
+	if r.OK || r.Bytes != 1<<20 || r.Mbps != nil || r.Error != "insufficient measured payload or duration" {
+		t.Fatal(r)
+	}
+}
+func TestWindowFairShare(t *testing.T) {
+	for _, d := range []Direction{Upload, Download} {
+		t.Run(string(d), func(t *testing.T) {
+			var active atomic.Int32
+			ready := make(chan struct{})
+			b, dial, tls, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				n := r.ContentLength
+				if d == Download {
+					n, _ = strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+				} else {
+					io.Copy(io.Discard, r.Body)
+				}
+				if n == 384<<10 {
+					if active.Add(1) == 8 {
+						close(ready)
+					}
+					select {
+					case <-ready:
+					case <-r.Context().Done():
+						return
+					case <-time.After(2 * time.Second):
+						return
+					}
+				}
+				if d == Download {
+					io.CopyN(w, zeros{}, n)
+				} else {
+					w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
+					w.WriteHeader(204)
+				}
+			})
+			r := runWindow(context.Background(), b, d, WindowOptions{8, 5, 4 << 20}, dial, tls, 700*time.Millisecond)
+			if active.Load() != 8 || r.Bytes != 4<<20 || r.Completed != 8 {
+				t.Fatalf("%+v active=%d", r, active.Load())
+			}
+		})
+	}
+}
+func TestWindowTruncatedDownload(t *testing.T) {
+	for _, flows := range []int{1, 4} {
+		var calls atomic.Int32
+		b, dial, tls, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				io.CopyN(w, zeros{}, 32<<10)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+		})
+		r := runWindow(context.Background(), b, Download, WindowOptions{flows, 5, 8 << 20}, dial, tls, time.Second)
+		if r.Bytes != 32<<10 || r.OK || r.Mbps != nil || r.Completed != 0 || r.Error == "" {
+			t.Fatal(r)
+		}
 	}
 }

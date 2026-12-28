@@ -51,16 +51,16 @@
       </div>
       <div class="speed-controls" id="probe-aggregate-label" hidden>
         <select id="probe-aggregate" aria-label="{{t .Lang "probe.throughput"}}">
+          <option value="quick">{{t .Lang "probe.quick"}}</option>
           <option value="4">{{t .Lang "probe.capacity"}} · 4 {{t .Lang "probe.flows"}}</option>
           <option value="1">{{t .Lang "probe.capacity"}} · 1</option>
           <option value="8">{{t .Lang "probe.capacity"}} · 8</option>
-          <option value="quick">{{t .Lang "probe.quick"}}</option>
           <option value="aggregate">{{t .Lang "probe.quick"}} · {{t .Lang "probe.aggregate"}}</option>
         </select>
         <div id="probe-window" class="speed-controls">
           <select id="probe-seconds" aria-label="{{t .Lang "probe.duration"}}"><option value="5">5 s</option><option value="10">10 s</option></select>
           <select id="probe-origin" dir="ltr" aria-label="{{t .Lang "probe.destination"}}">{{range $i,$v := .Capacity.Origins}}<option value="{{$i}}">{{$v}}</option>{{end}}</select>
-          <small>{{if .Capacity.Error}}{{.Capacity.Error}}{{else}}{{t .Lang "probe.warm"}} 2 s · {{t .Lang "probe.cap"}} {{.Capacity.MiB}} MiB{{end}}</small>
+          <small>{{if .Capacity.Error}}{{.Capacity.Error}}{{else}}{{t .Lang "probe.load"}} · {{t .Lang "probe.warm"}} 2 s · {{t .Lang "probe.cap"}} {{.Capacity.MiB}} MiB{{end}}</small>
         </div>
       </div>
       <button type="button" class="btn-muted btn-sm" id="probe-test-all">{{t .Lang "probe.testall"}}</button>

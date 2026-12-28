@@ -86,48 +86,58 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 	// Reserve bytes before starting requests. Share the cap across all flows,
 	// including warm-up and any requests still draining at the window boundary.
 	var mu sync.Mutex
-	remaining := o.Limit
+	var lastPayload time.Time
 	type flowResult struct {
-		accepted, attempted int64
-		err                 error
+		accepted, attempted, reserved int64
+		err                           error
 	}
 	done := make(chan flowResult, o.Flows)
 	start := time.Now()
 	m := meter{start.Add(warm), make([]int64, o.Seconds)}
 	end := m.start.Add(time.Duration(o.Seconds) * time.Second)
-	progress := func(n int) { mu.Lock(); m.add(time.Now(), n); mu.Unlock() }
-	for range o.Flows {
+	progress := func(n int) { mu.Lock(); lastPayload = time.Now(); m.add(lastPayload, n); mu.Unlock() }
+	// Split the cap before launching workers. A fast worker must not spend
+	// another connection's allowance during either phase.
+	for i := range o.Flows {
 		go func() {
+			limit := o.Limit / int64(o.Flows)
+			if int64(i) < o.Limit%int64(o.Flows) {
+				limit++
+			}
+
 			c, closeClient := tunnelClient(ctx, u, dial, config, true)
 			var f flowResult
 			defer func() { closeClient(); done <- f }()
 			for ctx.Err() == nil && time.Now().Before(end) {
-				mu.Lock()
-				now := time.Now()
-				if now.Before(m.start) && remaining <= o.Limit-o.Limit/4 {
-					mu.Unlock()
-					select {
-					case <-ctx.Done():
-					case <-time.After(time.Until(m.start)):
-					}
-					continue
-				}
-				size := min(chunk, remaining)
-				if now.Before(m.start) {
-					size = min(size, remaining-(o.Limit-o.Limit/4), o.Limit/int64(4*o.Flows))
-				}
-				remaining -= size
-				mu.Unlock()
-				if size == 0 {
+				left := limit - f.reserved
+				if left == 0 {
 					break
 				}
+				size := min(chunk, left)
+				if time.Now().Before(m.start) {
+					available := limit/4 - f.reserved
+					if available == 0 {
+						select {
+						case <-ctx.Done():
+						case <-time.After(time.Until(m.start)):
+						}
+						continue
+					}
+					size = min(size, available)
+				}
+				f.reserved += size
 				s := transferProgress(ctx, c, u, d, size, controlled, progress)
 				f.attempted += s.n
+				if d == Download {
+					f.accepted += s.n
+				}
 				if s.err != nil {
 					f.err = s.err
 					return
 				}
-				f.accepted += s.n
+				if d == Upload {
+					f.accepted += s.n
+				}
 			}
 			f.err = ctx.Err()
 		}()
@@ -138,6 +148,7 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 			r.AttemptedBytes += s.attempted
 		}
 		r.Bytes += s.accepted
+		r.ExpectedBytes += s.reserved
 		if s.err == nil && s.accepted > 0 {
 			r.Completed++
 		} else if s.err != nil && r.Error == "" {
@@ -147,13 +158,17 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 	}
 	finish := time.Now()
 	r.DurationMs = finish.Sub(start).Seconds() * 1000
-	r.ExpectedBytes = o.Limit - remaining
+
 	if r.Error != "" {
 		return
 	}
 	if ctx.Err() != nil {
 		r.Error = ctx.Err().Error()
 		return
+	}
+	// Waiting for an upload receipt cannot extend a capped sample.
+	if r.ExpectedBytes == o.Limit {
+		finish = lastPayload
 	}
 	w := m.result(finish)
 
