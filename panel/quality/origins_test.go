@@ -136,3 +136,27 @@ func TestCapacityUploadFallback(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestUploadPreflightRefusal(t *testing.T) {
+	for _, code := range []int{405, 411} {
+		var first atomic.Int64
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			n, _ := io.Copy(io.Discard, r.Body)
+			w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
+			w.WriteHeader(204)
+		}
+		pool, d, c := poolFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.ContentLength == 0 {
+				w.WriteHeader(code)
+				return
+			}
+			first.Add(r.ContentLength)
+			handler(w, r)
+		}, handler)
+		b := DefaultBudget()
+		r := measurePool(context.Background(), b, Mode{Upload, false}, nil, d, pool, c)
+		if !r.OK || (code == 405 && (first.Load() != 0 || r.Origin != pool[1].origin)) || (code == 411 && first.Load() != b.UploadBytes) {
+			t.Fatal(code, first.Load(), r)
+		}
+	}
+}

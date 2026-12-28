@@ -37,13 +37,14 @@ for(const id of ["probe-window","probe-origin","probe-seconds"]) ids[id]=new Ele
 aggregate.value="quick";
 const requests = [];
 vm.runInNewContext(source, {
+  AbortController, setTimeout, clearTimeout,
   document: {
     getElementById: id => ids[id],
     querySelectorAll: selector => selector.includes("latency") ? rows.map(r=>r.output) :
       selector.includes("check-btn") ? rows.map(r=>r.button) : rows.map(r=>r.tr),
     createElement: () => new Element(),
   },
-  fetch: url => new Promise(resolve => requests.push({url, resolve: value => resolve({json: async()=>value})})),
+  fetch: (url, opts) => new Promise(resolve => requests.push({url, signal:opts.signal, raw:resolve, resolve: value => resolve({json: async()=>value})})),
 });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const select = mode => tabs.events.click({target:modeButtons.find(b=>b.attrs["data-mode"]===mode)});
@@ -55,6 +56,7 @@ assert.equal(modeButtons.find(b => b.attrs["data-mode"] === "upload").attrs["ari
 rows[0].button.events.click();
 assert.match(requests[0].url, /mode=upload$/);
 select("download"); select("upload"); // a stale response cannot repopulate even the same mode
+assert.equal(requests[0].signal.aborted,true);
 requests.shift().resolve(speed("upload"));
 await flush();
 assert.equal(rows[0].output.textContent, "—");
@@ -78,6 +80,7 @@ all.events.click();
 await flush();
 assert.equal(requests.length,1);
 select("real");
+assert.equal(requests[0].signal.aborted,true);
 requests.shift().resolve(speed("download"));
 await flush();
 assert.equal(requests.length,0);
@@ -133,3 +136,15 @@ assert.match(requests[0].url,/origin=auto$/);
 requests.shift().resolve(speed("download",{proxyProtocol:"socks",origin:"https://second.example"}));
 await flush();
 assert.match(rows[0].output.textContent,/socks · second\.example/);
+
+for (const [response, expected] of [
+  [{ok:false,status:502},"HTTP 502"],
+  [{json:async()=>{throw new SyntaxError()}},"probe.invalid"],
+  [{json:async()=>({})},"probe.invalid"]
+]) {
+  rows[0].button.events.click();
+  requests.shift().raw(response);
+  await flush();
+  assert.equal(rows[0].output.textContent,expected);
+  assert.equal(rows[0].button.disabled,false);
+}

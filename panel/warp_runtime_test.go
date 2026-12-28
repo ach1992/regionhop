@@ -98,3 +98,25 @@ func TestWarpIntervals(t *testing.T) {
 		t.Fatal("country policy")
 	}
 }
+
+func TestCountryCorrectionClearsTransientFailure(t *testing.T) {
+	d := WarpDetails{State: "correcting", Reason: "country mismatch", Error: "candidate failed", Since: 42, Region: "CH"}
+	d.connected()
+	if d.State != "connected" || d.Error != "" || d.Reason != "" || d.Since != 42 {
+		t.Fatal(d)
+	}
+	d.Region = ""
+	var r row
+	r.setWarp(d)
+	if r.Status != "active" || r.ExitRegion == exitRegionLabel("CH") {
+		t.Fatal("unverified geography retained")
+	}
+}
+
+func TestCorrectionReplacementStatus(t *testing.T) {
+	d := WarpDetails{State: "correcting", Reason: "country mismatch", Error: "failed candidate", Since: 15}
+	d.activated(warpState{country: "CH", up: true, verified: true}, time.Unix(50, 0))
+	if d.State != "connected" || d.Region != "CH" || d.Since != 50 || d.Checked != 50 || d.Recovered != 50 || d.Reason != "" || d.Error != "" {
+		t.Fatal(d)
+	}
+}

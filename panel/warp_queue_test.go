@@ -5,11 +5,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"psi-panel/quality"
+	"strconv"
+
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,9 +30,11 @@ func TestWarpQueueLab(t *testing.T) {
 	if os.Getenv("REGIONHOP_QUEUE_LAB") != "1" {
 		t.Skip("opt-in real-time queue test")
 	}
-	for _, flows := range []int{0, 1, 4} {
+	for _, flows := range []int{0, 1, 4, 8} {
 		t.Run(fmt.Sprint(flows), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			size := 1 << 20
+
 			var mu sync.Mutex
 			var tail time.Time
 			var uploaded atomic.Int64
@@ -36,7 +45,7 @@ func TestWarpQueueLab(t *testing.T) {
 				if r.Method == http.MethodPost {
 					var err error
 					n, err = io.Copy(io.Discard, r.Body)
-					if err != nil || n != 1<<20 {
+					if err != nil || n <= 0 || n > int64(size) {
 						w.WriteHeader(400)
 						return
 					}
@@ -61,6 +70,7 @@ func TestWarpQueueLab(t *testing.T) {
 				case <-ctx.Done():
 				case <-r.Context().Done():
 				case <-time.After(wait):
+					w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
 					w.WriteHeader(204)
 				}
 			}))
@@ -79,24 +89,48 @@ func TestWarpQueueLab(t *testing.T) {
 			p := client()
 			uploads := client()
 			var wg sync.WaitGroup
-			for range flows {
-				wg.Add(1)
+			if flows == 8 {
+				// Use an isolated trust store so the production TLS client can
+				// validate the loopback fixture without replacing global roots.
+				path := filepath.Join(t.TempDir(), "ca.pem")
+				if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+					t.Fatal(err)
+				}
+				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQueueCapacityClient$", "-test.v")
+				child.Env = append(os.Environ(), "SSL_CERT_FILE="+path, "RH_QUEUE_ADDR="+addr)
+				finished := make(chan error, 1)
 				go func() {
-					defer wg.Done()
-					for ctx.Err() == nil {
-						req, _ := http.NewRequestWithContext(ctx, "POST", "https://upload.test/", bytes.NewReader(make([]byte, 1<<20)))
-						resp, err := uploads.client.Do(req)
-						if err != nil {
-							return
-						}
-						resp.Body.Close()
-						if resp.StatusCode != 204 {
-							return
-						}
+					out, err := child.CombinedOutput()
+					if err != nil {
+						err = fmt.Errorf("%w: %s", err, out)
+					}
+					finished <- err
+				}()
+				defer func() {
+					if err := <-finished; err != nil {
+						t.Error(err)
 					}
 				}()
+			} else {
+				for range flows {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for ctx.Err() == nil {
+							req, _ := http.NewRequestWithContext(ctx, "POST", "https://upload.test/", bytes.NewReader(make([]byte, size)))
+							resp, err := uploads.client.Do(req)
+							if err != nil {
+								return
+							}
+							resp.Body.Close()
+							if resp.StatusCode != 204 {
+								return
+							}
+						}
+					}()
+				}
+				defer func() { cancel(); wg.Wait() }()
 			}
-			defer func() { cancel(); wg.Wait() }()
 			for range flows {
 				select {
 				case <-enqueued:
@@ -122,4 +156,24 @@ func TestWarpQueueLab(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQueueCapacityClient(t *testing.T) {
+	addr := os.Getenv("RH_QUEUE_ADDR")
+	if addr == "" {
+		t.Skip("queue subprocess")
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		t.Fatal("expected loopback")
+	}
+	b := quality.DefaultBudget()
+	b.Origin = "https://example.com"
+	r := quality.MeasureWindow(context.Background(), b, quality.Upload, quality.WindowOptions{Flows: 8, Seconds: 5, Limit: 128 << 20}, func(ctx context.Context, _ string) (net.Conn, error) {
+		return socks5Connect(ctx, proxyEndpoint{Address: addr}, "upload.test", 443)
+	})
+	if !r.OK || r.Completed != 8 || r.Confirmation != "receipt" {
+		t.Fatalf("%+v", r)
+	}
+	t.Log(r.Bytes)
 }

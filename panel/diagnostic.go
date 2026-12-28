@@ -256,7 +256,23 @@ func (g *diagnosticGuard) dial(ctx context.Context, address string) (net.Conn, e
 		g.invalid = true
 		return nil, errChangedProxy
 	}
-	conn, err := dialOwnedService(ctx, unitName(g.name), g.expected.runtime, address, func(string) (serviceRuntime, error) { return g.app.locations().runtime(g.name) })
+	// Do not serialize unrelated locations behind ss or the accept wait.
+	// No credentials are sent until the pinned socket and snapshot both pass.
+	runtime := g.app.locations().runtime
+	g.app.mu.Unlock()
+	conn, err := dialOwnedService(ctx, unitName(g.name), g.expected.runtime, address, func(string) (serviceRuntime, error) { return runtime(g.name) })
+	g.app.mu.Lock()
+	if err == nil {
+		if !g.currentLocked() {
+			conn.Close()
+			g.invalid = true
+			return nil, errChangedProxy
+		}
+		if ctx.Err() != nil {
+			conn.Close()
+			return nil, ctx.Err()
+		}
+	}
 	if errors.Is(err, errUnownedProxy) || errors.Is(err, errChangedProxy) {
 		g.invalid = true
 	}

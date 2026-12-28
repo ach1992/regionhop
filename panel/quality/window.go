@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
-
 	"sync"
 	"time"
 )
@@ -71,6 +70,29 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 func (o WindowOptions) valid() bool {
 	return (o.Flows == 1 || o.Flows == 4 || o.Flows == 8) && (o.Seconds == 3 || o.Seconds == 5) && o.Limit >= int64(4*o.Flows)
 }
+
+// Start conservatively on an unknown path. Increase only on quick
+// acknowledgements, and shrink slow or final transfers. LibreSpeed GETs
+// must remain whole MiB. The total byte cap and deadline never change.
+type windowChunk struct{ size, floor, ceiling int64 }
+
+func initialChunk(d Direction, flows int, libre bool) windowChunk {
+	c := windowChunk{floor: 64 << 10, ceiling: 4 << 20}
+	if d == Upload {
+		c.ceiling = 1 << 20
+	} else if libre {
+		c.floor = 1 << 20
+	}
+	c.size = max(c.floor, min(c.ceiling, (2<<20)/int64(flows)))
+	return c
+}
+func (c *windowChunk) next(elapsed, remaining time.Duration) {
+	if elapsed >= time.Second || remaining <= elapsed {
+		c.size = max(c.floor, c.size/2)
+	} else if remaining > elapsed {
+		c.size = min(c.ceiling, c.size*2)
+	}
+}
 func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions, dial Dial, config *tls.Config, warm time.Duration, libre bool) (r Result) {
 	if err := b.Validate(); err != nil {
 		r.Error = err.Error()
@@ -88,10 +110,6 @@ func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions
 	ctx, cancel := context.WithTimeout(parent, b.Timeout)
 	defer cancel()
 	r.Flows = o.Flows
-	chunk := int64(4 << 20)
-	if d == Upload {
-		chunk = 1 << 20
-	}
 	// Reserve bytes before starting requests. Share the cap across all flows,
 	// including warm-up and any requests still draining at the window boundary.
 	var mu sync.Mutex
@@ -116,14 +134,16 @@ func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions
 
 			c, closeClient := tunnelClient(ctx, u, dial, config, true)
 			var f flowResult
+			chunk := initialChunk(d, o.Flows, libre)
 			defer func() { closeClient(); done <- f }()
 			for ctx.Err() == nil && time.Now().Before(end) {
 				left := limit - f.reserved
 				if left == 0 {
 					break
 				}
-				size := min(chunk, left)
-				if time.Now().Before(m.start) {
+				size := min(chunk.size, left)
+				warming := time.Now().Before(m.start)
+				if warming {
 					available := limit/4 - f.reserved
 					if libre && d == Download {
 						available = available >> 20 << 20
@@ -137,8 +157,14 @@ func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions
 					}
 					size = min(size, available)
 				}
+				// Finish a small capped sample in one request when possible.
+				if left <= chunk.ceiling && left <= 2*size && !warming {
+					size = left
+				}
 				f.reserved += size
+				sent := time.Now()
 				s := transferProgress(ctx, c, u, d, size, controlled, progress, libre)
+				chunk.next(time.Since(sent), time.Until(end))
 				f.attempted += s.n
 				if d == Download {
 					f.accepted += s.n
@@ -185,7 +211,15 @@ func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions
 	}
 	w := m.result(finish)
 
-	if w.PeakMbps == nil || w.MeasuredBytes == 0 || r.Bytes != r.ExpectedBytes {
+	if w.PeakMbps == nil && r.Bytes == o.Limit {
+		r.Error = "byte cap reached before one full second of measurement"
+		return
+	}
+	if w.PeakMbps != nil && w.MeasuredBytes == 0 {
+		r.Error = "no payload during measurement window"
+		return
+	}
+	if w.PeakMbps == nil || r.Bytes != r.ExpectedBytes || r.Completed != r.Flows {
 		r.Error = "insufficient measured payload or duration"
 		return
 	}

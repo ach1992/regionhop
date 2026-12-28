@@ -130,7 +130,7 @@ func (c *exitDNS) fill(name string, wait chan struct{}) {
 		}
 		return
 	}
-	if len(c.entries) >= 1024 {
+	if _, replacing := c.entries[name]; !replacing && len(c.entries) >= 1024 {
 		for key, v := range c.entries {
 			if !time.Now().Before(v.expires) {
 				delete(c.entries, key)

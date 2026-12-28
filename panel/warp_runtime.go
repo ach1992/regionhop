@@ -23,6 +23,30 @@ type WarpDetails struct {
 	PID                              int
 }
 
+// A live worker can recover its target country without a replacement.
+// Do not carry failed correction attempts into a healthy status.
+func (d *WarpDetails) connected() {
+	if d.State == "correcting" {
+		d.Reason = ""
+		d.Error = ""
+	}
+	d.State = "connected"
+}
+
+func (d *WarpDetails) activated(next warpState, now time.Time) {
+	if d.Reason != "" || d.Error != "" {
+		d.Recovered = now.Unix()
+		if d.Reason == "" {
+			d.Reason = "connection retry"
+		}
+	}
+	d.Region = next.country
+	d.IP = next.ip
+	d.Since = now.Unix()
+	d.Checked = d.Since
+	d.connected()
+}
+
 func warpDetails(name string) WarpDetails {
 	var d WarpDetails
 	if !validName(name) {
@@ -331,7 +355,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					p.resetDNS(state)
 					d.Region = state.country
 					d.IP = state.ip
-					warpNotice("ConnectedServerRegion", "serverRegion", state.country)
+					if state.country != "" {
+						warpNotice("ConnectedServerRegion", "serverRegion", state.country)
+					}
 					warpNotice("Tunnels", "count", 1)
 				}
 			}
@@ -354,7 +380,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					d.State = "correcting"
 					d.Reason = "country mismatch"
 				} else {
-					d.State = "connected"
+					d.connected()
 				}
 				save()
 				if !needs {
@@ -457,23 +483,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		candidate.resetDNS(next)
 		f.active.Store(candidate)
 		now := time.Now()
-		if d.Reason != "" || d.Error != "" {
-			d.Recovered = now.Unix()
-			if d.Reason == "" {
-				d.Reason = "connection retry"
-			}
-		}
-		d.Region = next.country
-		d.IP = next.ip
-		d.Since = now.Unix()
-		d.Checked = d.Since
-		d.State = "connected"
+		d.activated(next, now)
 		retry = time.Time{}
 		if candidate.fallback {
 			d.State = "fallback"
 			retry = now.Add(retryInterval)
 		}
-		warpNotice("ConnectedServerRegion", "serverRegion", next.country)
+		if next.country != "" {
+			warpNotice("ConnectedServerRegion", "serverRegion", next.country)
+		}
 		warpNotice("Tunnels", "count", 1)
 		save()
 		if p != nil {

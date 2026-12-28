@@ -45,7 +45,8 @@ Country checks use Cloudflare trace over the location proxy. If the first lookup
 
 Health probes reuse connections within one worker generation. They stagger two HTTPS destinations. After a 2–4 second miss, the manager schedules a fresh confirmation after 250 ms. Requests still in flight retain their place in the queue while the independent confirmation runs for up to 4 seconds. The first valid response from either round establishes reachability only. It cannot verify WARP or the country. Worker exit or replacement cancels outstanding checks.
 
-The two rounds share the original recovery window. When neither responds, recovery still runs even during a speed test. A congested path that delays every response beyond the entire window is indistinguishable from an outage. Avoid saturating active exits when testing. The log distinguishes a delayed response during confirmation from a second miss.
+The two rounds share the original recovery window. When neither responds, recovery still runs even during a speed test. A congested path that delays every response beyond the entire window is indistinguishable from an outage. Capacity adjusts transfer sizes to reduce queueing. It cannot guarantee that
+health checks will pass on every congested route. Avoid saturating active exits when testing. The log distinguishes a delayed response during confirmation from a second miss.
 
 For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker caches IPv4 answers in memory by default. Queries go to 1.1.1.1 via that worker's SOCKS5 UDP relay. No system resolver is needed. A worker change, observed exit IP or country change, or shutdown invalidates the cache. Psiphon fallback, literal IPs and client UDP bypass it.
 

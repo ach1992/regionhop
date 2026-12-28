@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -328,5 +329,71 @@ func TestDiagnosticInterruptedInspection(t *testing.T) {
 	}
 	if listenerOwned(ctx, os.Getpid(), 12345) {
 		t.Fatal("canceled inspection granted access")
+	}
+}
+
+func TestDiagnosticSlowAcceptDoesNotBlockPanel(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a, _, input, _ := diagnosticFixture(t, "socks5", l.Addr().(*net.TCPAddr).Port)
+	e, err := a.diagnosticEndpoint(input.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		close(started)
+		io.Copy(io.Discard, c)
+	}()
+	dir := t.TempDir()
+	ss, err := exec.LookPath("ss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$2\" = -tnp ]; then touch " + dir + "/checking; sleep 0.5; fi\nexec " + ss + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "ss"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	done := make(chan error, 1)
+	go func() {
+		c, err := e.guard.dial(context.Background(), e.Address)
+		if c != nil {
+			c.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("accept timeout")
+	}
+	for end := time.Now().Add(time.Second); ; {
+		if _, err := os.Stat(dir + "/checking"); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("inspection timeout")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	a.mu.Lock()
+	a.mu.Unlock()
+	wait := time.Since(start)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Log("panel wait", wait)
+	if wait > 250*time.Millisecond {
+		t.Fatal("blocked unrelated operations")
 	}
 }

@@ -186,12 +186,19 @@ Upload samples track application body reads, subject to subsequent HTTP
 acceptance or receipt validation. They do not measure arrival time at the
 remote host. Incomplete requests invalidate the speed.
 
-Capacity requests use up to 4 MiB per GET and 1 MiB per POST. In-flight
+Capacity starts with smaller requests on parallel connections and adjusts
+each request to recent completion times. The maximum is 4 MiB per GET
+and 1 MiB per POST. Changing the test selection cancels pending dashboard
+speed requests and skips the rest of the old Test All queue. A waiting
+message after the selected interval means the result is still pending,
+including possible retries or final receipt checks. In-flight
 requests finish validation after the window, within the overall timeout.
 Set `REGIONHOP_SPEED_CAP_MIB` to change the total payload cap per exit
 (default 128 MiB including warm-up, at most a quarter reserved during
 warm-up). Test All runs sequentially and can consume this much per exit.
-A capped window reports its actual duration or an error if too short.
+A capped window reports complete seconds only. If the cap is reached
+before one complete second, use Quick or fewer flows. No rate is inferred
+from unconfirmed bytes.
 Manual Quick and Capacity (Auto) try speed.cloudflare.com first. If the
 endpoint refuses the test (403, 429 or 5xx) or a request fails before any
 payload, they can try the LibreSpeed servers ams.speedtest.clouvider.net
@@ -210,7 +217,9 @@ built-in alternatives. `REGIONHOP_SPEED_ORIGINS` adds comma-separated
 trusted HTTPS endpoints implementing the controlled protocol below and
 also disables built-in alternatives. The browser sends only auto or an
 index. All attempts share one deadline. With alternatives, uploads first
-probe with an empty POST. Measurement excludes rejected attempts and
+probe with an empty POST. An explicit method refusal (405) skips that
+upload destination. A server that requires a nonempty request can still
+receive a payload. Measurement excludes rejected attempts and
 preflight. No retry follows payload transfer or failed receipt validation.
 LibreSpeed downloads require whole MiB per request. Incompatible Quick
 sizes skip these servers and Capacity rounds the per-flow cap down to
