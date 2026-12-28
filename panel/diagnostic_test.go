@@ -263,3 +263,70 @@ func TestDiagnosticConfigMismatch(t *testing.T) {
 		t.Fatal("mismatched installed config accepted")
 	}
 }
+
+func TestDiagnosticBatchCancellation(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a, _, input, state := diagnosticFixture(t, "socks5", l.Addr().(*net.TCPAddr).Port)
+	e, err := a.diagnosticEndpoint(input.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.mu.Lock()
+	done := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			c, err := e.guard.dial(ctx, e.Address)
+			if c != nil {
+				c.Close()
+			}
+			done <- err
+		}()
+	}
+	cancel()
+	a.mu.Unlock()
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != context.Canceled {
+			t.Errorf("dial %d: %v", i, err)
+		}
+	}
+	if !e.guard.valid() {
+		t.Fatal("canceled batch invalidated unchanged proxy")
+	}
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			defer c.Close()
+			io.Copy(io.Discard, c)
+		}
+	}()
+	c, err := e.guard.dial(context.Background(), e.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	state.Invocation = "replacement"
+	if e.guard.valid() {
+		t.Fatal("service replacement went undetected")
+	}
+}
+
+func TestDiagnosticInterruptedInspection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ss"), []byte("#!/bin/sh\nexec /bin/sleep 5\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := checkListenerOwner(ctx, os.Getpid(), 12345); err != context.DeadlineExceeded {
+		t.Fatalf("interrupted inspection: %v", err)
+	}
+	if listenerOwned(ctx, os.Getpid(), 12345) {
+		t.Fatal("canceled inspection granted access")
+	}
+}
