@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,9 +24,13 @@ func TestWarpQueueLab(t *testing.T) {
 	if os.Getenv("REGIONHOP_QUEUE_LAB") != "1" {
 		t.Skip("opt-in real-time queue test")
 	}
-	for _, flows := range []int{0, 1, 4} {
+	for _, flows := range []int{0, 1, 4, 8} {
 		t.Run(fmt.Sprint(flows), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			size := 1 << 20
+			if flows == 8 {
+				size = 256 << 10
+			}
 			var mu sync.Mutex
 			var tail time.Time
 			var uploaded atomic.Int64
@@ -36,7 +41,7 @@ func TestWarpQueueLab(t *testing.T) {
 				if r.Method == http.MethodPost {
 					var err error
 					n, err = io.Copy(io.Discard, r.Body)
-					if err != nil || n != 1<<20 {
+					if err != nil || n != int64(size) {
 						w.WriteHeader(400)
 						return
 					}
@@ -84,7 +89,7 @@ func TestWarpQueueLab(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					for ctx.Err() == nil {
-						req, _ := http.NewRequestWithContext(ctx, "POST", "https://upload.test/", bytes.NewReader(make([]byte, 1<<20)))
+						req, _ := http.NewRequestWithContext(ctx, "POST", "https://upload.test/", bytes.NewReader(make([]byte, size)))
 						resp, err := uploads.client.Do(req)
 						if err != nil {
 							return

@@ -106,7 +106,9 @@ func measurePool(parent context.Context, b Budget, m Mode, o *WindowOptions, dia
 			}
 		}
 		if len(pool) > 1 && m.Direction == Upload {
-			if err := checkUpload(ctx, b, target, dial, config); unavailable(err) {
+			// An empty body can be rejected by a working upload endpoint.
+			// A method refusal explicitly rules out the payload POST.
+			if err := checkUpload(ctx, b, target, dial, config); unavailable(err) || err == statusError(http.StatusMethodNotAllowed) {
 				r = Result{Origin: target.origin, Error: err.Error()}
 				continue
 			}

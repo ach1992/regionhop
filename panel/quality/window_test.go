@@ -42,6 +42,9 @@ func TestWindowTransfers(t *testing.T) {
 			})
 			b.Timeout = 8 * time.Second
 			o := WindowOptions{4, 3, 16 << 20}
+			if d == Download {
+				o.Limit = 8 << 20
+			} // exercise cap before the window ends with smaller initial GETs
 			r := runWindow(context.Background(), b, d, o, dial, tls, 100*time.Millisecond)
 			if !r.OK || r.Bytes != o.Limit || r.Completed != 4 || r.Window == nil || !r.Window.Capped || r.Window.MeasuredBytes > r.Bytes || r.Window.PeakMbps == nil || *r.Mbps <= 0 || calls.Load() != 4 {
 				t.Fatalf("%+v calls=%d", r, calls.Load())
@@ -103,7 +106,7 @@ func TestWindowDelayedReceipt(t *testing.T) {
 		w.WriteHeader(204)
 	})
 	r := runWindow(context.Background(), b, Upload, WindowOptions{1, 5, 1 << 20}, dial, tls, 250*time.Millisecond)
-	if r.OK || r.Bytes != 1<<20 || r.Mbps != nil || r.Error != "insufficient measured payload or duration" {
+	if r.OK || r.Bytes != 1<<20 || r.Mbps != nil || r.Error != "byte cap reached before one full second of measurement" {
 		t.Fatal(r)
 	}
 }
@@ -162,5 +165,43 @@ func TestWindowTruncatedDownload(t *testing.T) {
 		if r.Bytes != 32<<10 || r.OK || r.Mbps != nil || r.Completed != 0 || r.Error == "" {
 			t.Fatal(r)
 		}
+	}
+}
+
+func TestChunkAdaptation(t *testing.T) {
+	for _, d := range []Direction{Upload, Download} {
+		c := initialChunk(d, 8, false)
+		if c.size != 256<<10 {
+			t.Fatal(c)
+		}
+		for range 8 {
+			c.next(150*time.Millisecond, 3*time.Second)
+		}
+		if c.size != c.ceiling {
+			t.Fatal(c)
+		}
+		for range 8 {
+			c.next(2*time.Second, time.Second)
+		}
+		if c.size != 64<<10 {
+			t.Fatal(c)
+		}
+	}
+	c := initialChunk(Download, 8, true)
+	c.next(2*time.Second, time.Second)
+	if c.size != 1<<20 {
+		t.Fatal(c)
+	}
+}
+func TestWindowReadDeadline(t *testing.T) {
+	b, d, c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	b.Timeout = 500 * time.Millisecond
+	r := runWindow(context.Background(), b, Download, WindowOptions{1, 3, 8 << 20}, d, c, time.Second)
+	if r.OK || r.Error != context.DeadlineExceeded.Error() || r.Bytes != 7 || r.Mbps != nil {
+		t.Fatal(r)
 	}
 }

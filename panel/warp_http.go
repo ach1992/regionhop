@@ -151,15 +151,14 @@ func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer downstream.Close()
+	tcp, ok := downstream.(*net.TCPConn)
+	if !ok {
+		return
+	}
 	stop := context.AfterFunc(r.Context(), func() { downstream.Close(); upstream.Close() })
 	defer stop()
 	if _, err = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	go func() {
-		// Preserve any bytes already read after the CONNECT header (TLS early data).
-		io.Copy(upstream, rw.Reader)
-		upstream.(*net.TCPConn).CloseWrite()
-	}()
-	io.Copy(downstream, upstream)
+	relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn), r.Context().Done())
 }

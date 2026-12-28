@@ -334,6 +334,9 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 			src = observedReader{src, progress}
 		}
 		n, err := io.Copy(io.Discard, io.LimitReader(src, size+1))
+		if err != nil && ctx.Err() != nil {
+			return sample{n, ctx.Err()}
+		}
 		if err != nil || n != size {
 			return sample{n, errors.New("incomplete or oversized download")}
 		}
@@ -345,6 +348,9 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 	// Read a small acknowledgement to completion; an oversized/failed
 	// acknowledgement is not a completed upload.
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if err != nil && ctx.Err() != nil {
+		return sample{count(), ctx.Err()}
+	}
 	if err != nil || n == 64<<10 || libre && n != 0 {
 		return sample{count(), errors.New("incomplete upload or acknowledgement")}
 	}
@@ -357,7 +363,7 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 			return sample{count(), errors.New("upload request write failed")}
 		}
 	case <-ctx.Done():
-		return sample{count(), errors.New("upload write confirmation timed out")}
+		return sample{count(), ctx.Err()}
 	}
 	if count() != size {
 		return sample{count(), errors.New("incomplete upload")}

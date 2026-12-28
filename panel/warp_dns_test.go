@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	dns "golang.org/x/net/dns/dnsmessage"
 	"net"
 	"net/netip"
@@ -246,5 +247,24 @@ func TestConnectivityPacket(t *testing.T) {
 	want := append([]byte{5, 1, 0, 4}, ip.AsSlice()...)
 	if !bytes.Equal(<-got, append(want, 1, 187)) {
 		t.Fatal("bad IPv6 CONNECT")
+	}
+}
+
+func TestFullCacheRefresh(t *testing.T) {
+	p := &warpProcess{}
+	p.resetDNS(warpState{})
+	defer p.closeDNS()
+	c := p.dns.Load()
+	ip := netip.MustParseAddr("192.0.2.1")
+	c.lookup = func(context.Context, string) (netip.Addr, time.Duration) { return ip, time.Minute }
+	for i := 0; i < 1024; i++ {
+		c.entries[fmt.Sprint(i)] = dnsEntry{ip, time.Now().Add(time.Minute), time.Now()}
+	}
+	for _, name := range []string{"0", "1", "2", "new"} {
+		c.pending[name] = make(chan struct{})
+		c.fill(name, c.pending[name])
+		if len(c.entries) != 1024 || c.entries[name].ip != ip {
+			t.Fatal(name, len(c.entries))
+		}
 	}
 }

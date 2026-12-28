@@ -317,7 +317,9 @@
     document.getElementById("probe-result-title").textContent = label;
     document.querySelectorAll('[data-role="latency"]').forEach(function (el) { el.setAttribute("data-label", label); });
   }
+  var pendingSpeed = new Set();
   function changedSelection() {
+    pendingSpeed.forEach(function (request) { request.abort(); });
     selection++;
     document.querySelectorAll('[data-role="latency"]').forEach(function (el) {
       el.textContent = "—";
@@ -357,15 +359,30 @@
     btn.disabled = true;
     latencyEl.textContent = "…";
     latencyEl.removeAttribute("title");
+    var request = speedMode(mode) ? new AbortController() : null;
+    var timer;
+    if (request) {
+      pendingSpeed.add(request);
+      if (capacity()) {
+        timer = setTimeout(function () {
+          if (selected === selection) latencyEl.textContent = {{t .Lang "probe.waiting"}};
+        }, 1500 + Number(seconds.value) * 1000);
+      }
+    }
     return fetch({{url "/tunnels/"}} + encodeURIComponent(name) + "/test?mode=" + m, {
-      method: "POST", credentials: "same-origin"
+      method: "POST", credentials: "same-origin", signal: request ? request.signal : undefined
     })
       .then(function (r) {
         if (r.redirected && new URL(r.url).pathname === {{url "/login"}}) {
           window.location.assign(r.url);
           return null;
         }
-        return r.json();
+        if (r.ok === false) return {error: "HTTP " + r.status};
+        return r.json().then(function (data) {
+          if (!data || typeof data.ok !== "boolean" || (request && !data.speed && !data.error))
+            return {error: {{t .Lang "probe.invalid"}}};
+          return data;
+        });
       })
       .then(function (res) {
         if (!res || selected !== selection || m !== currentMode()) return;
@@ -432,8 +449,13 @@
           latencyEl.appendChild(ipEl);
         }
       })
-      .catch(function () { if (selected === selection && m === currentMode()) latencyEl.textContent = timeoutMsg; })
+      .catch(function (err) {
+        if (selected !== selection || m !== currentMode()) return;
+        latencyEl.textContent = err.name === "SyntaxError" ? {{t .Lang "probe.invalid"}} : {{t .Lang "probe.failed"}};
+      })
       .finally(function () {
+        if (request) pendingSpeed.delete(request);
+        clearTimeout(timer);
         btn.classList.remove("testing");
         btn.disabled = false;
       });

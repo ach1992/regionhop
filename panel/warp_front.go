@@ -132,17 +132,7 @@ func (f *warpFront) handle(c *net.TCPConn) {
 		}
 		c.SetDeadline(time.Time{})
 		b.SetDeadline(time.Time{})
-		done := make(chan struct{})
-		go func() { io.Copy(b, c); b.CloseWrite(); close(done) }()
-		io.Copy(c, b)
-		c.CloseWrite()
-		// The upstream may have closed during a generation change.
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-		case <-p.done:
-			c.Close()
-		}
+		relayWarp(c, c, b, p.done)
 	case 3:
 		warpUDP(c, b, h[3])
 	default:
@@ -195,7 +185,7 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 	c.SetDeadline(time.Time{})
 	b.SetDeadline(time.Time{})
 
-	done := make(chan struct{}, 3)
+	done := make(chan struct{}, 4)
 	for _, control := range []*net.TCPConn{c, b} {
 		go func(conn net.Conn) { readN(conn, 1); done <- struct{}{} }(control)
 	}
@@ -214,6 +204,7 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 			if src == nil {
 				src = from
 				go func(to *net.UDPAddr) {
+					defer func() { done <- struct{}{} }()
 					buf := make([]byte, 65535)
 					for {
 						n, err := backend.Read(buf)
@@ -289,4 +280,22 @@ func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error)
 		return nil, err
 	}
 	return b, nil
+}
+
+// Forward buffered CONNECT bytes before reading from the socket. Preserve
+// half-closes, but bound the drain after the upstream finishes.
+func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stopped <-chan struct{}) {
+	done := make(chan struct{})
+	go func() { io.Copy(upstream, input); upstream.CloseWrite(); close(done) }()
+	io.Copy(client, upstream)
+	client.CloseWrite()
+	select {
+	case <-done:
+		return
+	case <-time.After(15 * time.Second):
+	case <-stopped:
+	}
+	client.Close()
+	upstream.Close()
+	<-done
 }

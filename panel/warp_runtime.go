@@ -23,6 +23,16 @@ type WarpDetails struct {
 	PID                              int
 }
 
+// A live worker can recover its target country without a replacement.
+// Do not carry failed correction attempts into a healthy status.
+func (d *WarpDetails) connected() {
+	if d.State == "correcting" {
+		d.Reason = ""
+		d.Error = ""
+	}
+	d.State = "connected"
+}
+
 func warpDetails(name string) WarpDetails {
 	var d WarpDetails
 	if !validName(name) {
@@ -331,7 +341,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					p.resetDNS(state)
 					d.Region = state.country
 					d.IP = state.ip
-					warpNotice("ConnectedServerRegion", "serverRegion", state.country)
+					if state.country != "" {
+						warpNotice("ConnectedServerRegion", "serverRegion", state.country)
+					}
 					warpNotice("Tunnels", "count", 1)
 				}
 			}
@@ -354,7 +366,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					d.State = "correcting"
 					d.Reason = "country mismatch"
 				} else {
-					d.State = "connected"
+					d.connected()
 				}
 				save()
 				if !needs {
