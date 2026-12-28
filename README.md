@@ -200,6 +200,11 @@ services see the exit IP. Results identify the actual destination.
 Compare rates for the same destination. Choose a specific URL
 in the Capacity selector to pin it without retries.
 
+When one parallel transfer fails, the panel cancels the remaining transfers.
+Cancellation preserves the original error and allows eligible retries through
+the same verified proxy. A real service change or failed ownership check
+still invalidates the measurement.
+
 Set `REGIONHOP_SPEED_ORIGIN` explicitly to pin the primary and disable
 built-in alternatives. `REGIONHOP_SPEED_ORIGINS` adds comma-separated
 trusted HTTPS endpoints implementing the controlled protocol below and
