@@ -260,7 +260,7 @@ For enabled tuning, the native aggregate `RegionHopAdaptiveTuning` journal
 notice summarizes observations, selection counts and window changes without
 recording destinations, credentials or payloads.
 
-Smart Optimization is off unless enabled for a location. In **Add location**
+Smart Optimization is opt-in for native Psiphon locations only. Speed targets do not select a WARP exit or its temporary bootstrap. Manual tests measure the active proxy, including WARP. In **Add location**
 or **Edit**, enable automatic quality selection and open **Speed targets and
 interval**. Set download and upload objectives independently (blank or zero
 disables that objective), choose the check interval in minutes, and save.
