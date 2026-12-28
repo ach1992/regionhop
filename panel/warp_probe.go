@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 )
 
@@ -73,9 +74,21 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 // normally costs one HEAD. A slow or unavailable one cannot starve the other.
 func probeReachability(parent context.Context, client *http.Client, budget, hedge time.Duration) bool {
 	ctx, cancel := context.WithTimeout(parent, budget)
-	defer cancel()
+	// net/http may detach a pending SOCKS dial from the request context.
+	// Cancel both requests and let their waiters leave before closing the
+	// transport's orphaned dials. Keep the ordinary single success pooled.
+	var wg sync.WaitGroup
+	pooled := false
+	defer func() {
+		cancel()
+		wg.Wait()
+		if !pooled {
+			client.CloseIdleConnections()
+		}
+	}()
 	results := make(chan bool, 2)
 	request := func(host string) {
+		defer wg.Done()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/", nil)
 		res, err := client.Do(req)
 		if err == nil {
@@ -83,6 +96,7 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		}
 		results <- err == nil
 	}
+	wg.Add(1)
 	go request("example.com")
 	timer := time.NewTimer(hedge)
 	defer timer.Stop()
@@ -92,11 +106,13 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		return false
 	case ok := <-results:
 		if ok {
+			pooled = true
 			return true
 		}
 		remaining--
 	case <-timer.C:
 	}
+	wg.Add(1)
 	go request("www.cloudflare.com")
 	for ; remaining > 0; remaining-- {
 		select {
@@ -126,15 +142,22 @@ func (p *warpProbe) close() {
 	p.client.CloseIdleConnections()
 }
 
+// stop waits for transport cleanup even when the other round wins.
+func startProbeRound(parent context.Context, client *http.Client, limit, hedge time.Duration) (<-chan bool, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	results := make(chan bool, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		results <- probeReachability(ctx, client, limit, hedge)
+	}()
+	return results, func() { cancel(); <-finished }
+}
+
 func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget time.Duration) bool {
 	p.clearPending()
 	start := time.Now()
-	ctx, cancel := context.WithCancel(parent)
-	results := make(chan bool, 1)
-	client := p.client
-	go func() {
-		results <- probeReachability(ctx, client, budget+warpConfirmDelay+warpConfirmBudget, budget/2)
-	}()
+	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget, budget/2)
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
@@ -143,7 +166,7 @@ func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget t
 		return ok
 	case <-done:
 		cancel()
-	case <-ctx.Done():
+	case <-parent.Done():
 		cancel()
 	case <-timer.C:
 		p.pending, p.stopPending, p.pendingSince = results, cancel, start
@@ -163,8 +186,8 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		client.Transport = tr.Clone()
 		defer client.CloseIdleConnections()
 	}
-	fresh := make(chan bool, 1)
-	go func() { fresh <- probeReachability(ctx, &client, budget, budget/2) }()
+	fresh, stop := startProbeRound(ctx, &client, budget, budget/2)
+	defer stop()
 	late := p.pending
 	for late != nil || fresh != nil {
 		select {

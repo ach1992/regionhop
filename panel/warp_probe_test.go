@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -183,5 +184,38 @@ func TestProbePendingCleanup(t *testing.T) {
 				t.Fatal("request not canceled")
 			}
 		})
+	}
+}
+
+func TestLateSuccessClosesConfirmHandshake(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	p := newWarpProbe(l.Addr().String())
+	defer p.close()
+	late := make(chan bool, 1)
+	p.pending = late
+	p.pendingSince = time.Now()
+	result := make(chan bool, 1)
+	go func() { result <- p.confirm(context.Background(), 4*time.Second) }()
+	l.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var greeting [3]byte
+	if _, err := io.ReadFull(c, greeting[:]); err != nil {
+		t.Fatal(err)
+	}
+	late <- true
+	if !<-result {
+		t.Fatal("late success ignored")
+	}
+	if _, err = c.Read(greeting[:]); err != io.EOF {
+		t.Fatalf("confirmation SOCKS connection left open: %v", err)
 	}
 }
