@@ -87,9 +87,9 @@ func initialChunk(d Direction, flows int, libre bool) windowChunk {
 	return c
 }
 func (c *windowChunk) next(elapsed, remaining time.Duration) {
-	if elapsed > time.Second || remaining <= elapsed {
+	if elapsed >= time.Second || remaining <= elapsed {
 		c.size = max(c.floor, c.size/2)
-	} else if elapsed < 400*time.Millisecond && remaining > 2*elapsed {
+	} else if remaining > elapsed {
 		c.size = min(c.ceiling, c.size*2)
 	}
 }

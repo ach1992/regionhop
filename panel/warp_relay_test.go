@@ -111,3 +111,25 @@ func TestUDPAssociationCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayRetirementUnblocksSlowReader(t *testing.T) {
+	a, c := relayPair(t)
+	b, z := relayPair(t)
+	a.SetReadBuffer(4096)
+	c.SetWriteBuffer(4096)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() { relayWarp(c, c, b, stopped); close(done) }()
+	sent := make(chan struct{})
+	go func() { defer close(sent); io.CopyN(z, bytes.NewReader(make([]byte, 8<<20)), 8<<20) }()
+	if readN(a, 1) == nil {
+		t.Fatal("no data")
+	}
+	close(stopped)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("retirement blocked")
+	}
+	<-sent
+}

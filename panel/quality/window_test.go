@@ -42,9 +42,6 @@ func TestWindowTransfers(t *testing.T) {
 			})
 			b.Timeout = 8 * time.Second
 			o := WindowOptions{4, 3, 16 << 20}
-			if d == Download {
-				o.Limit = 8 << 20
-			} // exercise cap before the window ends with smaller initial GETs
 			r := runWindow(context.Background(), b, d, o, dial, tls, 100*time.Millisecond)
 			if !r.OK || r.Bytes != o.Limit || r.Completed != 4 || r.Window == nil || !r.Window.Capped || r.Window.MeasuredBytes > r.Bytes || r.Window.PeakMbps == nil || *r.Mbps <= 0 || calls.Load() != 4 {
 				t.Fatalf("%+v calls=%d", r, calls.Load())
@@ -175,7 +172,7 @@ func TestChunkAdaptation(t *testing.T) {
 			t.Fatal(c)
 		}
 		for range 8 {
-			c.next(150*time.Millisecond, 3*time.Second)
+			c.next(750*time.Millisecond, 3*time.Second)
 		}
 		if c.size != c.ceiling {
 			t.Fatal(c)

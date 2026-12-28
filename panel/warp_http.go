@@ -98,12 +98,15 @@ func (f *warpFront) serveHTTP(ctx context.Context, l net.Listener) error {
 }
 
 func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Conn, error) {
+	return f.dialWorker(ctx, f.active.Load(), address)
+}
+
+func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address string) (net.Conn, error) {
 	host, rawPort, err := net.SplitHostPort(address)
 	port, e := strconv.ParseUint(rawPort, 10, 16)
 	if err != nil || e != nil || port == 0 || len(host) == 0 || len(host) > 255 {
 		return nil, errors.New("invalid proxy target")
 	}
-	p := f.active.Load()
 	if p == nil {
 		return nil, errors.New("tunnel unavailable")
 	}
@@ -140,7 +143,8 @@ func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Co
 }
 
 func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
-	upstream, err := f.warpHTTPDial(r.Context(), "tcp", r.URL.Host)
+	p := f.active.Load()
+	upstream, err := f.dialWorker(r.Context(), p, r.URL.Host)
 	if err != nil {
 		http.Error(w, "Tunnel unavailable", http.StatusBadGateway)
 		return
@@ -160,5 +164,5 @@ func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn), r.Context().Done())
+	relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn), p.done)
 }

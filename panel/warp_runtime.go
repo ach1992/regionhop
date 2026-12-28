@@ -33,6 +33,20 @@ func (d *WarpDetails) connected() {
 	d.State = "connected"
 }
 
+func (d *WarpDetails) activated(next warpState, now time.Time) {
+	if d.Reason != "" || d.Error != "" {
+		d.Recovered = now.Unix()
+		if d.Reason == "" {
+			d.Reason = "connection retry"
+		}
+	}
+	d.Region = next.country
+	d.IP = next.ip
+	d.Since = now.Unix()
+	d.Checked = d.Since
+	d.connected()
+}
+
 func warpDetails(name string) WarpDetails {
 	var d WarpDetails
 	if !validName(name) {
@@ -469,23 +483,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		candidate.resetDNS(next)
 		f.active.Store(candidate)
 		now := time.Now()
-		if d.Reason != "" || d.Error != "" {
-			d.Recovered = now.Unix()
-			if d.Reason == "" {
-				d.Reason = "connection retry"
-			}
-		}
-		d.Region = next.country
-		d.IP = next.ip
-		d.Since = now.Unix()
-		d.Checked = d.Since
-		d.State = "connected"
+		d.activated(next, now)
 		retry = time.Time{}
 		if candidate.fallback {
 			d.State = "fallback"
 			retry = now.Add(retryInterval)
 		}
-		warpNotice("ConnectedServerRegion", "serverRegion", next.country)
+		if next.country != "" {
+			warpNotice("ConnectedServerRegion", "serverRegion", next.country)
+		}
 		warpNotice("Tunnels", "count", 1)
 		save()
 		if p != nil {

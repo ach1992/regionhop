@@ -112,3 +112,11 @@ func TestCountryCorrectionClearsTransientFailure(t *testing.T) {
 		t.Fatal("unverified geography retained")
 	}
 }
+
+func TestCorrectionReplacementStatus(t *testing.T) {
+	d := WarpDetails{State: "correcting", Reason: "country mismatch", Error: "failed candidate", Since: 15}
+	d.activated(warpState{country: "CH", up: true, verified: true}, time.Unix(50, 0))
+	if d.State != "connected" || d.Region != "CH" || d.Since != 50 || d.Checked != 50 || d.Recovered != 50 || d.Reason != "" || d.Error != "" {
+		t.Fatal(d)
+	}
+}

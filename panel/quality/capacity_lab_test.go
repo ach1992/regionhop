@@ -25,7 +25,7 @@ func TestCapacityLab(t *testing.T) {
 				} else {
 					n, _ = strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
 				}
-				time.Sleep(350 * time.Millisecond)
+				time.Sleep(600 * time.Millisecond)
 				if r.Method == "POST" {
 					w.Header().Set("X-RegionHop-Received-Bytes", strconv.FormatInt(n, 10))
 					w.WriteHeader(204)

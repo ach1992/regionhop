@@ -287,8 +287,17 @@ func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error)
 func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stopped <-chan struct{}) {
 	done := make(chan struct{})
 	go func() { io.Copy(upstream, input); upstream.CloseWrite(); close(done) }()
-	io.Copy(client, upstream)
-	client.CloseWrite()
+	received := make(chan struct{})
+	go func() { io.Copy(client, upstream); client.CloseWrite(); close(received) }()
+	select {
+	case <-stopped:
+		client.Close()
+		upstream.Close()
+		<-received
+		<-done
+		return
+	case <-received:
+	}
 	select {
 	case <-done:
 		return
