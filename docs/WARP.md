@@ -13,6 +13,8 @@ Select the dashboard WARP badge for the actual exit, IP, uptime, last check, rec
 
 The panel lists ISO 3166-1 countries and territories independently of provider coverage. For the UAE, select **United Arab Emirates (AE)** and **Xray**, then paste a supported VLESS link with a UAE exit. Check the actual exit on the dashboard. **Any** does not request country correction. **Custom** still accepts other two-letter codes.
 
+A ⚠ on the WARP badge opens details about the temporary connection. A custom bootstrap reporting another country (or an unknown country, shown as `?`, on a reachable connection) can still proceed. This observation belongs to the active handoff only. It does not change the requested country or verify the final exit. A failed connectivity check or lost proxy listener still stops setup.
+
 ## Temporary connections and groups
 
 1. Open **Settings → Connection groups**, name a group after the shared account, and set its concurrency and gap. For one session at a time use **1** and start with **15 seconds**. Adjust the interval to match the service. This is a local setting, not a provider guarantee.

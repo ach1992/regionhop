@@ -19,6 +19,7 @@ import (
 
 type WarpDetails struct {
 	State, IP, Region, Reason, Error string
+	BootstrapWarning                 string
 	Since, Checked, Recovered        int64
 	PID                              int
 }
@@ -40,6 +41,7 @@ func (d *WarpDetails) activated(next warpState, now time.Time) {
 			d.Reason = "connection retry"
 		}
 	}
+	d.BootstrapWarning = next.bootstrapWarning
 	d.Region = next.country
 	d.IP = next.ip
 	d.Since = now.Unix()
@@ -158,13 +160,15 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 	if err := o.ensureIdentity(ctx, repair); err != nil {
 		return nil, warpState{}, err
 	}
+	var warning string
 	acquire := func(ctx context.Context) (string, func(), error) {
 		if o.location.warpSettings().Method != "" {
-			addr, stop, err := o.customHelper(ctx)
+			helper, observed, err := o.customHelper(ctx, observe)
 			if err != nil {
 				return "", nil, fmt.Errorf("%w: %w", errBootstrap, err)
 			}
-			return addr, stop, nil
+			warning = observed
+			return "socks5://" + helper.addr, helper.stop, nil
 		}
 		if old != nil && old.fallback && old.ownsListener() {
 			return "socks5://" + old.addr, func() {}, nil
@@ -190,6 +194,7 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		p.stop()
 		return nil, s, errors.New("WARP verification failed after handoff")
 	}
+	s.bootstrapWarning = warning
 	return p, s, nil
 }
 

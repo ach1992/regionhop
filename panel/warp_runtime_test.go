@@ -120,3 +120,22 @@ func TestCorrectionReplacementStatus(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestBootstrapWarningIsIndependentOfExit(t *testing.T) {
+	var d WarpDetails
+	s := warpState{country: "AE", up: true, verified: true, bootstrapWarning: "FR"}
+	d.activated(s, time.Unix(123, 0))
+	if d.BootstrapWarning != "FR" || d.Region != "AE" || d.State != "connected" || d.Error != "" || d.Reason != "" || d.Recovered != 0 {
+		t.Fatal(d)
+	}
+	s.verified = false
+	if promote(nil, warpState{}, s, "AE") {
+		t.Fatal("unverified exit accepted")
+	}
+	s.verified = true
+	s.bootstrapWarning = ""
+	d.activated(s, time.Unix(456, 0))
+	if d.BootstrapWarning != "" {
+		t.Fatal("stale warning")
+	}
+}

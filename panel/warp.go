@@ -283,6 +283,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 type warpState struct {
 	up, verified, off bool
 	country, ip       string
+	bootstrapWarning  string
 }
 
 func observe(ctx context.Context, addr string, geo bool) warpState {
