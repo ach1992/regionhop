@@ -40,3 +40,13 @@ First WARP use registers a MASQUE device with Cloudflare. Its private identity i
 Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.
 
 Country checks use Cloudflare trace over the location proxy. If the first lookup fails, RegionHop tries a second trace endpoint and then api.country.is. Only Cloudflare trace can confirm WARP. A country lookup alone cannot authorize a cutover.
+
+## Reachability and DNS
+
+Health probes reuse connections within one worker generation. They stagger two destinations within a 2–4 second budget and confirm failures with fresh connections. Worker exit cancels pending probes.
+
+For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker caches IPv4 answers in memory. Queries go to 1.1.1.1 via that worker's SOCKS5 UDP relay. No system resolver is needed. A worker change, observed exit IP or country change, or shutdown invalidates the cache. Psiphon fallback, literal IPs and client UDP bypass it.
+
+The cache holds up to 1,024 names. Concurrent misses for one name share a query, with at most 32 queries pending. Entries expire at the shortest applicable TTL including aliases, capped at one hour. Requests in the last 20% of that lifetime (up to 30 seconds) trigger background refresh. Cold queries can add up to 1.5 seconds. Unusable answers or capacity pressure leave resolution to Aether. If the IP connection fails within its three-second budget, the proxy retries by hostname before forwarding application data.
+
+This can reduce repeated connection setup time. Client TLS, established streams and physical route latency are unchanged. Measure cold and warm requests separately and check sustained throughput before rollout.
