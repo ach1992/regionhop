@@ -141,7 +141,7 @@ policy and authentication also take precedence over global deployment JSON.
 
 Open the panel URL printed at the end of setup, sign in, and:
 
-1. **Settings → Psiphon config** — paste your deployment config once
+1. **Settings → Psiphon config** — paste your deployment config once for native Psiphon, regional WARP or optional fallback.
 2. Open **Add location** (collapsed by default). Set the name, region
    (including custom two-letter codes), output engine, SOCKS5 and/or HTTP, automatic or manual
    ports, network access and optional authentication. Existing locations stay
