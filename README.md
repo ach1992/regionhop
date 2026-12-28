@@ -724,3 +724,7 @@ helper, the sudoers rule, and the `psipanel` system user.
 ## License
 
 [MIT](LICENSE)
+
+### Experimental WARP H3
+
+See the [per-location WARP guide](docs/WARP.md) for isolated evaluation, requirements and rollback. Default Psiphon behavior is unchanged.

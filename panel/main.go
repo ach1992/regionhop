@@ -99,6 +99,12 @@ type app struct {
 }
 
 func main() {
+	if len(os.Args) == 5 && os.Args[1] == "-warp" {
+		if err := runWarp(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 4 && os.Args[1] == "-offline-action" {
 		if os.Geteuid() != 0 {
 			log.Fatal("offline service control requires root")
