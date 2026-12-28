@@ -10,7 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
-	"fmt"
+
 	"io"
 	"math"
 	"net"
@@ -18,7 +18,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strconv"
-	"strings"
+
 	"sync"
 
 	"time"
@@ -110,8 +110,10 @@ func ParseMode(s string) (Mode, bool) {
 // A missing Mbps is intentional: partial transfers, early HTTP responses,
 // rejected requests and canceled diagnostics are not zero-speed samples.
 type Result struct {
-	OK   bool     `json:"ok"`
-	Mbps *float64 `json:"mbps,omitempty"`
+	Origin    string `json:"origin,omitempty"`
+	retryable bool
+	OK        bool     `json:"ok"`
+	Mbps      *float64 `json:"mbps,omitempty"`
 	// Download: bytes received. Upload: bytes in completed, accepted flows;
 	// exact remote delivery is asserted only for a controlled receipt.
 	Bytes          int64   `json:"bytes"`
@@ -174,6 +176,9 @@ func Measure(ctx context.Context, b Budget, m Mode, dial Dial) Result {
 }
 
 func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Config) Result {
+	return measureTarget(ctx, b, m, dial, tlsConfig, false)
+}
+func measureTarget(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Config, libre bool) Result {
 	var result Result
 	if err := b.Validate(); err != nil {
 		result.Error = err.Error()
@@ -197,7 +202,7 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 	defer cancel()
 	client, closeClient := tunnelClient(ctx, u, dial, tlsConfig, false)
 	defer closeClient()
-	controlled := strings.TrimSuffix(b.Origin, "/") != DefaultOrigin
+	controlled := controlledOrigin(b, libre)
 	// Launch a single bounded batch, with a shared start and deadline.
 	done := make(chan sample)
 	start := time.Now()
@@ -206,7 +211,7 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 		if int64(i) < n%int64(flows) {
 			size++
 		}
-		go func(size int64) { done <- transfer(ctx, client, u, m.Direction, size, controlled) }(size)
+		go func(size int64) { done <- transferProgress(ctx, client, u, m.Direction, size, controlled, nil, libre) }(size)
 	}
 	for i := 0; i < flows; i++ {
 		s := <-done
@@ -226,6 +231,7 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 			result.Completed++
 		} else if result.Error == "" {
 			result.Error = s.err.Error()
+			result.retryable = unavailable(s.err)
 			// A rejected/incomplete batch cannot be used as a speed
 			// measurement. Cancel its remaining traffic promptly.
 			cancel()
@@ -246,9 +252,9 @@ func measure(ctx context.Context, b Budget, m Mode, dial Dial, tlsConfig *tls.Co
 }
 
 func transfer(ctx context.Context, c *http.Client, origin *url.URL, direction Direction, size int64, controlled bool) sample {
-	return transferProgress(ctx, c, origin, direction, size, controlled, nil)
+	return transferProgress(ctx, c, origin, direction, size, controlled, nil, false)
 }
-func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, direction Direction, size int64, controlled bool, progress func(int)) sample {
+func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, direction Direction, size int64, controlled bool, progress func(int), libre bool) sample {
 	u := *origin
 	method := http.MethodGet
 	var body *countReader
@@ -276,13 +282,19 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 			},
 		})
 	}
+	if libre {
+		if direction == Download {
+			u.Path = "/backend/garbage.php"
+			u.RawQuery = url.Values{"ckSize": {strconv.FormatInt(size>>20, 10)}}.Encode()
+		} else {
+			u.Path = "/backend/empty.php"
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
 		return sample{err: errors.New("cannot construct speed test request")}
 	}
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "regionhop")
+	requestHeaders(req)
 	if body != nil {
 		req.ContentLength = size
 		req.Header.Set("Content-Type", "application/octet-stream")
@@ -297,17 +309,20 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 	if err != nil {
 		// Do not return URLs or a nested proxy error that may contain
 		// sensitive configuration; context and failure stage suffice.
-		reason := "speed test request failed"
+		reason := errRequest
 		if ctx.Err() != nil {
-			reason = ctx.Err().Error()
+			reason = ctx.Err()
 		}
-		return sample{count(), errors.New(reason)}
+		return sample{count(), reason}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && !(direction == Upload && resp.StatusCode == http.StatusNoContent) {
-		return sample{count(), fmt.Errorf("speed test origin HTTP %d", resp.StatusCode)}
+		return sample{count(), statusError(resp.StatusCode)}
 	}
 	if direction == Download {
+		if libre && resp.Header.Get("Content-Type") != "application/octet-stream" {
+			return sample{err: errors.New("unexpected speed test content type")}
+		}
 		if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 			return sample{err: errors.New("unexpected compressed download")}
 		}
@@ -324,10 +339,13 @@ func transferProgress(ctx context.Context, c *http.Client, origin *url.URL, dire
 		}
 		return sample{n, nil}
 	}
+	if libre && resp.ContentLength > 0 {
+		return sample{count(), errors.New("unexpected upload response")}
+	}
 	// Read a small acknowledgement to completion; an oversized/failed
 	// acknowledgement is not a completed upload.
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if err != nil || n == 64<<10 {
+	if err != nil || n == 64<<10 || libre && n != 0 {
 		return sample{count(), errors.New("incomplete upload or acknowledgement")}
 	}
 	// HTTP response completion and the write trace callback run in

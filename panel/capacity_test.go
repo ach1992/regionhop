@@ -29,3 +29,11 @@ func TestCapacityConfig(t *testing.T) {
 		t.Fatal("cap")
 	}
 }
+
+func TestOriginList(t *testing.T) {
+	t.Setenv("REGIONHOP_SPEED_ORIGINS", "https://speed.cloudflare.com/,https://one.example,https://ONE.example/")
+	origins, err := speedOrigins(quality.DefaultBudget())
+	if err != "" || len(origins) != 2 || origins[1] != "https://one.example" {
+		t.Fatal(origins, err)
+	}
+}

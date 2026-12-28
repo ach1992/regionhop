@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
-	"strings"
+
 	"sync"
 	"time"
 )
@@ -66,16 +66,25 @@ func MeasureWindow(ctx context.Context, b Budget, d Direction, o WindowOptions, 
 	return runWindow(ctx, b, d, o, dial, nil, 1500*time.Millisecond)
 }
 func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, dial Dial, config *tls.Config, warm time.Duration) (r Result) {
+	return windowTarget(parent, b, d, o, dial, config, warm, false)
+}
+func (o WindowOptions) valid() bool {
+	return (o.Flows == 1 || o.Flows == 4 || o.Flows == 8) && (o.Seconds == 3 || o.Seconds == 5) && o.Limit >= int64(4*o.Flows)
+}
+func windowTarget(parent context.Context, b Budget, d Direction, o WindowOptions, dial Dial, config *tls.Config, warm time.Duration, libre bool) (r Result) {
 	if err := b.Validate(); err != nil {
 		r.Error = err.Error()
 		return
 	}
-	if dial == nil || (d != Download && d != Upload) || (o.Flows != 1 && o.Flows != 4 && o.Flows != 8) || (o.Seconds != 3 && o.Seconds != 5) || o.Limit < int64(4*o.Flows) {
+	if dial == nil || (d != Download && d != Upload) || !o.valid() {
 		r.Error = "invalid capacity test settings"
 		return
 	}
 	u, _ := b.origin()
-	controlled := strings.TrimSuffix(b.Origin, "/") != DefaultOrigin
+	controlled := controlledOrigin(b, libre)
+	if libre && d == Download {
+		o.Limit = o.Limit / (int64(o.Flows) << 20) * (int64(o.Flows) << 20)
+	}
 	ctx, cancel := context.WithTimeout(parent, b.Timeout)
 	defer cancel()
 	r.Flows = o.Flows
@@ -116,6 +125,9 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 				size := min(chunk, left)
 				if time.Now().Before(m.start) {
 					available := limit/4 - f.reserved
+					if libre && d == Download {
+						available = available >> 20 << 20
+					}
 					if available == 0 {
 						select {
 						case <-ctx.Done():
@@ -126,7 +138,7 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 					size = min(size, available)
 				}
 				f.reserved += size
-				s := transferProgress(ctx, c, u, d, size, controlled, progress)
+				s := transferProgress(ctx, c, u, d, size, controlled, progress, libre)
 				f.attempted += s.n
 				if d == Download {
 					f.accepted += s.n
@@ -153,6 +165,7 @@ func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, d
 			r.Completed++
 		} else if s.err != nil && r.Error == "" {
 			r.Error = s.err.Error()
+			r.retryable = unavailable(s.err)
 			cancel()
 		}
 	}

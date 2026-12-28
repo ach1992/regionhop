@@ -118,17 +118,27 @@ func panelCapacity() capacitySettings {
 		}
 		cfg.MiB = n
 	}
+	cfg.Origins, cfg.Error = speedOrigins(b)
+	return cfg
+}
+func speedOrigins(b quality.Budget) ([]string, string) {
+	origins := []string{b.Origin}
+	seen := map[string]bool{strings.ToLower(strings.TrimSuffix(b.Origin, "/")): true}
 	for _, raw := range strings.Split(os.Getenv("REGIONHOP_SPEED_ORIGINS"), ",") {
 		b.Origin = strings.TrimSpace(raw)
 		if b.Origin == "" {
 			continue
 		}
 		if b.Validate() != nil {
-			return capacitySettings{Error: "invalid REGIONHOP_SPEED_ORIGINS"}
+			return nil, "invalid REGIONHOP_SPEED_ORIGINS"
 		}
-		cfg.Origins = append(cfg.Origins, b.Origin)
+		key := strings.ToLower(strings.TrimSuffix(b.Origin, "/"))
+		if !seen[key] {
+			origins = append(origins, b.Origin)
+			seen[key] = true
+		}
 	}
-	return cfg
+	return origins, ""
 }
 func (a *app) measureWithOptions(ctx context.Context, mode quality.Mode, name string, q url.Values) throughputResult {
 	r := throughputResult{Direction: mode.Direction, Aggregate: mode.Aggregate}
@@ -137,19 +147,30 @@ func (a *app) measureWithOptions(ctx context.Context, mode quality.Mode, name st
 		r.Error = err.Error()
 		return r
 	}
-	var opts quality.WindowOptions
+	origins, problem := speedOrigins(b)
+	if problem != "" {
+		r.Error = problem
+		return r
+	}
+	public := os.Getenv("REGIONHOP_SPEED_ORIGIN") == "" && strings.TrimSpace(os.Getenv("REGIONHOP_SPEED_ORIGINS")) == ""
+	var opts *quality.WindowOptions
 	if q != nil {
 		cfg := panelCapacity()
 		if cfg.Error != "" {
 			r.Error = cfg.Error
 			return r
 		}
-		index, err := strconv.Atoi(q.Get("origin"))
-		if err != nil || index < 0 || index >= len(cfg.Origins) {
-			r.Error = "invalid diagnostic destination"
-			return r
+		if q.Get("origin") != "auto" {
+			index, err := strconv.Atoi(q.Get("origin"))
+			if err != nil || index < 0 || index >= len(cfg.Origins) {
+				r.Error = "invalid diagnostic destination"
+				return r
+			}
+			b.Origin = cfg.Origins[index]
+			origins = cfg.Origins[index : index+1]
+			public = false
 		}
-		b.Origin = cfg.Origins[index]
+		opts = &quality.WindowOptions{}
 		opts.Flows, _ = strconv.Atoi(q.Get("flows"))
 		opts.Seconds, _ = strconv.Atoi(q.Get("seconds"))
 		opts.Limit = cfg.MiB << 20
@@ -193,11 +214,7 @@ func (a *app) measureWithOptions(ctx context.Context, mode quality.Mode, name st
 		}
 		return proxyConnect(ctx, e, host, port)
 	}
-	if q == nil {
-		r.Result = quality.Measure(ctx, b, mode, dial)
-	} else {
-		r.Result = quality.MeasureWindow(ctx, b, mode.Direction, opts, dial)
-	}
+	r.Result = quality.MeasureOrigins(ctx, b, mode, opts, dial, origins[1:], public)
 	if !e.guard.valid() {
 		r.OK, r.Mbps, r.Window = false, nil, nil
 		r.Error = "location changed or proxy ownership was lost during diagnostics"
