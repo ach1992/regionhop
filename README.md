@@ -176,9 +176,9 @@ Open the panel URL printed at the end of setup, sign in, and:
 ## Throughput diagnostics and Smart Optimization
 
 For Download and Upload the dashboard keeps **Quick** as the default.
-**Capacity** can saturate a busy link and affect existing connections. Select 1, 4 or 8 connections and a 5 or 10 second
+**Capacity** can saturate a busy link and affect existing connections. Select 1, 4 or 8 connections and a 3 or 5 second
 window. Each flow reuses its own HTTPS transport through the selected
-location. The first 2 seconds warm up the route. Average and peak use
+location. The first 1.5 seconds warm up the route. Average and peak use
 complete one-second intervals after warm-up. Peak is the best aligned
 one-second interval. The panel also shows measured payload and time,
 then total transferred bytes and elapsed time including setup and drain.

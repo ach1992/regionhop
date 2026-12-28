@@ -41,7 +41,7 @@ func TestWindowTransfers(t *testing.T) {
 				}
 			})
 			b.Timeout = 8 * time.Second
-			o := WindowOptions{4, 5, 16 << 20}
+			o := WindowOptions{4, 3, 16 << 20}
 			r := runWindow(context.Background(), b, d, o, dial, tls, 100*time.Millisecond)
 			if !r.OK || r.Bytes != o.Limit || r.Completed != 4 || r.Window == nil || !r.Window.Capped || r.Window.MeasuredBytes > r.Bytes || r.Window.PeakMbps == nil || *r.Mbps <= 0 || calls.Load() != 4 {
 				t.Fatalf("%+v calls=%d", r, calls.Load())
@@ -54,12 +54,12 @@ func TestWindowTransfers(t *testing.T) {
 }
 func TestWindowFailures(t *testing.T) {
 	b, dial, tls, calls := fixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) })
-	for _, o := range []WindowOptions{{3, 5, 1024}, {4, 15, 1024}, {8, 10, -1}} {
+	for _, o := range []WindowOptions{{3, 5, 1024}, {4, 15, 1024}, {8, 5, -1}, {4, 10, 1024}} {
 		if r := MeasureWindow(context.Background(), b, Download, o, dial); r.OK || r.Error == "" || calls.Load() != 0 {
 			t.Fatal(r)
 		}
 	}
-	o := WindowOptions{8, 10, 8 << 20}
+	o := WindowOptions{8, 5, 8 << 20}
 	r := runWindow(context.Background(), b, Download, o, dial, tls, time.Second)
 	if r.OK || r.Error != "speed test origin HTTP 403" || r.Mbps != nil || r.Window != nil {
 		t.Fatal(r)

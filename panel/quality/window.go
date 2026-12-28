@@ -63,14 +63,14 @@ func (m *meter) result(end time.Time) WindowResult {
 }
 
 func MeasureWindow(ctx context.Context, b Budget, d Direction, o WindowOptions, dial Dial) Result {
-	return runWindow(ctx, b, d, o, dial, nil, 2*time.Second)
+	return runWindow(ctx, b, d, o, dial, nil, 1500*time.Millisecond)
 }
 func runWindow(parent context.Context, b Budget, d Direction, o WindowOptions, dial Dial, config *tls.Config, warm time.Duration) (r Result) {
 	if err := b.Validate(); err != nil {
 		r.Error = err.Error()
 		return
 	}
-	if dial == nil || (d != Download && d != Upload) || (o.Flows != 1 && o.Flows != 4 && o.Flows != 8) || (o.Seconds != 5 && o.Seconds != 10) || o.Limit < int64(4*o.Flows) {
+	if dial == nil || (d != Download && d != Upload) || (o.Flows != 1 && o.Flows != 4 && o.Flows != 8) || (o.Seconds != 3 && o.Seconds != 5) || o.Limit < int64(4*o.Flows) {
 		r.Error = "invalid capacity test settings"
 		return
 	}
