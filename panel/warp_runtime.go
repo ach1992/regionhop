@@ -18,6 +18,7 @@ import (
 )
 
 type WarpDetails struct {
+	CountryUncertain                 bool
 	State, IP, Region, Reason, Error string
 	BootstrapWarning                 string
 	Since, Checked, Recovered        int64
@@ -41,6 +42,7 @@ func (d *WarpDetails) activated(next warpState, now time.Time) {
 			d.Reason = "connection retry"
 		}
 	}
+	d.CountryUncertain = next.uncertain
 	d.BootstrapWarning = next.bootstrapWarning
 	d.Region = next.country
 	d.IP = next.ip
@@ -55,6 +57,7 @@ func (d *WarpDetails) withdrawn(why string) {
 	d.Since = 0
 	d.Region = ""
 	d.IP = ""
+	d.CountryUncertain = false
 	d.BootstrapWarning = ""
 }
 
@@ -198,7 +201,7 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		}
 		return nil, warpState{}, e
 	}
-	s := verifyHandoff(ctx, p.addr)
+	s := verifyHandoff(ctx, p.addr, o.location.Region)
 	if !s.verified || !p.ownsListener() {
 		p.stop()
 		return nil, s, errors.New("WARP verification failed after handoff")
@@ -245,6 +248,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	retryInterval := time.Duration(cfg.RetrySeconds) * time.Second
 	health := warpHealth{confirmations: cfg.Confirmations}
 	var nextGeo, retry time.Time
+	var correctionFailures int
 	var delay, backoff time.Duration
 	var probe *warpProbe
 	closeProbe := func() {
@@ -363,6 +367,10 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				if geo && health.misses == 0 {
 					nextGeo = time.Now().Add(geoInterval)
 					p.resetDNS(state)
+					d.CountryUncertain = state.uncertain
+					if state.country != "" && state.country == f.location.Region {
+						correctionFailures = 0
+					}
 					d.Region = state.country
 					d.IP = state.ip
 					if state.country != "" {
@@ -395,7 +403,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				save()
 				if !needs {
 					ticket.close()
-					retry = time.Time{}
+					if correctionFailures == 0 || !time.Now().Before(retry) {
+						retry = time.Time{}
+					}
 					continue
 				}
 				if time.Now().Before(retry) {
@@ -483,13 +493,22 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					delay = backoff
 				}
 			} else {
-				retry = time.Now().Add(retryInterval)
+				wait := retryInterval
+				if !p.fallback {
+					correctionFailures++
+					wait = correctionDelay(retryInterval, correctionFailures)
+				}
+				retry = time.Now().Add(wait)
 			}
 			save()
 			continue
 		}
 		closeProbe()
 		probe = newWarpProbe(candidate.addr)
+		correctionFailures = 0
+		if !candidate.fallback {
+			probe.target = f.location.Region
+		}
 		candidate.resetDNS(next)
 		f.active.Store(candidate)
 		now := time.Now()

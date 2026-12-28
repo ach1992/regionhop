@@ -78,7 +78,7 @@
         <tr data-tunnel="{{.Name}}" role="row">
           <td role="cell" data-role="name" ><span data-role="label" id="location-name-{{.Name}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Name}}{{end}}</span>
             <span data-role="psiphon" class="engine-tag" {{if .Warp}}hidden{{end}}>Psiphon</span>
-            <button type="button" class="engine-tag" data-role="warp" aria-haspopup="dialog" aria-label="{{t $lang "engine.details"}} · {{.Name}}" {{if not .Warp}}hidden{{end}}>WARP{{if .Warp}}{{if .Warp.BootstrapWarning}} ⚠{{end}}{{end}}</button>
+            <button type="button" class="engine-tag" data-role="warp" aria-haspopup="dialog" aria-label="{{t $lang "engine.details"}} · {{.Name}}" {{if not .Warp}}hidden{{end}}>WARP{{if .Warp}}{{if or .Warp.BootstrapWarning .Warp.CountryUncertain}} ⚠{{end}}{{end}}</button>
           </td>
           <td role="cell" class="mono" data-role="region" data-label="{{t $lang "table.region"}}">{{.Region}}</td>
           <td role="cell" class="mono" data-role="binding" data-label="{{t $lang "table.socks"}}" dir="ltr">{{.Binding}}</td>
@@ -116,6 +116,7 @@
     <dialog id="warp-details" class="card" aria-labelledby="warp-title">
       <h2 id="warp-title">{{t .Lang "engine.details"}} · <bdi data-detail="name"></bdi></h2>
       <p class="note" data-bootstrap-warning hidden>⚠ {{t .Lang "engine.bootstrap_warning"}} <bdi data-detail="bootstrap"></bdi></p>
+      <p class="note" data-country-warning hidden>⚠ {{t .Lang "engine.country_warning"}}</p>
       <dl class="kv">
         <dt>{{t .Lang "table.region"}}</dt><dd data-detail="target"></dd>
         <dt>{{t .Lang "engine.exit"}}</dt><dd data-detail="country"></dd>
@@ -156,6 +157,7 @@
       var s=Math.max(0,Math.floor(Date.now()/1000)-n);
       return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(function(x){return String(x).padStart(2,'0');}).join(':');
     }
+    dialog.querySelector('[data-country-warning]').hidden=!w.CountryUncertain;
     dialog.querySelector('[data-bootstrap-warning]').hidden=!w.BootstrapWarning;
     var fields={bootstrap:w.BootstrapWarning,name:row.DisplayName||row.Name, target:row.Region, country:row.ExitRegion,
       ip:w.IP, status:STATUS_LABEL[row.Status]||row.Status, uptime:uptime(w.Since),
@@ -166,7 +168,7 @@
     var trigger=tr.querySelector('[data-role="warp"]');
     tr.querySelector('[data-role="psiphon"]').hidden=!!row.Warp;
     trigger.hidden=!row.Warp;
-    trigger.textContent=row.Warp&&row.Warp.BootstrapWarning?'WARP ⚠':'WARP';
+    trigger.textContent=row.Warp&&(row.Warp.BootstrapWarning||row.Warp.CountryUncertain)?'WARP ⚠':'WARP';
     trigger.onclick=function(){dialog.dataset.location=row.Name;renderDetails(row);dialog.showModal();};
     if(dialog.open && dialog.dataset.location===row.Name){
       if(row.Warp)renderDetails(row);else dialog.close();

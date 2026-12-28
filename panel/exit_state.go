@@ -18,10 +18,10 @@ func exitState(ctx context.Context, c *http.Client) warpState {
 
 // Handoff already has its own deadline. Give each trace a chance to
 // complete a fresh handshake; a pooled health sample is not evidence here.
-func verifyHandoff(ctx context.Context, addr string) warpState {
+func verifyHandoff(ctx context.Context, addr, target string) warpState {
 	p := newWarpProbe(addr)
 	defer p.close()
-	return readExitState(ctx, p.client, 6*time.Second)
+	return checkCountry(ctx, p.client, target, readExitState(ctx, p.client, 6*time.Second))
 }
 
 func readExitState(ctx context.Context, c *http.Client, traceBudget time.Duration) warpState {
@@ -78,6 +78,7 @@ func readExitState(ctx context.Context, c *http.Client, traceBudget time.Duratio
 		}
 		if validRegionCode(country) && country != "XX" && country != "T1" {
 			state.country = country
+			state.traceCountry = warp == "on" || warp == "plus"
 		}
 		if state.country != "" && (state.verified || state.off) {
 			break
