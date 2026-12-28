@@ -18,6 +18,8 @@ Web 面板 + SSH 命令行。原生 SOCKS5 和 HTTP，默认仅本机可访问�
 
 ---
 
+添加或编辑位置时可选 Psiphon（默认）或 WARP。选择指定国家时，WARP 通过 Psiphon 建立初始连接。默认关闭 Psiphon 故障回退。[安装和恢复说明](docs/WARP.md)
+
 ## 目录
 
 - [功能介绍](#功能介绍)

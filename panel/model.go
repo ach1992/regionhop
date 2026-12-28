@@ -20,6 +20,8 @@ type LegacyHTTP struct {
 }
 
 type Tunnel struct {
+	Engine          string            `json:"engine,omitempty"`
+	Warp            *WarpSettings     `json:"warp,omitempty"`
 	Smart           *quality.Settings `json:"smart_optimization,omitempty"`
 	Tuning          *quality.Tuning   `json:"adaptive_tuning,omitempty"`
 	Name            string            `json:"name"`

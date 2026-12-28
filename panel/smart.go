@@ -41,7 +41,7 @@ func (a *app) smartTick(now time.Time) {
 	var name string
 	var earliest time.Time
 	for _, t := range list {
-		if t.Smart == nil || !t.Smart.Enabled || t.Smart.Validate() != nil {
+		if t.Engine == warpEngine || t.Smart == nil || !t.Smart.Enabled || t.Smart.Validate() != nil {
 			continue
 		}
 		seen[t.Name] = true

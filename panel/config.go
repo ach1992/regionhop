@@ -194,12 +194,18 @@ func renderTunnelConfig(dataDir string, t Tunnel, creds psiphonCreds) ([]byte, e
 	// Native adaptive tuning is a per-Location opt-in, like Smart. The
 	// user's imported settings and the explicit manual window remain intact.
 	protected["RegionHopAdaptiveTuning"] = nil
-	if t.Tuning != nil && t.Tuning.Enabled() {
+	if t.Engine != warpEngine && t.Tuning != nil && t.Tuning.Enabled() {
 		protected["RegionHopAdaptiveTuning"] = t.Tuning
 	}
 	protected["RegionHopSmartOptimization"] = t.Smart
 	protected["RegionHopQualityBudget"] = nil
-	if t.Smart != nil && t.Smart.Enabled {
+	protected["RegionHopEngine"] = nil
+	protected["RegionHopWarp"] = nil
+	if t.Engine == warpEngine {
+		protected["RegionHopEngine"] = warpEngine
+		protected["RegionHopWarp"] = t.warpSettings()
+		protected["RegionHopSmartOptimization"] = nil
+	} else if t.Smart != nil && t.Smart.Enabled {
 		budget, err := throughputBudget()
 		if err != nil {
 			return nil, err

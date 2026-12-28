@@ -1,26 +1,31 @@
-# Optional WARP H3 for a SOCKS5 location
+# Per-location WARP H3
 
-This experimental mode uses the existing Location service and the panel binary. Normal installs and Psiphon locations are unchanged. No WARP client, identity, registration or automatic download is bundled. Aether is a separate operator-supplied program (tested with [v2.5.0](https://github.com/CluvexStudio/Aether/releases/tag/v2.5.0), AGPLv3). Review upstream licensing and provider terms before distribution or deployment.
+## Choose an exit
 
-## Isolated evaluation
+In **Add location** or **Edit**, choose the output engine. Psiphon is the default for existing and new locations. WARP keeps the same Location ID, credentials, allowed addresses, proxy ports and Xray tag. Use SOCKS5 (including UDP), HTTP forward/CONNECT or both. A switch can interrupt existing connections. If activation fails during a switch on a running location, the panel restores the previous configuration. Stopped locations are checked on startup.
 
-Use a trusted, isolated Linux host with a working Psiphon deployment, direct UDP, ss and readable /proc for the service user. Both temporary Psiphon and Aether use anonymous ephemeral IPv4 loopback listeners. Local processes with access to the same network namespace can reach them. Isolate untrusted local users and workloads. Keep the normal RegionHop firewall, authenticated SOCKS endpoint and access policy in place. Use a dedicated SOCKS-only Location with a specific country and native optimization settings off. HTTP and mixed locations remain on Psiphon. The panel's native Psiphon tuning controls do not tune WARP.
+- **Psiphon** carries customer traffic as before. Native Smart, pool and SSH controls apply to this mode.
+- **WARP with a country** uses the existing Psiphon deployment as a temporary regional proxy for the handshake. Aether moves the H3 connection onto direct UDP to Cloudflare. RegionHop releases the helper and verifies WARP before serving. A successful migration does not guarantee an exit country.
+- **WARP with Any** connects without a regional helper. The host's default route stays unchanged.
+- **Fallback to Psiphon** is off by default. Enabling it allows customer traffic through Psiphon during an outage. It requires a working Psiphon deployment. A verified fallback can bootstrap a replacement. The temporary provider interface is separate from the WARP engine.
 
-Build the candidate panel from panel/ with go build -o psi-panel . on an isolated installation. Install the verified aether executable beside ConsoleClient under /opt/psi-panel/core, owned by root and executable by psipanel. Supply an existing valid MASQUE identity outside the registry, backups and source tree, e.g. /etc/regionhop/nl.toml owned by psipanel mode 0600 in a protected directory. Keep a separate secure recovery copy. Automatic reprovisioning is disabled. The service copies the identity into a private temporary directory per engine and discards that copy on stop.
+Select the dashboard WARP badge for the actual exit, IP, uptime, last check, recovery and error. A working WARP exit stays available during country correction. Unknown geography alone never forces a restart. Recovery can initially restore another WARP country when the requested one is unavailable. Avoid this mode if the exit must always match.
 
-For an existing test location named nl, create only the instance drop-in /etc/systemd/system/psi-tunnel@nl.service.d/warp.conf:
+## Recovery defaults
 
-```ini
-[Service]
-ExecStart=
-ExecStart=/opt/psi-panel/panel/psi-panel -warp /opt/psi-panel/configs/%i.json /etc/regionhop/%i.toml /opt/psi-panel/core
-UMask=0077
-```
+| Setting | Default | Behavior |
+| --- | ---: | --- |
+| Health check | 5 s | HTTPS through the active proxy, with a second destination on failure |
+| Exit country | 60 s | Cloudflare trace through the proxy |
+| Consecutive mismatches | 2 | Start a replacement while continuing to serve the current exit |
+| Retry interval | 60 s | Retry correction or return from fallback. Offline attempts use increasing delays up to this interval or 60 s, whichever is shorter |
 
-Run systemctl daemon-reload and restart only psi-tunnel@nl.service. Keep the template's PrivateTmp and control-group cleanup. Remove this specific drop-in before repurposing or deleting the name, restoring a different registry, enabling HTTP, or downgrading the panel. To roll back, remove the drop-in, reload systemd and restart the same instance. Its original generated config, credentials and ports remain in place. Identity and drop-in provisioning are separate from panel backups.
+Engine exit and confirmed local stalls can trigger earlier recovery. A single failed geographic lookup does not count as a mismatch. Existing flows may need to reconnect on cutover. WARP requires usable UDP and Cloudflare connectivity. Check Psiphon availability, the activation error and the location log when regional setup fails. To return to native service, edit the engine back to Psiphon.
 
-## Verification and recovery
+## Installation, identity and trust
 
-Inspect journalctl -u psi-tunnel@nl.service and test via the authenticated Location from an allowed client. Check warp=on or plus and loc=NL via https://www.cloudflare.com/cdn-cgi/trace, plus an independent country lookup. Verify DNS through SOCKS UDP ASSOCIATE. Confirm the temporary ConsoleClient exits after handoff. Direct UDP carries the WARP tunnel only. The frontend never dials a customer destination directly.
+RegionHop's install and update procedures fetch the pinned [Aether release](https://github.com/CluvexStudio/Aether/releases/tag/v2.5.0) directly from upstream on supported Linux targets (amd64, arm64, armv7). Archive and executable hashes are tracked in [the manifest](../release/aether.sha256). Upstream license and third-party notices are installed alongside the executable. Aether is AGPLv3. RegionHop does not bundle it into its binary release archives. A missing first download leaves Psiphon available. Retry the installation to repair missing files. An update that cannot stage the required replacement preserves the existing installation.
 
-A temporary provider supplies a loopback proxy URL and a release function. Only Psiphon is implemented. The manager verifies WARP again after releasing the helper. An engine exit triggers immediate bootstrap. HTTPS checks run about every five seconds, with a second check on failure. Country checks run roughly every minute. Unknown geography does not tear down working service. Two mismatches trigger a background replacement. A working tunnel stays available until a verified target is ready. When offline, a verified WARP exit with unknown or different country can serve while correction continues. A switch may interrupt existing flows. Explicit WARP-off results withdraw the tunnel. Bootstrap and provider availability determine actual recovery time.
+First WARP use registers a MASQUE device with Cloudflare. Its private identity is stored in the location data directory as warp.toml (0600), reused on restart and preserved on updates. Recovery can ask Aether to refresh an existing identity or replace a refused one. Failed repairs retain the previous file. The portable panel backup includes engine settings, not device keys. Restoring onto a fresh host can register a new device. Removing a location removes its local data, without remote device revocation. Do not post identities or deployment configs in support requests.
+
+Use a trusted host. The temporary helper and Aether expose anonymous loopback sockets in the host network namespace. Isolate untrusted local users and workloads. Keep the existing firewall and service sandbox. No manual systemd override is needed. Remove any experimental per-instance ExecStart override before using the integrated mode.

@@ -1,5 +1,5 @@
 [Unit]
-Description=Psiphon tunnel instance for location %i
+Description=RegionHop tunnel instance for location %i
 After=network-online.target regionhop-upstream.service regionhop-firewall.service
 Requires=regionhop-firewall.service
 Wants=network-online.target
@@ -7,7 +7,9 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/opt/psi-panel/core/ConsoleClient -config /opt/psi-panel/configs/%i.json
+ExecStart=/opt/psi-panel/panel/psi-panel -location /opt/psi-panel/configs/%i.json /opt/psi-panel/core
+UMask=0077
+KillMode=control-group
 Restart=always
 RestartSec=5
 User=psipanel

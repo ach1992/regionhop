@@ -383,6 +383,9 @@ func TestLocationBrowserFixture(t *testing.T) {
 		var rows []row
 		for _, item := range list {
 			rows = append(rows, row{Name: item.Name, DisplayName: item.label(), Binding: item.bindingLabel(), Region: item.Region, Status: "active", StatusClass: "active"})
+			if item.Engine == warpEngine {
+				rows[len(rows)-1].setWarp(WarpDetails{State: "connected", Region: item.Region, IP: "192.0.2.10"})
+			}
 		}
 		if err := tmpl.ExecuteTemplate(w, "dashboard.html", withLang(r, map[string]any{"Form": locationFormFor(Tunnel{}, false), "Tunnels": rows})); err != nil {
 			t.Log(err)

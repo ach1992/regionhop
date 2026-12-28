@@ -1,0 +1,451 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+
+	"strings"
+	"syscall"
+	"time"
+)
+
+type WarpDetails struct {
+	State, IP, Region, Reason, Error string
+	Since, Checked, Recovered        int64
+	PID                              int
+}
+
+func warpDetails(name string) WarpDetails {
+	var d WarpDetails
+	if !validName(name) {
+		return d
+	}
+	b, err := os.ReadFile(filepath.Join(dataDir, name, "warp-status.json"))
+	if err != nil || json.Unmarshal(b, &d) != nil {
+		return WarpDetails{}
+	}
+	return d
+}
+
+func runLocation(path, core string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var cfg struct{ RegionHopEngine, DataRootDirectory string }
+	if json.Unmarshal(b, &cfg) != nil || !filepath.IsAbs(core) {
+		return errors.New("invalid location service configuration")
+	}
+	// Older generated files could contain arbitrary deployment extensions.
+	// Only a registered selection may opt an installed location into WARP.
+	if filepath.Dir(path) == configsDir {
+		name := strings.TrimSuffix(filepath.Base(path), ".json")
+		registered, ok := locationInfo(name)
+		if !ok {
+			return errors.New("missing registered location")
+		}
+		if registered.Engine == "" {
+			cfg.RegionHopEngine = ""
+		} else if registered.Engine != cfg.RegionHopEngine {
+			return errors.New("location engine configuration mismatch")
+		}
+	}
+	switch cfg.RegionHopEngine {
+	case "", "psiphon":
+		exe := filepath.Join(core, "ConsoleClient")
+		return syscall.Exec(exe, []string{exe, "-config", path}, os.Environ())
+	case warpEngine:
+		return runWarp(path, filepath.Join(cfg.DataRootDirectory, "warp.toml"), core)
+	default:
+		return errors.New("unknown location engine")
+	}
+}
+
+// Registration is separate from the temporary provider. Never copy secret
+// diagnostic output into the journal or replace an identity on a timeout.
+func (o warpOptions) ensureIdentity(ctx context.Context, repair bool) error {
+	exe := filepath.Join(o.core, "aether")
+	if info, e := os.Stat(exe); e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return errors.New("Aether unavailable; repair the RegionHop installation")
+	}
+	info, e := os.Lstat(o.identity)
+	if e == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() == 0 {
+			return errors.New("insecure or empty WARP identity")
+		}
+		if !repair {
+			return nil
+		}
+	}
+	if e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	dir, e := os.MkdirTemp("", ".enroll-*")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, "identity.toml")
+	var existing []byte
+	if info != nil {
+		existing, e = os.ReadFile(o.identity)
+		if e != nil {
+			return e
+		}
+		if e = os.WriteFile(tmp, existing, 0600); e != nil {
+			return e
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--register", "masque", "--masque-config", tmp)
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AETHER_REPROVISION=0"}
+	// v2.5.0 loads the supplied identity first and will reprovision only
+	// on an explicit provider refusal. An ordinary network error never
+	// clears the original file. Child logs may include device identifiers.
+	if info != nil {
+		cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AETHER_REPROVISION=1"}
+	}
+	if cmd.Run() != nil {
+		return errors.New("WARP identity registration failed; check API connectivity")
+	}
+	b, e := os.ReadFile(tmp)
+	if e != nil || len(b) == 0 {
+		return errors.New("WARP registration returned no identity")
+	}
+	if bytes.Equal(existing, b) {
+		return nil
+	}
+	return writePrivateFile(o.identity, b)
+}
+
+// A fallback already occupying the Psiphon data store can also carry
+// the next handshake. Never stop it before a verified WARP replacement.
+func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (*warpProcess, warpState, error) {
+	if err := o.ensureIdentity(ctx, repair); err != nil {
+		return nil, warpState{}, err
+	}
+	acquire := func(ctx context.Context) (string, func(), error) {
+		if old != nil && old.fallback && old.ownsListener() {
+			return "socks5://" + old.addr, func() {}, nil
+		}
+		p, e := o.helper(ctx)
+		if e != nil {
+			return "", nil, fmt.Errorf("Psiphon bootstrap: %w", e)
+		}
+		return "socks5://" + p.addr, p.stop, nil
+	}
+	p, e := o.candidate(ctx, acquire)
+	if e != nil {
+		if errors.Is(e, context.DeadlineExceeded) {
+			return nil, warpState{}, errors.New("WARP handoff timed out; check Psiphon and direct UDP connectivity")
+		}
+		return nil, warpState{}, e
+	}
+	s := observe(ctx, p.addr, true)
+	if !s.verified || !p.ownsListener() {
+		p.stop()
+		return nil, s, errors.New("WARP verification failed after handoff")
+	}
+	return p, s, nil
+}
+
+func (o warpOptions) fallback(ctx context.Context) (*warpProcess, warpState, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	p, e := o.helper(ctx)
+	if e != nil {
+		return nil, warpState{}, e
+	}
+	for ctx.Err() == nil {
+		s := observe(ctx, p.addr, true)
+		if s.off && p.ownsListener() && (o.location.Region == "" || s.country == o.location.Region) {
+			p.fallback = true
+			s.off = false
+			s.up = true
+			return p, s, nil
+		}
+		select {
+		case <-p.done:
+			return nil, s, errors.New("Psiphon fallback stopped")
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	p.stop()
+	return nil, warpState{}, errors.New("Psiphon fallback could not verify exit")
+}
+
+func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
+	defer func() {
+		if p := f.active.Swap(nil); p != nil {
+			p.stop()
+		}
+	}()
+	cfg := f.location.warpSettings()
+	interval := time.Duration(cfg.HealthSeconds) * time.Second
+	geoInterval := time.Duration(cfg.RegionSeconds) * time.Second
+	retryInterval := time.Duration(cfg.RetrySeconds) * time.Second
+	health := warpHealth{confirmations: cfg.Confirmations}
+	var nextGeo, retry time.Time
+	var delay, backoff time.Duration
+	var repair bool
+	d := WarpDetails{State: "starting", PID: os.Getpid()}
+	statusPath := filepath.Join(o.dir, "warp-status.json")
+	save := func() {
+		b, _ := json.Marshal(d)
+		// Ephemeral telemetry, no durability barrier on every health check.
+		tmp, e := os.CreateTemp(o.dir, ".status-*")
+		if e == nil {
+			_, e = tmp.Write(b)
+			ce := tmp.Close()
+			if e == nil && ce == nil {
+				e = os.Rename(tmp.Name(), statusPath)
+			} else if e == nil {
+				e = ce
+			}
+			os.Remove(tmp.Name())
+		}
+		if e != nil {
+			log.Print("cannot update WARP status")
+		}
+	}
+	save()
+	withdraw := func(p *warpProcess, why string) {
+		f.active.Store(nil)
+		warpNotice("Tunnels", "count", 0)
+		d.State = "reconnecting"
+		d.Reason = why
+		d.Since = 0
+		d.Region = ""
+		d.IP = ""
+		save()
+		p.stop()
+		retry = time.Time{}
+		health = warpHealth{confirmations: cfg.Confirmations}
+	}
+	for ctx.Err() == nil {
+		p := f.active.Load()
+		if p != nil {
+			delay = nextWarpDelay(delay, nextGeo, retry, time.Now())
+		}
+		var done <-chan struct{}
+		if p != nil {
+			done = p.done
+		}
+		stalled := false
+		select {
+		case <-ctx.Done():
+			return nil
+		case failed := <-f.stalled:
+			if failed != p || p == nil {
+				delay = 0
+				continue
+			}
+			if c, e := p.connectLocal(ctx); e == nil {
+				c.Close()
+				delay = 0
+				continue
+			}
+			stalled = true
+			health.misses = 2
+		case <-done:
+			withdraw(p, "engine exited")
+			delay = 0
+			continue
+		case <-time.After(delay):
+		}
+		delay = interval
+		var state warpState
+		if p != nil {
+			geo := !time.Now().Before(nextGeo)
+			if !p.ownsListener() {
+				withdraw(p, "listener lost")
+				delay = 0
+				continue
+			}
+			if !stalled {
+				state = observe(ctx, p.addr, geo)
+			}
+			if p.fallback && state.off {
+				state.up = true
+				state.off = false
+			}
+			if state.off {
+				withdraw(p, "WARP inactive")
+				delay = 0
+				continue
+			}
+			if state.up {
+				d.Checked = time.Now().Unix()
+				if geo {
+					nextGeo = time.Now().Add(geoInterval)
+					d.Region = state.country
+					d.IP = state.ip
+					warpNotice("ConnectedServerRegion", "serverRegion", state.country)
+					warpNotice("Tunnels", "count", 1)
+				}
+			}
+			needs := health.update(state, f.location.Region, geo)
+			if !state.up {
+				if !needs {
+					delay = 250 * time.Millisecond
+					continue
+				}
+				withdraw(p, "connectivity lost")
+				p = nil
+			} else {
+				if p.fallback {
+					d.State = "fallback"
+					needs = true
+				} else if needs {
+					d.State = "correcting"
+					d.Reason = "country mismatch"
+				} else {
+					d.State = "connected"
+				}
+				save()
+				if !needs {
+					retry = time.Time{}
+					continue
+				}
+				if time.Now().Before(retry) {
+					continue
+				}
+			}
+		}
+		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
+		primary, finish := context.WithTimeout(attempt, 64*time.Second)
+		candidate, next, e := o.start(primary, p, repair)
+		finish()
+		repair = e != nil
+
+		if ctx.Err() != nil {
+			cancel()
+			if candidate != nil {
+				candidate.stop()
+			}
+			return nil
+		}
+		if e == nil && !promote(p, state, next, f.location.Region) {
+			candidate.stop()
+			candidate = nil
+			e = errors.New("replacement did not match requested country")
+		}
+		if e != nil {
+			d.Error = e.Error()
+			log.Print("WARP: ", e)
+			if p == nil && cfg.Fallback {
+				candidate, next, e = o.fallback(attempt)
+				if e != nil {
+					d.Error += "; " + e.Error()
+				}
+			}
+		}
+		cancel()
+		if candidate == nil {
+			if p == nil {
+				d.State = "failed"
+				warpNotice("Tunnels", "count", 0)
+				if backoff == 0 {
+					backoff = 2 * time.Second
+				} else if backoff < time.Minute {
+					backoff = min(backoff*2, time.Minute)
+				}
+				delay = min(backoff, retryInterval)
+			} else {
+				retry = time.Now().Add(retryInterval)
+			}
+			save()
+			continue
+		}
+		f.active.Store(candidate)
+		now := time.Now()
+		if d.Reason != "" || d.Error != "" {
+			d.Recovered = now.Unix()
+			if d.Reason == "" {
+				d.Reason = "connection retry"
+			}
+		}
+		d.Region = next.country
+		d.IP = next.ip
+		d.Since = now.Unix()
+		d.Checked = d.Since
+		d.State = "connected"
+		retry = time.Time{}
+		if candidate.fallback {
+			d.State = "fallback"
+			retry = now.Add(retryInterval)
+		}
+		warpNotice("ConnectedServerRegion", "serverRegion", next.country)
+		warpNotice("Tunnels", "count", 1)
+		save()
+		if p != nil {
+			p.stop()
+		}
+		nextGeo = now.Add(geoInterval)
+		health = warpHealth{confirmations: cfg.Confirmations}
+		backoff = 0
+	}
+	return nil
+}
+
+// Activation is transactional. A bound listener alone cannot prove that
+// a newly selected engine is serving traffic.
+func waitEngineExit(t Tunnel) error {
+	deadline := time.Now().Add(95 * time.Second)
+	if t.Engine != warpEngine {
+		deadline = time.Now().Add(45 * time.Second)
+	}
+	for time.Now().Before(deadline) {
+		s, e := readServiceRuntime(unitName(t.Name))
+		if e != nil {
+			return e
+		}
+		if !s.live() {
+			return errors.New("location stopped during engine change")
+		}
+		ready := false
+		if t.Engine == warpEngine {
+			d := warpDetails(t.Name)
+			if d.PID == s.PID {
+				switch d.State {
+				case "failed":
+					return fmt.Errorf("WARP activation: %s", d.Error)
+				case "connected", "correcting":
+					ready = true
+				case "fallback":
+					ready = t.warpSettings().Fallback
+				}
+			}
+		} else {
+			state, ok := currentRunTunnelsState(s.Invocation)
+			ready = ok && state == "active"
+		}
+		if ready {
+			after, e := readServiceRuntime(unitName(t.Name))
+			if e == nil && after == s {
+				return nil
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return errors.New("timed out confirming connectivity after engine change")
+}
+
+func nextWarpDelay(health time.Duration, geo, retry, now time.Time) time.Duration {
+	for _, deadline := range []time.Time{geo, retry} {
+		if !deadline.IsZero() {
+			health = min(health, max(time.Duration(0), deadline.Sub(now)))
+		}
+	}
+	return health
+}

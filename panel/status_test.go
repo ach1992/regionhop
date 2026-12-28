@@ -38,12 +38,12 @@ func TestScanNotices(t *testing.T) {
 }
 
 func TestParseUnitStates(t *testing.T) {
-	out := "Id=psi-tunnel@de1.service\nActiveState=active\nInvocationID=aaa111\n\n" +
+	out := "Id=psi-tunnel@de1.service\nActiveState=active\nMainPID=502\nInvocationID=aaa111\n\n" +
 		"Id=psi-tunnel@us1.service\nActiveState=inactive\nInvocationID=\n\n" +
 		"Id=psi-tunnel@gone.service\nActiveState=failed\nInvocationID=ccc333\n"
 	got := parseUnitStates(out)
 	want := map[string]unitState{
-		"de1":  {Active: "active", InvocationID: "aaa111"},
+		"de1":  {Active: "active", PID: 502, InvocationID: "aaa111"},
 		"us1":  {Active: "inactive"},
 		"gone": {Active: "failed", InvocationID: "ccc333"},
 	}

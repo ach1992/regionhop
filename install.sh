@@ -660,6 +660,40 @@ build_release_from_source() (
     cp "$stage/xray-source/LICENSE" "$stage/xray-license.txt"
 )
 
+# Download Aether directly from upstream. Static builds avoid a host libc
+# dependency. Both the archive and extracted executable are pinned in the
+# reviewed RegionHop source. Never run the downloaded program as root.
+stage_aether() {
+  local stage="$1" arch="$2" name manifest work archive
+  case "$arch" in
+    amd64) name=aether-linux-x86_64-musl ;;
+    arm64) name=aether-linux-aarch64-musl ;;
+    armv7) name=aether-linux-armv7-musl ;;
+    *) return 1 ;;
+  esac
+  manifest="$SRC_DIR/release/aether.sha256"
+  work="$stage/aether-input"
+  archive="$work/$name.tar.gz"
+  mkdir "$work" || return 1
+  # Reuse a complete, pinned install even when the provider is offline.
+  if [[ -f "$PREFIX/core/aether" && ! -L "$PREFIX/core/aether" &&
+        -x "$PREFIX/core/aether" && -s "$PREFIX/core/aether-license.txt" &&
+        -s "$PREFIX/core/aether-notices.txt" ]] &&
+     cp -- "$PREFIX/core/aether" "$work/$name" &&
+     verify_release_file "$manifest" "$work/$name" >/dev/null 2>&1; then
+    return 0
+  fi
+  curl -fsSL --proto '=https' --connect-timeout 10 --max-time 120 \
+    "https://github.com/CluvexStudio/Aether/releases/download/$AETHER_TAG/$name.tar.gz" -o "$archive" &&
+    verify_release_file "$manifest" "$archive" &&
+    tar -xOzf "$archive" aether > "$work/$name" &&
+    verify_release_file "$manifest" "$work/$name" &&
+    tar -xOzf "$archive" LICENSES/aether-LICENSE.txt > "$stage/aether-license.txt" &&
+    tar -xOzf "$archive" LICENSES/THIRD-PARTY-NOTICES.txt > "$stage/aether-notices.txt" &&
+    [[ -s "$stage/aether-license.txt" && -s "$stage/aether-notices.txt" ]] &&
+    mv -- "$work/$name" "$stage/aether"
+}
+
 stage_release() {
   local stage="$1" tag arch
   # shellcheck source=release/dependencies.env
@@ -674,6 +708,13 @@ stage_release() {
   else
     echo "No prebuilt bundle for $(uname -m); building pinned release inputs..."
     build_release_from_source "$stage" || return 1
+  fi
+  if ! stage_aether "$stage" "$arch"; then
+    if [[ -e "$PREFIX/core/aether" || -L "$PREFIX/core/aether" ]]; then
+      echo "Cannot verify the required Aether $AETHER_TAG for $(uname -m); preserving the installed release." >&2
+      return 1
+    fi
+    echo "WARP unavailable: could not stage Aether $AETHER_TAG for $(uname -m). Psiphon remains available. Reinstall this release to retry." >&2
   fi
 }
 
@@ -726,16 +767,20 @@ restore_files() {
 # release_destinations is the common installation layout used by the
 # standalone reinstall and the complete upgrade transaction.
 release_destinations() {
-  destinations=("$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient" "$PREFIX/core/xray" "$PREFIX/core/VERSION" "$PREFIX/core/build-info.txt" "$PREFIX/core/regionhop-license.txt" "$PREFIX/core/psiphon-license.txt" "$PREFIX/core/xray-license.txt")
+  destinations=("$PREFIX/panel/psi-panel" "$PREFIX/core/ConsoleClient" "$PREFIX/core/xray" "$PREFIX/core/VERSION" "$PREFIX/core/build-info.txt" "$PREFIX/core/regionhop-license.txt" "$PREFIX/core/psiphon-license.txt" "$PREFIX/core/xray-license.txt"
+    "$PREFIX/core/aether-license.txt" "$PREFIX/core/aether-notices.txt" "$PREFIX/core/aether")
 }
 
 install_release_files() {
   local stage="$1" i mode
   local -a files=(psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt) destinations
   release_destinations
+  if [[ -s "$stage/aether" ]]; then
+    files+=(aether-license.txt aether-notices.txt aether)
+  fi
   for i in "${!files[@]}"; do
     mode=0644
-    [[ $i -lt 3 ]] && mode=0755
+    [[ $i -lt 3 || ${files[$i]} == aether ]] && mode=0755
     atomic_install "$stage/${files[$i]}" "${destinations[$i]}" "$mode" || return 1
   done
 }

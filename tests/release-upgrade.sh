@@ -45,6 +45,10 @@ printf 'original unit\n' > "$root/system/panel.unit"
 printf 'active\n' > "$root/system/psi-panel"
 printf 'active\n' > "$root/system/regionhop-upstream.service"
 printf 'enabled\n' > "$root/system/firewall"
+printf 'original engine\n' > "$PREFIX/core/aether"
+mkdir "$PREFIX/data/nl"
+printf 'private identity fixture\n' > "$PREFIX/data/nl/identity.toml"
+chmod 0600 "$PREFIX/data/nl/identity.toml"
 scenario=download_failure
 fixture_arch=bundle
 : > "$root/artifact-selections"
@@ -76,6 +80,13 @@ fixture_artifacts() {
   [[ "$scenario" != download_failure ]] || return 1
   for member in psi-panel ConsoleClient xray core-version.txt build-info.txt regionhop-license.txt psiphon-license.txt xray-license.txt; do
     printf 'new %s\n' "$member" > "$path/$member"
+  done
+}
+stage_aether() {
+  local f
+  [[ "$scenario" != aether_failure ]] || return 1
+  for f in aether aether-notices.txt aether-license.txt; do
+    printf 'installed %s\n' "$f" > "$1/$f"
   done
 }
 download_release_bundle() {
@@ -133,7 +144,9 @@ expect_old() {
   [[ "$(cat "$root/system/psi-panel")" == active ]]
   [[ "$(cat "$root/system/regionhop-upstream.service")" == active ]]
   [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
-  [[ ! -e "$PREFIX/core/xray" ]]
+  [[ ! -e "$PREFIX/core/xray" && ! -e "$PREFIX/core/aether-license.txt" ]]
+  [[ "$(cat "$PREFIX/core/aether")" == 'original engine' ]]
+  [[ "$(stat -c %a "$PREFIX/data/nl/identity.toml")" == 600 ]]
 }
 # Use a real child Bash (rather than a function simulating the child)
 # so the installer's errexit and inherited lock behave as in production.
@@ -145,7 +158,7 @@ bash() {
   shift
   {
     declare -p root CHECKOUT_DIR PREFIX ADMIN_DIR PANEL_ENV VERSION_FILE REPO_URL scenario published_head fixture_arch
-    declare -f curl ensure_admin_dir upgrade_destinations atomic_install detect_arch fixture_artifacts download_release_bundle build_release_from_source ensure_user install_units setup_firewall setup_sudo_control install_packages ensure_dirs first_time_panel_setup start_panel iptables ip6tables systemctl wait_panel_ready install_psictl
+    declare -f curl ensure_admin_dir upgrade_destinations atomic_install detect_arch fixture_artifacts stage_aether download_release_bundle build_release_from_source ensure_user install_units setup_firewall setup_sudo_control install_packages ensure_dirs first_time_panel_setup start_panel iptables ip6tables systemctl wait_panel_ready install_psictl
   } > "$root/child-fixture.sh"
   command bash -c '
     source "$1"
@@ -162,7 +175,7 @@ bash() {
   if (exec 9>&-; lock_update); then echo "concurrent release lock accepted" >&2; exit 1; fi
 )
 for mode in reinstall full; do
-  for scenario in download_failure firewall_failure sudoers_failure readiness_failure; do
+  for scenario in download_failure aether_failure firewall_failure sudoers_failure readiness_failure; do
     stage=$(new_source_stage)
     prepare_release_checkout v1.28.0-ach.1 "$stage"
     MENU_SOURCE_STAGE="$stage"
@@ -188,6 +201,9 @@ finish_source_stage "$stage" 0
 [[ "$(git -C "$CHECKOUT_DIR" rev-parse maintained-local)" == "$old_head" ]]
 [[ "$(cat "$VERSION_FILE")" == 1.28.0-ach.1 ]]
 [[ "$(cat "$PREFIX/panel/psi-panel")" == 'new psi-panel' ]]
+[[ -x "$PREFIX/core/aether" && "$(cat "$PREFIX/core/aether")" == 'installed aether' ]]
+[[ "$(cat "$PREFIX/data/nl/identity.toml")" == 'private identity fixture' ]]
+[[ "$(stat -c %a "$PREFIX/data/nl/identity.toml")" == 600 ]]
 [[ "$(cat "$PREFIX/core/ConsoleClient")" == 'new ConsoleClient' ]]
 [[ "$(cat "$PREFIX/data/tunnels.json")" == 'preserve location state' ]]
 [[ "$(cat "$root/system/psi-panel")" == active ]]

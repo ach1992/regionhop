@@ -30,6 +30,20 @@
       <input type="text" id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
     </div>
   </div>
+  <div class="location-band">
+    <fieldset class="location-fieldset"><legend>{{t $lang "engine.title"}}</legend>
+      <div class="location-grid">
+        <label class="location-check engine-choice">
+          <input type="radio" name="engine" value="psiphon" {{if ne $f.Engine "warp"}}checked{{end}}>
+          <span><bdi>Psiphon</bdi><small>{{t $lang "engine.psiphon"}}</small></span>
+        </label>
+        <label class="location-check engine-choice">
+          <input type="radio" name="engine" value="warp" {{if eq $f.Engine "warp"}}checked{{end}}>
+          <span><bdi>WARP</bdi><small data-when="regional">{{t $lang "engine.warp"}}</small><small data-when="any">{{t $lang "engine.any"}}</small></span>
+        </label>
+      </div>
+    </fieldset>
+  </div>
   <div class="location-band"><fieldset class="location-fieldset"><legend>{{t $lang "location.protocols"}}</legend>
     <div class="location-grid">
       <div class="location-protocol">
@@ -87,7 +101,25 @@
     </div>
   </fieldset>
   </div>
-  <div class="location-band location-split">
+  <div class="location-band" data-when="warp">
+    <details class="more" {{if or $f.Fallback (and .Error (eq $f.Engine "warp"))}}open{{end}}>
+      <summary>{{t $lang "engine.advanced"}}</summary>
+      <div class="card-sub">{{t $lang "engine.recovery"}}</div>
+      <div class="location-grid location-details">
+        {{range $f.WarpInputs}}
+        <div class="field">
+          <label for="warp-{{.Name}}">{{t $lang .Label}}</label>
+          <input id="warp-{{.Name}}" type="number" min="1" step="1" required name="{{.Name}}" value="{{.Value}}" dir="ltr">
+        </div>
+        {{end}}
+      </div>
+      <div class="location-tuning-option">
+        <label class="location-check"><input type="checkbox" name="warp_fallback" aria-describedby="fallback-help" {{if $f.Fallback}}checked{{end}}> {{t $lang "engine.fallback"}}</label>
+        <div class="card-sub" id="fallback-help">{{t $lang "engine.fallback_help"}}</div>
+      </div>
+    </details>
+  </div>
+  <div class="location-band location-split" data-when="native">
   <fieldset class="location-fieldset"><legend>{{t $lang "smart.title"}}</legend>
     <input type="hidden" name="smart_present" value="1">
     <label class="location-check"><input type="checkbox" name="smart_enabled" {{if $f.Smart.Enabled}}checked{{end}}> {{t $lang "smart.enable"}}</label>
@@ -141,7 +173,9 @@
     var socks=form.querySelector('[name="protocol"][value="socks5"]').checked;
     var http=form.querySelector('[name="protocol"][value="http"]').checked;
     var access=selected('network_access').value, auth=selected('require_auth').checked;
-    var conditions={custom:selected('region').value==='custom',socks:socks,http:http,
+    var warp=form.querySelector('[name="engine"][value="warp"]').checked;
+    var regional=selected('region').value!=='';
+    var conditions={native:!warp,warp:warp,regional:regional,any:!regional,custom:selected('region').value==='custom',socks:socks,http:http,
       'socks-manual':socks&&selected('socks_port_mode').value==='manual',
       'http-manual':http&&selected('http_port_mode').value==='manual',
       remote:access!=='local',interface:access!=='local'&&selected('interface_mode').value==='custom',

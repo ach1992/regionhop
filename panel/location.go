@@ -35,6 +35,9 @@ const maxTunnelPoolSize = 32
 // Normalize the input before persistence. A blank password on an unrelated
 // edit retains the current password; disabling authentication clears it.
 func normalizeLocation(t Tunnel, previous *Tunnel) (Tunnel, error) {
+	if err := t.normalizeEngine(previous); err != nil {
+		return t, err
+	}
 	if t.TunnelPoolSize == nil && previous != nil {
 		t.TunnelPoolSize = previous.TunnelPoolSize
 	}
