@@ -47,7 +47,7 @@ Health probes reuse connections within one worker generation. They stagger two H
 
 The two rounds share the original recovery window. When neither responds, recovery still runs even during a speed test. A congested path that delays every response beyond the entire window is indistinguishable from an outage. Avoid saturating active exits when testing. The log distinguishes a delayed response during confirmation from a second miss.
 
-For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker caches IPv4 answers in memory. Queries go to 1.1.1.1 via that worker's SOCKS5 UDP relay. No system resolver is needed. A worker change, observed exit IP or country change, or shutdown invalidates the cache. Psiphon fallback, literal IPs and client UDP bypass it.
+For hostname-based SOCKS5 CONNECT and HTTP traffic, each verified WARP worker caches IPv4 answers in memory by default. Queries go to 1.1.1.1 via that worker's SOCKS5 UDP relay. No system resolver is needed. A worker change, observed exit IP or country change, or shutdown invalidates the cache. Psiphon fallback, literal IPs and client UDP bypass it.
 
 The cache holds up to 1,024 names. Concurrent misses for one name share a query, with at most 32 queries pending. Entries expire at the shortest applicable TTL including aliases, capped at one hour. Requests in the last 20% of that lifetime (up to 30 seconds) trigger background refresh. Cold queries can add up to 1.5 seconds. Unusable answers or capacity pressure leave resolution to Aether. If the IP connection fails within its three-second budget, the proxy retries by hostname before forwarding application data.
 
