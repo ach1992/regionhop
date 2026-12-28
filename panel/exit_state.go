@@ -15,10 +15,15 @@ import (
 func exitState(ctx context.Context, c *http.Client) warpState {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
+	// Reserve a share of the total deadline for the third source.
+	client := *c
+	if client.Timeout <= 0 || client.Timeout > 2*time.Second {
+		client.Timeout = 2 * time.Second
+	}
 	var state warpState
 	for _, url := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace", "https://api.country.is/"} {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		res, e := c.Do(req)
+		res, e := client.Do(req)
 		if e != nil {
 			continue
 		}
