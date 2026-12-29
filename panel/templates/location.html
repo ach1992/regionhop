@@ -21,10 +21,16 @@
       {{if $f.Editing}}<small class="note">ID: {{$f.ID}}</small>{{end}}
     </div>
     <div class="field"><label for="location-region">{{t $lang "location.region"}}</label>
+      {{$active := $f.PsiphonRegions}}{{$other := $f.Regions}}
+      {{if $f.FullCatalog}}{{$active = $f.Regions}}{{$other = $f.PsiphonRegions}}{{end}}
       <select id="location-region" name="region">
-        {{range $f.Regions}}<option value="{{.Code}}" {{if eq .Code $f.Region}}selected{{end}}>{{.Label}}</option>{{end}}
+        {{range $active}}<option value="{{.Code}}" {{if eq .Code $f.Region}}selected{{end}}>{{.Label}}</option>{{end}}
         <option value="custom" {{if eq $f.Region "custom"}}selected{{end}}>{{t $lang "location.custom"}}</option>
       </select>
+      <template id="other-regions"><select>
+        {{range $other}}<option value="{{.Code}}">{{.Label}}</option>{{end}}
+        <option value="custom">{{t $lang "location.custom"}}</option>
+      </select></template>
     </div>
     <div class="field" data-when="custom"><label for="location-custom-region">{{t $lang "location.custom"}}</label>
       <input type="text" id="location-custom-region" name="custom_region" value="{{$f.CustomRegion}}" pattern="[A-Za-z]{2}" maxlength="2" dir="ltr">
@@ -196,6 +202,26 @@
 (function(){
   var form=document.currentScript.previousElementSibling;
   function selected(name){return form.querySelector('[name="'+name+'"]');}
+  var region=selected('region'), other=form.querySelector('#other-regions').content.querySelector('select');
+  var bootstrap=selected('bootstrap'), custom=selected('custom_region');
+  function picker(warp){return !warp?'native':bootstrap.value===''?'psiphon':bootstrap.value==='direct'?'direct':'external';}
+  var current=picker({{if eq $f.Engine "warp"}}true{{else}}false{{end}}), drafts={};
+  function full(key){return key==='external';}
+  function switchRegions(warp){
+    var next=picker(warp);
+    if(next===current)return;
+    var old=drafts[current]={region:region.value,custom:custom.value};
+    if(full(current)!==full(next)){
+      var options=Array.from(region.options);
+      region.replaceChildren(...Array.from(other.options));
+      other.replaceChildren(...options);
+    }
+    var draft=drafts[next]||old;
+    region.value=next==='direct'?'':draft.region;
+    custom.value=draft.custom;
+    if(region.selectedIndex<0)region.value='';
+    current=next;
+  }
   var file=form.querySelector('#boot-file');
   file.addEventListener('change',async function(){
     var f=file.files[0]; if(!f)return;
@@ -205,14 +231,15 @@
   file.addEventListener('change',function(){file.setCustomValidity('');});
   selected('bootstrap').addEventListener('change',function(){
     selected('bootstrap_config').value='';file.value='';file.setCustomValidity('');
-    if(this.value==='direct')selected('region').value='';
+
   });
-  selected('region').addEventListener('change',function(){if(this.value&&selected('bootstrap').value==='direct')selected('bootstrap').value='';});
+  selected('region').addEventListener('change',function(){if(current==='direct'&&this.value){bootstrap.value='';drafts.psiphon={region:this.value,custom:custom.value};}});
   function update(){
     var socks=form.querySelector('[name="protocol"][value="socks5"]').checked;
     var http=form.querySelector('[name="protocol"][value="http"]').checked;
     var access=selected('network_access').value, auth=selected('require_auth').checked;
     var warp=form.querySelector('[name="engine"][value="warp"]').checked;
+    switchRegions(warp);
     var regional=selected('region').value!=='';
     var method=selected('bootstrap').value;
     var config=selected('bootstrap_config');

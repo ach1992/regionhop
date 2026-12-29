@@ -376,6 +376,9 @@ func tunnelRunInfo(name, invocationID string) (string, string) {
 	if err != nil {
 		return "connecting", ""
 	}
+	if strings.Contains(out, "AvailableEgressRegions") {
+		nativeRegions.observe(out)
+	}
 	state, region, found := scanNotices(out)
 	incremental := !since.IsZero() && strings.Count(out, "\n") < 201
 	if !found {

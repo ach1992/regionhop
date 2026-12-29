@@ -11,7 +11,7 @@ In **Add location** or **Edit**, choose the output engine. Psiphon is the defaul
 
 Select the dashboard WARP badge for the actual exit, IP, uptime, last check, recovery and error. A working WARP exit stays available during country correction. Unknown geography alone never forces a restart. Recovery can initially restore another WARP country when the requested one is unavailable. Avoid this mode if the exit must always match.
 
-The panel lists ISO 3166-1 countries and territories independently of provider coverage. For the UAE, select **United Arab Emirates (AE)** and **Xray**, then paste a supported VLESS link with a UAE exit. Check the actual exit on the dashboard. **Any** does not request country correction. **Custom** still accepts other two-letter codes.
+Psiphon bootstrap uses the [Psiphon country list](../README.md#available-regions). Select an external bootstrap method first to see the full ISO 3166-1 list. For the UAE, select **United Arab Emirates (AE)** and **Xray**, then paste a supported VLESS link with a UAE exit. Check the actual exit on the dashboard. **Any** does not request country correction. **Custom** still accepts other two-letter codes.
 
 A ⚠ on the WARP badge opens details about the temporary connection. A custom bootstrap reporting another country (or an unknown country, shown as `?`, on a reachable connection) can still proceed. This observation belongs to the active handoff only. It does not change the requested country or verify the final exit. A failed connectivity check or lost proxy listener still stops setup.
 
