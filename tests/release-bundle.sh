@@ -123,31 +123,41 @@ cmp "$PREFIX/core/xray" "$work/input/xray"
 cmp "$PREFIX/core/build-info.txt" "$work/input/build-info.txt"
 printf 'release bundle verification and binary rollback tests passed\n'
 
-# Independent upstream archive, verified from the release checkout, never
+# Independently pinned WARP archive, verified from the release checkout, never
 # installed from archive paths or run by the root installer.
 (
   SRC_DIR="$work/source"
   PREFIX="$work/warp"
-  mkdir -p "$SRC_DIR/release" "$PREFIX/core" "$work/engine/LICENSES"
+  mkdir -p "$SRC_DIR/release" "$PREFIX/core" "$work/engine"
   cp "$root/release/dependencies.env" "$SRC_DIR/release/"
-  printf 'fixture' > "$work/engine/aether"
-  printf 'license' > "$work/engine/LICENSES/aether-LICENSE.txt"
-  printf 'notices' > "$work/engine/LICENSES/THIRD-PARTY-NOTICES.txt"
-  name=aether-linux-x86_64-musl
-  tar -czf "$work/$name.tar.gz" -C "$work/engine" aether LICENSES
-  cp "$work/engine/aether" "$work/$name"
+  printf 'fixture' > "$work/engine/regionhop-warp"
+  printf 'license' > "$work/engine/LICENSE"
+  printf 'changes' > "$work/engine/CHANGES.md"
+  printf 'notices' > "$work/engine/NOTICES.txt"
+  name=regionhop-warp-amd64
+  tar -czf "$work/$name.tar.gz" -C "$work/engine" regionhop-warp LICENSE CHANGES.md NOTICES.txt
+  cp "$work/engine/regionhop-warp" "$work/$name"
   (cd "$work" && sha256sum "$name" "$name.tar.gz") > "$SRC_DIR/release/aether.sha256"
   fixture="$work"
   curl() {
     local url=
     while [[ $# -gt 0 && "$1" != -o ]]; do url="$1"; shift; done
-    [[ "$url" == "https://github.com/CluvexStudio/Aether/releases/download/$AETHER_TAG/aether-linux-x86_64-musl.tar.gz" ]] || return 1
+    [[ "$url" == "https://github.com/ach1992/regionhop/releases/download/$WARP_ENGINE_TAG/regionhop-warp-amd64.tar.gz" ]] || return 1
     cp "$fixture/${url##*/}" "$2"
   }
   mkdir "$work/valid" "$work/tampered" "$work/offline" "$work/unknown"
   stage_aether "$work/valid" amd64
-  cmp "$work/valid/aether" "$work/engine/aether"
-  cmp "$work/valid/aether-license.txt" "$work/engine/LICENSES/aether-LICENSE.txt"
+  cmp "$work/valid/aether" "$work/engine/regionhop-warp"
+  cmp "$work/valid/aether-license.txt" "$work/engine/LICENSE"
+  [[ $(cat "$work/valid/aether-notices.txt") == changesnotices ]]
+  # A valid archive pin cannot substitute for the engine pin.
+  mkdir "$work/wrong-engine"
+  printf 'wrong' > "$work/$name"
+  (cd "$work" && sha256sum "$name" "$name.tar.gz") > "$SRC_DIR/release/aether.sha256"
+  if stage_aether "$work/wrong-engine" amd64; then echo 'wrong engine accepted' >&2; exit 1; fi
+  [[ ! -e "$work/wrong-engine/aether" ]]
+  cp "$work/engine/regionhop-warp" "$work/$name"
+  (cd "$work" && sha256sum "$name" "$name.tar.gz") > "$SRC_DIR/release/aether.sha256"
   if stage_aether "$work/unknown" other; then exit 1; fi
   printf 'corrupt' >> "$work/$name.tar.gz"
   if stage_aether "$work/tampered" amd64; then echo 'corrupted WARP accepted' >&2; exit 1; fi

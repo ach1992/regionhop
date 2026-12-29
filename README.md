@@ -123,6 +123,8 @@ Choose **Psiphon** (default) or **WARP** in Add/Edit. For WARP setup choose Psip
 
 A country mismatch on a custom bootstrap now displays a warning and setup continues. If Cloudflare reports a different WARP country than requested, two additional services check the same exit IP. Inconclusive results keep the working connection. Failed country corrections back off to hourly retries by default. See [country checks and worker updates](docs/WARP.md#applying-worker-updates) before upgrading running locations.
 
+The [RegionHop WARP engine](docs/WARP.md#isolated-warp-engine-build) isolates upload queues so that one stalled TCP sender cannot block other flows at the shared input queue.
+
 WARP periodically checks new connections even when existing ones work. During bulk transfers, slow checks can wait up to ten extra seconds once for an HTTPS response. Traffic alone never marks an exit healthy. If HTTPS checks fail while customer data is still arriving, WARP keeps serving on the same engine. Repeated failures to open new connections trigger a separate check before switching. During recovery from missed probes, the original WARP engine can still accept requests until a replacement is verified. Existing sessions can finish on the old engine. Each verified exit has its own DNS cache. If a cached IP is slow to connect, the same exit also tries the hostname after three seconds. Only the first successful connection carries client data. For hostname connections to `cp.cloudflare.com`, it tries IPv6 inside the same WARP exit first. A client that sends an IP directly keeps that address. See [probe and cache behavior](docs/WARP.md#reachability-and-dns).
 
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
@@ -677,7 +679,7 @@ a transfer through that proxy before proceeding. See [worker updates](docs/WARP.
 |---|---|
 | `install.sh` | Interactive installer / menu, safe to re-run |
 | `panel/` | Go web panel (auth, dashboard, settings) |
-| `release/warp-engine/` | [Isolated WARP engine build](docs/WARP.md#isolated-warp-engine-build) for upload contention tests |
+| `release/warp-engine/` | [Isolated WARP engine build](docs/WARP.md#isolated-warp-engine-build) and upload contention tests |
 | `systemd/psi-tunnel@.service` | One systemd template, instantiated per region as `psi-tunnel@<name>` |
 | `systemd/psi-panel.service` | The panel's own systemd unit |
 
