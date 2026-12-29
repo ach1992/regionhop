@@ -52,10 +52,14 @@ var allRegionOptions = func() []regionOpt {
 	return append([]regionOpt{{Label: "Any (no preference)"}}, opts...)
 }()
 
-func nativeOptions(codes []string, selected, engine string) []regionOpt {
+func (f locationForm) FullCatalog() bool {
+	return f.Engine == warpEngine && f.Method != "" && f.Method != "direct"
+}
+
+func nativeOptions(codes []string, selected string, full bool) []regionOpt {
 	opts := []regionOpt{allRegionOptions[0]}
 	for _, o := range allRegionOptions[1:] {
-		if slices.Contains(codes, o.Code) || (engine != warpEngine && selected == o.Code) {
+		if slices.Contains(codes, o.Code) || (!full && selected == o.Code) {
 			opts = append(opts, o)
 		}
 	}
@@ -100,7 +104,7 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 		f.CustomRegion = t.Region
 	}
 	f.Regions = allRegionOptions
-	f.PsiphonRegions = nativeOptions(nativeRegions.current(), t.Region, t.Engine)
+	f.PsiphonRegions = nativeOptions(nativeRegions.current(), t.Region, f.FullCatalog())
 	switch t.ListenInterface {
 	case "":
 		f.InterfaceMode = "auto"
@@ -144,7 +148,7 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 		}
 	}
 	f.Name, f.Region, f.CustomRegion = get("name"), get("region"), get("custom_region")
-	f.PsiphonRegions = nativeOptions(nativeRegions.current(), f.Region, f.Engine)
+	f.PsiphonRegions = nativeOptions(nativeRegions.current(), f.Region, f.FullCatalog())
 	f.Access, f.InterfaceMode, f.InterfaceName = get("network_access"), get("interface_mode"), get("interface_name")
 	f.Allowed, f.Username = get("allowed_cidrs"), get("username")
 	f.Auth = get("require_auth") == "on"

@@ -423,7 +423,7 @@ Coverage can change. A listed country does not guarantee a working exit.
 
 **Any** lets the engine choose. **Custom** keeps manual two-letter codes
 available. Editing a saved country preserves it even if the provider has
-stopped listing it. **WARP** keeps its independent [country preferences](docs/WARP.md).
+stopped listing it. **WARP with Psiphon bootstrap** uses the same catalog. See [other bootstrap methods](docs/WARP.md).
 Changing engines restores the last selection for each while the form is open.
 
 ## Exit region
