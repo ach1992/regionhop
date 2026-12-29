@@ -174,7 +174,7 @@ func TestGroupTemplates(t *testing.T) {
 		w := httptest.NewRecorder()
 		a.renderLocationForm(w, req, l, true, 200, "")
 		s := w.Body.String()
-		if !strings.Contains(s, "Personal") || strings.Contains(s, "private-token") || !strings.Contains(s, "</html>") {
+		if !strings.Contains(s, "Personal") || strings.Count(s, "private-token") != 1 || !strings.Contains(s, l.Warp.Config+"</textarea>") || !strings.Contains(s, "</html>") {
 			t.Fatal("invalid form", lang.Code)
 		}
 	}
