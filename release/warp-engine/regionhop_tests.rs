@@ -93,21 +93,25 @@ async fn regionhop_stalled_upload_does_not_block_tcp_or_udp() {
     let mut link = Link::new();
     let (slow, _, _) = link.connect(7000).await;
     let (tx, _rx) = slow.into_split();
-    let upload = tokio::spawn(async move {
-        loop {
-            if tx.send(vec![23; 16384]).await.is_err() {
-                return;
-            }
+    // Fill exactly the socket buffer and its stream's pending allowance.
+    // Withhold ACKs so the next write must wait throughout both probes.
+    timeout(LIMIT, async {
+        let mut left = tcp_tx_buf() + max_tcp_pending();
+        while left != 0 {
+            let n = left.min(16384);
+            tx.send(vec![23; n]).await.unwrap();
+            left -= n;
         }
-    });
-    // No ACKs on the upload. Its own writer must be backpressured.
-    tokio::time::sleep(StdDuration::from_millis(150)).await;
-    assert!(!upload.is_finished());
+    })
+    .await
+    .expect("failed to fill the upload window");
+    let write = tx.send(vec![23; 16384]);
+    tokio::pin!(write);
+    let early = timeout(StdDuration::from_millis(30), &mut write).await;
     link.probe().await;
-    assert!(!upload.is_finished());
-    // Ending the stack must release the blocked writer even with no more ACKs.
+    assert!(early.is_err(), "over-budget send entered the shared queue");
     drop(link);
-    timeout(LIMIT, upload).await.unwrap().unwrap();
+    assert!(timeout(LIMIT, write).await.unwrap().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

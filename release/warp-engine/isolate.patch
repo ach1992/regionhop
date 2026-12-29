@@ -162,6 +162,16 @@
              Some(BACKPRESSURE_RETRY)
          } else {
              let polled = s
+@@ -608,8 +641,8 @@
+             }
+         };
+ 
++        // Let commands and uploads compete with a continuously ready inbound queue.
+         tokio::select! {
+-            biased;
+ 
+             maybe = inbound_rx.recv() => {
+                 match maybe {
 @@ -634,22 +667,14 @@
                  }
              }
