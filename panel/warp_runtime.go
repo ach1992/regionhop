@@ -18,11 +18,23 @@ import (
 )
 
 type WarpDetails struct {
+	SetupPending                     bool `json:",omitempty"`
 	CountryUncertain                 bool
 	State, IP, Region, Reason, Error string
 	BootstrapWarning                 string
 	Since, Checked, Recovered        int64
 	PID                              int
+}
+
+// Queue admission and bootstrap are transient. Never carry this marker
+// into a retry delay or a verified connection.
+func (d WarpDetails) pending() WarpDetails {
+	d.SetupPending = true
+	return d
+}
+
+func (d WarpDetails) settingUp(pid int) bool {
+	return pid > 0 && d.PID == pid && (d.SetupPending || d.State == "queued" || d.State == "starting")
 }
 
 // A live worker can recover its target country without a replacement.
@@ -273,8 +285,27 @@ func (o warpOptions) prepare(ctx context.Context, old *warpProcess, probe *warpP
 	return candidate, next, nil
 }
 
+const (
+	warpAttemptBudget  = 85 * time.Second
+	warpFallbackBudget = 20 * time.Second
+)
+
+func warpPrimaryBudget(recheck bool) time.Duration {
+	// Reserve a second for cleanup as well as the entire fallback and
+	// original-route recheck windows within the same outer deadline.
+	budget := warpAttemptBudget - warpFallbackBudget - time.Second
+	if recheck {
+		budget -= warpConfirmBudget
+	}
+	return budget
+}
+
+func (p *warpProcess) readyForFallback(ctx context.Context) bool {
+	return ctx.Err() == nil && p.fallback && p.ownsListener()
+}
+
 func (o warpOptions) fallback(ctx context.Context) (*warpProcess, warpState, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, warpFallbackBudget)
 	defer cancel()
 	p, e := o.helper(ctx)
 	if e != nil {
@@ -372,6 +403,7 @@ func (d WarpDetails) groupWait(group string, offline bool, err error) WarpDetail
 			d.State = "failed"
 		}
 	} else {
+		d = d.pending()
 		d.Reason = "Waiting for " + group
 		if offline {
 			d.State = "queued"
@@ -621,16 +653,14 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				d.State = "starting"
 				d.Error = ""
 			}
-			if p == nil || state.forwarding || state.silent {
-				save(d)
-			}
 		}
-		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
+		save(d.pending())
+		attempt, cancel := context.WithTimeout(ctx, warpAttemptBudget)
 		primary := attempt
 		finish := func() {}
 		offline := p == nil || p.fallback || state.silent
 		if offline {
-			primary, finish = context.WithTimeout(attempt, 64*time.Second)
+			primary, finish = context.WithTimeout(attempt, warpPrimaryBudget(state.silent && cfg.Fallback))
 		}
 		candidate, next, e := o.prepare(primary, p, probe, state, repair)
 		finish()
@@ -646,6 +676,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		if e == nil && candidate == nil {
 			cancel()
+			save(d)
 			probe.setupFailed = false
 			if state.up {
 				health.drift = 0
@@ -661,12 +692,18 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			log.Print("WARP: ", e)
 			if cfg.Fallback && (p == nil || (state.silent && !probe.resumed(state))) {
 				candidate, next, e = o.fallback(attempt)
-				if e == nil && state.silent && p.ownsListener() &&
-					(!probe.stillNeedsReplacement(attempt, state) || attempt.Err() != nil) {
+				if e == nil && state.silent && p.ownsListener() && !probe.stillNeedsReplacement(attempt, state) {
 					candidate.stop()
 					cancel()
+					d.Error = ""
+					save(d)
 					delay = 0
 					continue
+				}
+				if e == nil && !candidate.readyForFallback(attempt) {
+					candidate.stop()
+					candidate = nil
+					e = errors.New("fallback lost its listener or exceeded the handoff deadline")
 				}
 				if e != nil {
 					d.Error += "; " + e.Error()

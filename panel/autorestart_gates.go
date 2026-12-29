@@ -73,7 +73,7 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 		}
 		if !d.connected() {
 			if d.pendingSetup != nil && d.pendingSetup() {
-				return restarts, "WARP setup still pending, keeping its queue position"
+				return restarts, "WARP setup still pending, keeping its queue position or active attempt"
 			}
 			verdict = "did not reconnect in time"
 			continue
@@ -141,7 +141,7 @@ func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSet
 				return false
 			}
 			d := warpDetails(name)
-			return d.PID == g.expected.runtime.PID && (d.State == "queued" || d.State == "starting")
+			return d.settingUp(g.expected.runtime.PID)
 		},
 		fixedRegion: func() bool {
 			a.mu.Lock()

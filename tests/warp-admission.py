@@ -123,6 +123,7 @@ def exercise(root, manager, port):
         # Stop sending. After a silent confirmation, hold the candidate
         # halfway through bootstrap and test a brand new HTTPS client.
         wait_for(lambda: len(pids()) == 2)
+        assert status()["State"] == "reconnecting" and status()["SetupPending"]
         checkpoint = status()["Checked"]
         ping()
         echo(live)
@@ -132,6 +133,7 @@ def exercise(root, manager, port):
         assert Path("/proc", original).exists()
         # No more downstream evidence. Recovery must still complete.
         wait_for(lambda: len(pids()) == 3 and status()["State"] == "connected")
+        assert not status().get("SetupPending")
         ping()
         echo(live)
     wait_for(lambda: not Path("/proc", original).exists())

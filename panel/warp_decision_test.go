@@ -262,3 +262,44 @@ func TestWarpSilenceDoesNotInheritCorrectionDelay(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestWarpSilentSetupMarker(t *testing.T) {
+	d := WarpDetails{State: "reconnecting", PID: 42, Since: 10, Checked: 20}
+	for _, s := range []WarpDetails{d.groupWait("shared", false, nil), d.pending()} {
+		if s.State != "reconnecting" || !s.settingUp(42) || s.settingUp(43) || s.Checked != 20 {
+			t.Fatal(s)
+		}
+		deps := (&fake{neverUp: true}).deps()
+		deps.pendingSetup = func() bool { return s.settingUp(42) }
+		attempts, _ := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 5}, deps)
+		if attempts != 1 {
+			t.Fatal(attempts)
+		}
+	}
+	if d.settingUp(42) || d.groupWait("shared", false, context.DeadlineExceeded).settingUp(42) {
+		t.Fatal("retry delay suppressed scheduled restart")
+	}
+}
+
+func TestWarpFallbackRecheckDeadline(t *testing.T) {
+	if warpPrimaryBudget(false) != 64*time.Second || warpPrimaryBudget(true)+warpFallbackBudget+warpConfirmBudget >= warpAttemptBudget {
+		t.Fatal("fallback leaves no budget to recheck original")
+	}
+	p := &warpProcess{fallback: true, done: make(chan struct{}), listenerPath: filepath.Join(t.TempDir(), "socket"), listenerID: "test-inode"}
+	if err := os.Symlink(p.listenerID, p.listenerPath); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if !p.readyForFallback(ctx) {
+		cancel()
+		t.Fatal("live fallback rejected")
+	}
+	cancel()
+	if p.readyForFallback(ctx) {
+		t.Fatal("expired fallback admitted")
+	}
+	close(p.done)
+	if p.readyForFallback(context.Background()) {
+		t.Fatal("exited fallback admitted")
+	}
+}

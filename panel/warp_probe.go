@@ -34,14 +34,14 @@ type warpProbe struct {
 // Per-generation snapshots. Uploads can fill local buffers on a dead route.
 // Only return traffic can contradict a failed probe. Do not let one old
 // download hide persistent failures of actual new client connections.
-type warpSample struct{ received, opened, failed uint64 }
+type warpSample struct{ received, opened, failed, sent uint64 }
 
 func (p *warpProbe) sample() warpSample {
 	w := p.worker
 	if w == nil {
 		return warpSample{}
 	}
-	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load()}
+	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load(), w.sent.Load()}
 }
 
 func (p *warpProbe) traffic() (forwarding, partial bool) {
@@ -51,6 +51,8 @@ func (p *warpProbe) traffic() (forwarding, partial bool) {
 	failed := now.failed != previous.failed && now.opened == previous.opened
 	repeated := failed && p.setupFailed
 	p.setupFailed = failed
+	// Aggregate by generation only. No destinations, client identities or payload.
+	log.Printf("WARP missed cycle: sent_bytes=%d received_bytes=%d", now.sent-previous.sent, now.received-previous.received)
 	forwarding = now.received != previous.received
 	return forwarding, forwarding && repeated
 }
@@ -81,7 +83,7 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 			p.setupFailed = false
 			p.last = now
 		} else {
-			p.last.received = now.received
+			p.last.received, p.last.sent = now.received, now.sent
 		}
 	}
 	// Periodically exercise new connections even when a pooled socket works.
