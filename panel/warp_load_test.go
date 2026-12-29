@@ -15,6 +15,7 @@ import (
 func TestWarpLoadedExit(t *testing.T) {
 	for _, flows := range []int{0, 1, 8, 15, 24} {
 		t.Run(strconv.Itoa(flows), func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			stopped := make(chan struct{})
