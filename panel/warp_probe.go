@@ -11,7 +11,7 @@ import (
 
 const (
 	warpProgressBytes = 64 << 10
-	warpLoadGrace     = 8 * time.Second
+	warpLoadGrace     = 10 * time.Second
 	warpConfirmBudget = 4 * time.Second
 	warpConfirmDelay  = 250 * time.Millisecond
 )

@@ -23,6 +23,9 @@ import (
 )
 
 type warpProcess struct {
+	// Protected by warpFront.mu. Only client sessions hold references.
+	sessions                 int
+	drained                  chan struct{}
 	relayed                  atomic.Uint64
 	dns                      atomic.Pointer[exitDNS]
 	addr                     string

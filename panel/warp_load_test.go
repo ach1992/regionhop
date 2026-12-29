@@ -13,7 +13,7 @@ import (
 // A controlled FIFO shared by bulk TCP downloads and HTTPS replies.
 // The server can answer immediately only once earlier queued bytes drain.
 func TestWarpLoadedExit(t *testing.T) {
-	for _, flows := range []int{0, 1, 8} {
+	for _, flows := range []int{0, 1, 8, 15} {
 		t.Run(strconv.Itoa(flows), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 			defer cancel()
@@ -101,7 +101,7 @@ func TestWarpLoadedExit(t *testing.T) {
 			if !state.up || h.misses != 0 {
 				t.Error("working exit withdrawn")
 			}
-			if flows == 8 && (first == 0 || delivered.Load() <= first) {
+			if flows >= 8 && (first == 0 || delivered.Load() <= first) {
 				t.Error("missing relay progress")
 			}
 		})

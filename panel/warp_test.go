@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -106,7 +107,7 @@ func TestWarpFront(t *testing.T) {
 	if !p.pinListener(context.Background()) {
 		t.Fatal("listener pin")
 	}
-	f.active.Store(p)
+	f.switchWorker(p)
 	go func() {
 		for {
 			c, e := front.AcceptTCP()
@@ -158,6 +159,47 @@ func TestWarpFront(t *testing.T) {
 		if string(readN(c, 4)) != "test" {
 			t.Fatal("relay")
 		}
+		// Simulate a timed-out confirmation while this SOCKS flow is live.
+		probe := newWarpProbe(p.addr)
+		defer probe.close()
+		probe.worker = p
+		probe.client.Transport = probeFixture(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		if probe.confirm(ctx, 100*time.Millisecond) {
+			t.Fatal("false health")
+		}
+		old := f.switchWorker(nil)
+		if old != p || old.drained == nil || f.acquire() != nil {
+			t.Fatal("withdrawal lost session or admitted new work")
+		}
+		finished := make(chan struct{})
+		go func() { old.waitSessions(ctx); close(finished) }()
+		next := &warpProcess{}
+		f.switchWorker(next)
+		if f.acquire() != next {
+			t.Fatal("new session used retired engine")
+		}
+		f.release(next)
+		c.Write([]byte("live"))
+		if string(readN(c, 4)) != "live" {
+			t.Fatal("old flow interrupted")
+		}
+		select {
+		case <-finished:
+			t.Fatal("engine retired early")
+		default:
+		}
+		c.Close()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("engine retained after last flow")
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
 	}
 }
 
@@ -183,5 +225,36 @@ func TestWarpStalledWorker(t *testing.T) {
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatal("local negotiation waited for WAN timeout")
+	}
+}
+
+func TestWarpDrainShutdown(t *testing.T) {
+	for _, exit := range []bool{false, true} {
+		f := &warpFront{}
+		p := &warpProcess{done: make(chan struct{})}
+		f.switchWorker(p)
+		a, b := f.acquire(), f.acquire()
+		f.switchWorker(nil)
+		f.release(a)
+		select {
+		case <-p.drained:
+			t.Fatal("second session dropped")
+		default:
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		finished := make(chan struct{})
+		go func() { p.waitSessions(ctx); close(finished) }()
+		if exit {
+			close(p.done)
+		} else {
+			cancel()
+		}
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("shutdown blocked")
+		}
+		cancel()
+		f.release(b)
 	}
 }

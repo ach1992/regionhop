@@ -9,7 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -17,8 +17,42 @@ import (
 // SOCKS on loopback only. Never forward the caller's credentials to it.
 type warpFront struct {
 	location Tunnel
-	active   atomic.Pointer[warpProcess]
+	mu       sync.Mutex
+	active   *warpProcess
 	stalled  chan *warpProcess
+}
+
+// Select and pin in one critical section. Once switched out, an engine
+// cannot gain new sessions. Never hold the lock during network operations.
+func (f *warpFront) acquire() *warpProcess {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.active != nil {
+		f.active.sessions++
+	}
+	return f.active
+}
+
+func (f *warpFront) release(p *warpProcess) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p.sessions--
+	if p.sessions == 0 && p.drained != nil {
+		close(p.drained)
+	}
+}
+
+// The manager is the only writer. Callers may wait for old sessions
+// independently of replacement startup.
+func (f *warpFront) switchWorker(next *warpProcess) *warpProcess {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	old := f.active
+	f.active = next
+	if old != nil && old.sessions > 0 {
+		old.drained = make(chan struct{})
+	}
+	return old
 }
 
 func (f *warpFront) allowed(remote, local netip.Addr) bool {
@@ -94,10 +128,11 @@ func (f *warpFront) handle(c *net.TCPConn) {
 	if !f.authenticate(c) {
 		return
 	}
-	p := f.active.Load()
+	p := f.acquire()
 	if p == nil {
 		return
 	}
+	defer f.release(p)
 	b, err := p.connectLocal(context.Background())
 	if err != nil {
 		// Coalesce concurrent failures. A stale generation cannot trigger a restart.

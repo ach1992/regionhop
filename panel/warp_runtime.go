@@ -236,9 +236,20 @@ func (o warpOptions) fallback(ctx context.Context) (*warpProcess, warpState, err
 	return nil, warpState{}, errors.New("Psiphon fallback could not verify exit")
 }
 
+func (p *warpProcess) waitSessions(ctx context.Context) {
+	if p.drained == nil {
+		return
+	}
+	select {
+	case <-p.drained:
+	case <-p.done:
+	case <-ctx.Done():
+	}
+}
+
 func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	defer func() {
-		if p := f.active.Swap(nil); p != nil {
+		if p := f.switchWorker(nil); p != nil {
 			p.stop()
 		}
 	}()
@@ -284,26 +295,34 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	save()
 	var retiring sync.WaitGroup
 	defer retiring.Wait()
-	withdraw := func(p *warpProcess, why string) {
+	retire := func(p *warpProcess, drain bool) {
+		if p.fallback {
+			// Shared Psiphon data must be released before another bootstrap.
+			p.stop()
+			return
+		}
+		retiring.Add(1)
+		go func() {
+			defer retiring.Done()
+			if drain {
+				p.waitSessions(ctx)
+			}
+			p.stop()
+		}()
+	}
+	var p *warpProcess
+	withdraw := func(why string, drain bool) {
 		closeProbe()
-		f.active.Store(nil)
+		f.switchWorker(nil)
 		warpNotice("Tunnels", "count", 0)
 		d.withdrawn(why)
 		save()
-		// A withdrawn WARP worker only owns its private engine directory.
-		// Start the next handshake while it terminates. A fallback must release
-		// the shared Psiphon data store first.
-		if p.fallback {
-			p.stop()
-		} else {
-			retiring.Add(1)
-			go func() { defer retiring.Done(); p.stop() }()
-		}
+		retire(p, drain)
+		p = nil
 		retry = time.Time{}
 		health = warpHealth{confirmations: cfg.Confirmations}
 	}
 	for ctx.Err() == nil {
-		p := f.active.Load()
 		if p != nil {
 			delay = nextWarpDelay(delay, nextGeo, retry, time.Now())
 		}
@@ -328,7 +347,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			stalled = true
 			health.misses = 2
 		case <-done:
-			withdraw(p, "engine exited")
+			withdraw("engine exited", false)
 			delay = 0
 			continue
 		case <-time.After(delay):
@@ -338,7 +357,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		if p != nil {
 			geo := !time.Now().Before(nextGeo)
 			if !p.ownsListener() {
-				withdraw(p, "listener lost")
+				withdraw("listener lost", false)
 				delay = 0
 				continue
 			}
@@ -348,7 +367,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					return nil
 				}
 				if !p.ownsListener() {
-					withdraw(p, "engine exited during health check")
+					withdraw("engine exited during health check", false)
 					delay = 0
 					continue
 				}
@@ -358,7 +377,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				state.off = false
 			}
 			if state.off {
-				withdraw(p, "WARP inactive")
+				withdraw("WARP inactive", false)
 				delay = 0
 				continue
 			}
@@ -388,8 +407,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					delay = warpConfirmDelay
 					continue
 				}
-				withdraw(p, "connectivity lost")
-				p = nil
+				withdraw("connectivity lost", !stalled)
 			} else {
 				if p.fallback {
 					d.State = "fallback"
@@ -511,7 +529,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			probe.target = f.location.Region
 		}
 		candidate.resetDNS(next)
-		f.active.Store(candidate)
+		old := f.switchWorker(candidate)
+		p = candidate
 		now := time.Now()
 		d.activated(next, now)
 		retry = time.Time{}
@@ -524,8 +543,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		warpNotice("Tunnels", "count", 1)
 		save()
-		if p != nil {
-			p.stop()
+		if old != nil {
+			retire(old, true)
 		}
 		nextGeo = now.Add(geoInterval)
 		health = warpHealth{confirmations: cfg.Confirmations}
