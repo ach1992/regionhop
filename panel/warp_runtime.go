@@ -342,6 +342,37 @@ func (r *warpRetries) due(now time.Time) (recheckCountry bool) {
 	return false
 }
 
+// A queue position belongs to an eligible attempt. One type of recovery
+// can become unnecessary while the other is still in backoff.
+func (r warpRetries) allow(ticket *groupTicket, now time.Time, needed, partial bool) bool {
+	deadline := r.correction
+	if partial {
+		deadline = r.partial
+	}
+	if !needed || now.Before(deadline) {
+		ticket.close()
+		return false
+	}
+	return true
+}
+
+// Publish transient queue status without overwriting the live exit's
+// own reason, error or last successful check.
+func (d WarpDetails) groupWait(group string, offline bool, err error) WarpDetails {
+	if err != nil {
+		d.Error = err.Error()
+		if offline {
+			d.State = "failed"
+		}
+	} else {
+		d.Reason = "Waiting for " + group
+		if offline {
+			d.State = "queued"
+		}
+	}
+	return d
+}
+
 func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	defer func() {
 		if p := f.switchWorker(nil); p != nil {
@@ -369,7 +400,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	var repair bool
 	d := WarpDetails{State: "starting", PID: os.Getpid()}
 	statusPath := filepath.Join(o.dir, "warp-status.json")
-	save := func() {
+	save := func(d WarpDetails) {
 		b, _ := json.Marshal(d)
 		// Ephemeral telemetry, no durability barrier on every health check.
 		tmp, e := os.CreateTemp(o.dir, ".status-*")
@@ -387,7 +418,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			log.Print("cannot update WARP status")
 		}
 	}
-	save()
+	save(d)
 	var retiring sync.WaitGroup
 	defer retiring.Wait()
 	retire := func(p *warpProcess, drain bool) {
@@ -407,11 +438,12 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	}
 	var p *warpProcess
 	withdraw := func(why string, drain bool) {
+		ticket.close()
 		closeProbe()
 		f.switchWorker(nil)
 		warpNotice("Tunnels", "count", 0)
 		d.withdrawn(why)
-		save()
+		save(d)
 		retire(p, drain)
 		p = nil
 		retries = warpRetries{}
@@ -505,10 +537,6 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			if state.forwarding {
 				// Leave last verified time, identity and routing unchanged.
 				probe.nextFresh = time.Time{}
-				if !needs || time.Now().Before(retries.partial) {
-					ticket.close()
-					continue
-				}
 			} else if !state.up {
 				if !needs {
 					if geo {
@@ -528,14 +556,13 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				} else {
 					d.connected()
 				}
-				save()
-				if !needs {
-					ticket.close()
-					continue
+				save(d)
+			}
+			if p != nil && !retries.allow(&ticket, time.Now(), needs, state.partial) {
+				if state.forwarding && cfg.Group != "" {
+					save(d)
 				}
-				if time.Now().Before(retries.correction) {
-					continue
-				}
+				continue
 			}
 		}
 		if cfg.Group != "" && o.location.usesBootstrap() {
@@ -549,28 +576,20 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				ready, err = ticket.try(cfg.Group, p == nil, policy)
 			}
 			if !ready {
+				delay = time.Second
 				if err != nil {
 					ticket.close()
-					d.Error = err.Error()
-					if p == nil {
-						d.State = "failed"
-					}
 					delay = 5 * time.Second
-				} else {
-					if p == nil {
-						d.State = "queued"
-					}
-					d.Reason = "Waiting for " + cfg.Group
-					delay = time.Second
 				}
-				save()
+				save(d.groupWait(cfg.Group, p == nil, err))
 				continue
 			}
-			d.Error = ""
-			d.Reason = ""
 			if p == nil {
 				d.State = "starting"
-				save()
+				d.Error = ""
+			}
+			if p == nil || state.forwarding {
+				save(d)
 			}
 		}
 		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
@@ -630,7 +649,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			} else {
 				retries.failed(time.Now(), retryInterval, state.partial, p.fallback)
 			}
-			save()
+			save(d)
 			continue
 		}
 		closeProbe()
@@ -653,7 +672,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			warpNotice("ConnectedServerRegion", "serverRegion", next.country)
 		}
 		warpNotice("Tunnels", "count", 1)
-		save()
+		save(d)
 		if old != nil {
 			retire(old, true)
 		}

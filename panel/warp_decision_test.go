@@ -164,3 +164,44 @@ func TestWarpIdentityPromotion(t *testing.T) {
 	}
 	check("verified")
 }
+
+func TestWarpPartialQueueCancellation(t *testing.T) {
+	testGroupRoot(t)
+	var busy, first, second groupTicket
+	defer busy.close()
+	defer first.close()
+	defer second.close()
+	try := func(q *groupTicket, want bool) {
+		t.Helper()
+		if got, err := q.try("shared", false, groupPolicy{1, 0}); err != nil || got != want {
+			t.Fatalf("admitted=%v want=%v err=%v", got, want, err)
+		}
+	}
+	try(&busy, true)
+	now := time.Now()
+	retries := warpRetries{correction: now.Add(time.Hour), failures: 5}
+	health := warpHealth{drift: 2, confirmations: 2}
+	partial := warpState{forwarding: true, partial: true}
+	if !retries.allow(&first, now, health.update(partial, "GB", false), partial.partial) {
+		t.Fatal("country backoff blocked partial recovery")
+	}
+	try(&first, false)
+	try(&second, false)
+	details := WarpDetails{State: "connected", Region: "FR", Since: 35, Checked: 41}
+	if wait := details.groupWait("shared", false, nil); wait.Reason != "Waiting for shared" || wait.State != "connected" {
+		t.Fatal(wait)
+	}
+	if failure := details.groupWait("shared", false, context.DeadlineExceeded); failure.Error == "" {
+		t.Fatal(failure)
+	}
+	// HTTPS has recovered while the independent country mismatch remains.
+	needed := health.update(warpState{up: true}, "GB", false)
+	if !needed || retries.allow(&first, now, needed, false) {
+		t.Fatal("unexpected country attempt")
+	}
+	busy.close()
+	try(&second, true)
+	if details.Reason != "" || details.Error != "" || details.Checked != 41 || first.file != nil {
+		t.Fatal("stale queue state", details)
+	}
+}
