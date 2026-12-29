@@ -136,7 +136,7 @@ func TestFreshDespiteWorkingPool(t *testing.T) {
 	p := &warpProbe{client: &http.Client{Transport: tr}}
 	defer p.close()
 	ctx := context.Background()
-	if !probeReachability(ctx, p.client, time.Second, time.Second) {
+	if !probeReachability(ctx, p.client, time.Second, time.Second, "example.com") {
 		t.Fatal("setup")
 	}
 	p.nextFresh = time.Now().Add(time.Minute)

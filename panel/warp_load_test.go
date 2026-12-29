@@ -13,9 +13,9 @@ import (
 // A controlled FIFO shared by bulk TCP downloads and HTTPS replies.
 // The server can answer immediately only once earlier queued bytes drain.
 func TestWarpLoadedExit(t *testing.T) {
-	for _, flows := range []int{0, 1, 8, 15} {
+	for _, flows := range []int{0, 1, 8, 15, 24} {
 		t.Run(strconv.Itoa(flows), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			stopped := make(chan struct{})
 			defer close(stopped)
@@ -98,6 +98,23 @@ func TestWarpLoadedExit(t *testing.T) {
 				h.update(state, "GB", false)
 			}
 			t.Logf("flows=%d firstBytes=%d finalBytes=%d elapsed=%v misses=%d", flows, first, delivered.Load(), time.Since(start), h.misses)
+			if flows == 24 {
+				if state.up || state.verified || !state.forwarding || h.misses != 0 {
+					t.Fatal("must keep serving without claiming HTTPS success", state, h)
+				}
+				if p.pending != nil {
+					t.Fatal("request outlived deadline")
+				}
+				// The same worker can answer again when the queue clears.
+				time.Sleep(5 * time.Second)
+				if !p.check(ctx, stopped, false, false).up {
+					time.Sleep(warpConfirmDelay)
+					if !p.check(ctx, stopped, false, true).up {
+						t.Fatal("no recovery on original engine")
+					}
+				}
+				return
+			}
 			if !state.up || h.misses != 0 {
 				t.Error("working exit withdrawn")
 			}
@@ -123,7 +140,7 @@ func TestWarpGraceBound(t *testing.T) {
 			case <-r.Context().Done():
 				return nil, r.Context().Err()
 			case <-tick.C:
-				worker.relayed.Add(warpProgressBytes)
+				worker.sent.Add(warpProgressBytes)
 			}
 		}
 	})
@@ -144,7 +161,7 @@ func TestWarpGraceIsolation(t *testing.T) {
 			p := newWarpProbe("127.0.0.1:1")
 			defer p.close()
 			p.worker = &warpProcess{}
-			p.worker.relayed.Store(100 * warpProgressBytes)
+			p.worker.sent.Store(100 * warpProgressBytes)
 			other := &warpProcess{}
 			var once atomic.Bool
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -153,11 +170,11 @@ func TestWarpGraceIsolation(t *testing.T) {
 				if once.CompareAndSwap(false, true) {
 					switch tc {
 					case "small":
-						p.worker.relayed.Add(warpProgressBytes - 1)
+						p.worker.sent.Add(warpProgressBytes - 1)
 					case "other":
-						other.relayed.Add(warpProgressBytes)
+						other.sent.Add(warpProgressBytes)
 					case "exit":
-						p.worker.relayed.Add(warpProgressBytes)
+						p.worker.sent.Add(warpProgressBytes)
 						time.AfterFunc(300*time.Millisecond, cancel)
 					}
 				}
@@ -172,5 +189,122 @@ func TestWarpGraceIsolation(t *testing.T) {
 				t.Fatal("did not allow grace")
 			}
 		})
+	}
+}
+
+// Fail all probe destinations immediately. Only client traffic from the
+// current generation can contradict those failures, never attest WARP.
+func TestWarpTrafficDecision(t *testing.T) {
+	for _, scenario := range []string{"download", "mixed", "stale", "other", "idle", "upload", "partial", "recovered", "stopped", "fallback"} {
+		t.Run(scenario, func(t *testing.T) {
+			w := &warpProcess{fallback: scenario == "fallback"}
+			p := newWarpProbe("127.0.0.1:1")
+			defer p.close()
+			p.worker = w
+			p.client.Transport = probeFixture(func(r *http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
+			var h warpHealth
+			other := &warpProcess{}
+			for cycle := 0; cycle < 3; cycle++ {
+				if scenario == "stale" {
+					w.received.Add(1 << 20)
+				}
+				if h.update(p.check(context.Background(), nil, false, false), "GB", false) {
+					t.Fatal("premature withdrawal")
+				}
+				keep := true
+				switch scenario {
+				case "idle", "stale":
+					keep = false
+				case "other":
+					other.received.Add(1 << 20)
+					keep = false
+				case "upload":
+					w.sent.Add(1 << 20)
+					keep = false
+				case "partial":
+					w.received.Add(1 << 20)
+					w.failed.Add(5)
+					keep = cycle == 0
+				case "mixed":
+					w.received.Add(1 << 20)
+					w.opened.Add(1)
+					w.failed.Add(5)
+				case "recovered":
+					w.received.Add(1 << 20)
+					if cycle == 1 {
+						w.opened.Add(1)
+					} else {
+						w.failed.Add(1)
+					}
+				case "stopped":
+					if cycle == 0 {
+						w.received.Add(1 << 20)
+					} else {
+						keep = false
+					}
+				case "fallback":
+					w.received.Add(1 << 20)
+					keep = false
+				default:
+					w.received.Add(1 << 20)
+				}
+				s := p.check(context.Background(), nil, false, true)
+				replace := h.update(s, "GB", false)
+				partial := scenario == "partial" && cycle > 0
+				if s.up || s.verified || s.partial != partial || s.forwarding != (keep || partial) || replace == keep {
+					t.Fatalf("cycle=%d keep=%t state=%+v replace=%t", cycle, keep, s, replace)
+				}
+				if replace {
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestWarpIndependentConfirmation(t *testing.T) {
+	p := newWarpProbe("127.0.0.1:1")
+	defer p.close()
+	p.client.Transport = probeFixture(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.country.is" && r.Method == "HEAD" {
+			return probeOK(), nil
+		}
+		return nil, context.DeadlineExceeded
+	})
+	if p.check(context.Background(), nil, false, false).up {
+		t.Fatal("unexpected primary success")
+	}
+	s := p.check(context.Background(), nil, false, true)
+	if !s.up || s.verified || s.country != "" {
+		t.Fatalf("independent HTTPS result: %+v", s)
+	}
+}
+
+func TestWarpPartialRecovery(t *testing.T) {
+	w := &warpProcess{}
+	old := warpState{forwarding: true, partial: true}
+	next := warpState{up: true, verified: true, country: "US"}
+	if promote(w, old, next, "GB") {
+		t.Fatal("partial failure relaxed geography")
+	}
+	next.country = "GB"
+	if !promote(w, old, next, "GB") {
+		t.Fatal("verified replacement blocked")
+	}
+	p := newWarpProbe("127.0.0.1:1")
+	defer p.close()
+	p.worker = w
+	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
+	if p.recovered(context.Background()) {
+		t.Fatal("no new connections or HTTPS")
+	}
+	w.opened.Add(1)
+	if !p.recovered(context.Background()) {
+		t.Fatal("missed client recovery")
+	}
+	p.last = p.sample()
+	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return probeOK(), nil })
+	if !p.recovered(context.Background()) {
+		t.Fatal("missed HTTPS recovery")
 	}
 }

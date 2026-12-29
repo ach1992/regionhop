@@ -322,6 +322,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		retry = time.Time{}
 		health = warpHealth{confirmations: cfg.Confirmations}
 	}
+	var woke bool
 	for ctx.Err() == nil {
 		if p != nil {
 			delay = nextWarpDelay(delay, nextGeo, retry, time.Now())
@@ -330,27 +331,30 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		if p != nil {
 			done = p.done
 		}
-		stalled := false
+		// A client-side local negotiation timeout is a wakeup, not proof
+		// that an overloaded engine died. Never bypass normal confirmation.
+		var wake <-chan *warpProcess
+		if p != nil && health.misses == 0 && !woke {
+			wake = f.stalled
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case failed := <-f.stalled:
-			if failed != p || p == nil {
+		case failed := <-wake:
+			if failed != p {
 				delay = 0
 				continue
 			}
-			if c, e := p.connectLocal(ctx); e == nil {
-				c.Close()
-				delay = 0
-				continue
-			}
-			stalled = true
-			health.misses = 2
+			woke = true
+			probe.nextFresh = time.Time{}
 		case <-done:
 			withdraw("engine exited", false)
 			delay = 0
 			continue
 		case <-time.After(delay):
+			if health.misses == 0 {
+				woke = false
+			}
 		}
 		delay = interval
 		var state warpState
@@ -361,16 +365,14 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				delay = 0
 				continue
 			}
-			if !stalled {
-				state = probe.check(ctx, p.done, geo && health.misses == 0, health.misses > 0)
-				if ctx.Err() != nil {
-					return nil
-				}
-				if !p.ownsListener() {
-					withdraw("engine exited during health check", false)
-					delay = 0
-					continue
-				}
+			state = probe.check(ctx, p.done, geo && health.misses == 0, health.misses > 0)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !p.ownsListener() {
+				withdraw("engine exited during health check", false)
+				delay = 0
+				continue
 			}
 			if p.fallback && state.off {
 				state.up = true
@@ -399,7 +401,17 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				}
 			}
 			needs := health.update(state, f.location.Region, geo)
-			if !state.up {
+			if state.forwarding {
+				// Leave last verified time, identity and routing unchanged.
+				probe.nextFresh = time.Time{}
+				if !needs || time.Now().Before(retry) {
+					ticket.close()
+					if !retry.After(time.Now()) {
+						retry = time.Time{}
+					}
+					continue
+				}
+			} else if !state.up {
 				if !needs {
 					if geo {
 						nextGeo = time.Now().Add(interval)
@@ -407,7 +419,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					delay = warpConfirmDelay
 					continue
 				}
-				withdraw("connectivity lost", !stalled)
+				withdraw("connectivity lost", true)
 			} else {
 				if p.fallback {
 					d.State = "fallback"
@@ -469,10 +481,10 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
 		primary, finish := context.WithTimeout(attempt, 64*time.Second)
-		candidate, next, e := o.start(primary, p, repair)
+		candidate, next, e := o.start(primary, p, repair && !state.partial)
 		finish()
 		ticket.close()
-		repair = e != nil && !errors.Is(e, errBootstrap)
+		repair = e != nil && !state.partial && !errors.Is(e, errBootstrap)
 
 		if ctx.Err() != nil {
 			cancel()
@@ -486,8 +498,21 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			candidate = nil
 			e = errors.New("replacement did not match requested country")
 		}
+		if candidate != nil && state.partial {
+			// Keep admitting connections during setup. Never hand off to a
+			// stale candidate or switch after the original route recovered.
+			if (p.ownsListener() && probe.recovered(attempt)) || attempt.Err() != nil || !candidate.ownsListener() {
+				candidate.stop()
+				cancel()
+				probe.setupFailed = false
+				delay = 0
+				continue
+			}
+		}
 		if e != nil {
-			d.Error = e.Error()
+			if !state.partial {
+				d.Error = e.Error()
+			}
 			log.Print("WARP: ", e)
 			if p == nil && cfg.Fallback {
 				candidate, next, e = o.fallback(attempt)

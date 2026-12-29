@@ -20,6 +20,8 @@ const (
 // across a handoff, even if a local port is reused.
 type warpProbe struct {
 	worker       *warpProcess
+	last         warpSample
+	setupFailed  bool
 	target       string
 	client       *http.Client
 	baseline     time.Duration
@@ -27,6 +29,30 @@ type warpProbe struct {
 	pending      <-chan bool
 	stopPending  context.CancelFunc
 	pendingSince time.Time
+}
+
+// Per-generation snapshots. Uploads can fill local buffers on a dead route.
+// Only return traffic can contradict a failed probe. Do not let one old
+// download hide persistent failures of actual new client connections.
+type warpSample struct{ received, opened, failed uint64 }
+
+func (p *warpProbe) sample() warpSample {
+	w := p.worker
+	if w == nil {
+		return warpSample{}
+	}
+	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load()}
+}
+
+func (p *warpProbe) traffic() (forwarding, partial bool) {
+	now := p.sample()
+	previous := p.last
+	p.last = now
+	failed := now.failed != previous.failed && now.opened == previous.opened
+	repeated := failed && p.setupFailed
+	p.setupFailed = failed
+	forwarding = now.received != previous.received
+	return forwarding, forwarding && repeated
 }
 
 func newWarpProbe(addr string) *warpProbe {
@@ -47,8 +73,11 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		case <-ctx.Done():
 		}
 	}()
-	// Reuse remains useful between samples, but pooled HTTPS can outlive
-	// the ability to establish new TCP streams through the worker.
+	if !confirm {
+		// Ignore all downstream bytes reported before this attempt.
+		p.last.received = p.sample().received
+	}
+	// Periodically exercise new connections even when a pooled socket works.
 	if !confirm && !time.Now().Before(p.nextFresh) {
 		p.client.CloseIdleConnections()
 		p.nextFresh = time.Now().Add(30 * time.Second)
@@ -57,6 +86,8 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 	if geo {
 		s = checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
 		if s.off || s.verified {
+			p.last = p.sample()
+			p.setupFailed = false
 			return s
 		}
 	}
@@ -78,12 +109,23 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		p.baseline = max(elapsed, p.baseline*7/8)
 	}
 	s.up = ok && ctx.Err() == nil
+	if s.up {
+		p.last = p.sample()
+		p.setupFailed = false
+	} else if confirm && ctx.Err() == nil && p.worker != nil && !p.worker.fallback {
+		s.forwarding, s.partial = p.traffic()
+		if s.partial {
+			log.Print("WARP: repeated new connection failures despite downstream activity, checking replacement")
+		} else if s.forwarding {
+			log.Print("WARP: HTTPS unconfirmed, downstream activity observed, retaining current worker")
+		}
+	}
 	return s
 }
 
 // Stagger independent destinations under one deadline. A healthy primary
 // normally costs one HEAD. A slow or unavailable one cannot starve the other.
-func probeReachability(parent context.Context, client *http.Client, budget, hedge time.Duration) bool {
+func probeReachability(parent context.Context, client *http.Client, budget, hedge time.Duration, primary string) bool {
 	ctx, cancel := context.WithTimeout(parent, budget)
 	// net/http may detach a pending SOCKS dial from the request context.
 	// Cancel both requests and let their waiters leave before closing the
@@ -108,7 +150,7 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		results <- err == nil
 	}
 	wg.Add(1)
-	go request("example.com")
+	go request(primary)
 	timer := time.NewTimer(hedge)
 	defer timer.Stop()
 	remaining := 2
@@ -154,13 +196,13 @@ func (p *warpProbe) close() {
 }
 
 // stop waits for transport cleanup even when the other round wins.
-func startProbeRound(parent context.Context, client *http.Client, limit, hedge time.Duration) (<-chan bool, func()) {
+func startProbeRound(parent context.Context, client *http.Client, limit, hedge time.Duration, primary string) (<-chan bool, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	results := make(chan bool, 1)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		results <- probeReachability(ctx, client, limit, hedge)
+		results <- probeReachability(ctx, client, limit, hedge, primary)
 	}()
 	return results, func() { cancel(); <-finished }
 }
@@ -168,7 +210,7 @@ func startProbeRound(parent context.Context, client *http.Client, limit, hedge t
 func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget time.Duration) bool {
 	p.clearPending()
 	start := time.Now()
-	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget+warpLoadGrace, budget/2)
+	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget+warpLoadGrace, budget/2, "example.com")
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
@@ -190,7 +232,7 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 	// Progress allows one bounded extension, never a successful health result.
 	var start uint64
 	if p.worker != nil {
-		start = p.worker.relayed.Load()
+		start = p.worker.sent.Load() + p.worker.received.Load()
 	}
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
@@ -204,7 +246,8 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		client.Transport = tr.Clone()
 		defer client.CloseIdleConnections()
 	}
-	fresh, stop := startProbeRound(ctx, &client, budget+warpLoadGrace, budget/2)
+	// Diversify the fresh request without adding requests or extending deadlines.
+	fresh, stop := startProbeRound(ctx, &client, budget+warpLoadGrace, budget/2, "api.country.is")
 	defer stop()
 	late := p.pending
 	for late != nil || fresh != nil {
@@ -212,7 +255,7 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
-			if p.worker == nil || p.worker.relayed.Load()-start < warpProgressBytes {
+			if p.worker == nil || (p.worker.sent.Load()+p.worker.received.Load())-start < warpProgressBytes {
 				return false
 			}
 			log.Print("WARP reachability: relay progress during confirmation, allowing up to ", warpLoadGrace, " for HTTPS")
@@ -232,4 +275,14 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		}
 	}
 	return false
+}
+
+// A candidate may take seconds to start. Revalidate the original route
+// before replacing a still-serving worker. No pooled sockets or user data.
+func (p *warpProbe) recovered(ctx context.Context) bool {
+	w := p.worker
+	if w.opened.Load() != p.last.opened {
+		return true
+	}
+	return p.confirm(ctx, warpConfirmBudget) || w.opened.Load() != p.last.opened
 }

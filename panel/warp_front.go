@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,6 +136,7 @@ func (f *warpFront) handle(c *net.TCPConn) {
 	defer f.release(p)
 	b, err := p.connectLocal(context.Background())
 	if err != nil {
+		p.failed.Add(1)
 		// Coalesce concurrent failures. A stale generation cannot trigger a restart.
 		select {
 		case f.stalled <- p:
@@ -250,7 +252,7 @@ func (p *warpProcess) warpUDP(c, b *net.TCPConn, atyp byte) {
 						if _, err = client.WriteToUDP(buf[:n], to); err != nil {
 							return
 						}
-						p.relayed.Add(uint64(n))
+						p.received.Add(uint64(n))
 					}
 				}(src)
 			}
@@ -258,7 +260,7 @@ func (p *warpProcess) warpUDP(c, b *net.TCPConn, atyp byte) {
 				if _, err = backend.Write(buf[:n]); err != nil {
 					return
 				}
-				p.relayed.Add(uint64(n))
+				p.sent.Add(uint64(n))
 			}
 		}
 	}()
@@ -335,10 +337,10 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 			}
 			input = client
 		}
-		p.copyRelay(upstream, input)
+		copyRelay(upstream, input, &p.sent)
 	}()
 	received := make(chan struct{})
-	go func() { p.copyRelay(client, upstream); client.CloseWrite(); close(received) }()
+	go func() { copyRelay(client, upstream, &p.received); client.CloseWrite(); close(received) }()
 	select {
 	case <-stopped:
 		client.Close()
@@ -361,13 +363,13 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 
 // Limit each copy so long transfers publish progress before EOF. TCPConn
 // still recognizes LimitedReader for Linux splice. No payload is retained.
-func (p *warpProcess) copyRelay(dst *net.TCPConn, src io.Reader) {
+func copyRelay(dst *net.TCPConn, src io.Reader, counter *atomic.Uint64) {
 	r := &io.LimitedReader{R: src}
 	for {
 		r.N = warpProgressBytes
 		n, err := io.Copy(dst, r)
 		if n > 0 {
-			p.relayed.Add(uint64(n))
+			counter.Add(uint64(n))
 		}
 		if err != nil || r.N != 0 {
 			return

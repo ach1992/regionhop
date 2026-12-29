@@ -26,7 +26,8 @@ type warpProcess struct {
 	// Protected by warpFront.mu. Only client sessions hold references.
 	sessions                 int
 	drained                  chan struct{}
-	relayed                  atomic.Uint64
+	sent, received           atomic.Uint64
+	opened, failed           atomic.Uint64
 	dns                      atomic.Pointer[exitDNS]
 	addr                     string
 	cmd                      *exec.Cmd
@@ -287,6 +288,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 type warpState struct {
 	traceCountry, uncertain bool
 	up, verified, off       bool
+	forwarding, partial     bool
 	country, ip             string
 	bootstrapWarning        string
 }
@@ -373,6 +375,11 @@ func runWarp(path, identity, core string) error {
 type warpHealth struct{ misses, drift, confirmations int }
 
 func (h *warpHealth) update(s warpState, target string, geo bool) bool {
+	if s.forwarding {
+		// Inconclusive probes: preserve admission, but never attest health or geography.
+		h.misses = 0
+		return s.partial
+	}
 	if !s.up {
 		h.misses++
 		return h.misses >= 2
@@ -393,7 +400,7 @@ func (h *warpHealth) update(s warpState, target string, geo bool) bool {
 }
 
 func promote(old *warpProcess, current, next warpState, target string) bool {
-	return next.up && next.verified && (old == nil || !current.up || target == "" || next.country == target)
+	return next.up && next.verified && (old == nil || (!current.up && !current.forwarding) || target == "" || next.country == target)
 }
 
 func warpNotice(kind, key string, value any) {

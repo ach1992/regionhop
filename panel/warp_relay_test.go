@@ -102,8 +102,13 @@ func TestUDPAssociationCleanup(t *testing.T) {
 		if !bytes.Equal(readN(u, len(pkt)), pkt) {
 			t.Fatal("return payload")
 		}
-		if worker.relayed.Load() < uint64(len(pkt)) {
-			t.Fatal("missing UDP progress")
+		// Delivery to the socket can precede the receiver goroutine's increment.
+		until := time.Now().Add(time.Second)
+		for worker.received.Load() < uint64(len(pkt)) || worker.sent.Load() < uint64(len(pkt)) {
+			if time.Now().After(until) {
+				t.Fatal("missing UDP progress")
+			}
+			time.Sleep(time.Millisecond)
 		}
 		if reverse {
 			backend.Close()

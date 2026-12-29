@@ -77,7 +77,7 @@ func TestWarpQueueLab(t *testing.T) {
 			defer server.Close()
 			defer cancel()
 			target := server.Listener.Addr().String()
-			addr := fakeSocks(t, map[string]string{"example.com:443": target, "www.cloudflare.com:443": target, "upload.test:443": target})
+			addr := fakeSocks(t, map[string]string{"example.com:443": target, "api.country.is:443": target, "www.cloudflare.com:443": target, "upload.test:443": target})
 			roots := x509.NewCertPool()
 			roots.AddCert(server.Certificate())
 			client := func() *warpProbe {

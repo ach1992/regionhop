@@ -124,12 +124,12 @@ func (c *warpHTTPConn) Close() error {
 
 func (c *warpHTTPConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	c.worker.relayed.Add(uint64(n))
+	c.worker.received.Add(uint64(n))
 	return n, err
 }
 func (c *warpHTTPConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
-	c.worker.relayed.Add(uint64(n))
+	c.worker.sent.Add(uint64(n))
 	return n, err
 }
 
@@ -145,6 +145,7 @@ func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address stri
 	b, err := p.connectLocal(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
+			p.failed.Add(1)
 			select {
 			case f.stalled <- p:
 			default:
