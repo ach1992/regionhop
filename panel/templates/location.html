@@ -122,9 +122,9 @@
       </div>
       <div class="field" data-when="bootconfig">
         <label for="boot-config">{{t $lang "boot.config"}}</label>
-        <textarea id="boot-config" rows="4" dir="ltr" spellcheck="false" autocomplete="off" name="bootstrap_config"></textarea>
+        <textarea id="boot-config" rows="4" dir="ltr" spellcheck="false" autocomplete="off" name="bootstrap_config">{{$f.BootstrapConfig}}</textarea>
         <input type="file" id="boot-file" accept=".conf,.json,.txt" aria-label="{{t $lang "boot.config"}}">
-        {{if $f.HasConfig}}<small>{{t $lang "boot.keep"}}</small>{{end}}
+        {{if $f.HasConfig}}<small id="boot-keep">{{t $lang "boot.keep"}}</small>{{end}}
       </div>
       <div class="field" data-when="grouped">
         <label for="boot-group">{{t $lang "boot.group"}}</label>
@@ -229,9 +229,17 @@
     catch(e){file.setCustomValidity({{t $lang "boot.config"}});file.reportValidity();}
   });
   file.addEventListener('change',function(){file.setCustomValidity('');});
-  selected('bootstrap').addEventListener('change',function(){
-    selected('bootstrap_config').value='';file.value='';file.setCustomValidity('');
-
+  var savedMethod=bootstrap.value, configField=selected('bootstrap_config'), keep=form.querySelector('#boot-keep');
+  bootstrap.addEventListener('change',function(){
+    configField.value=this.value===savedMethod?configField.defaultValue:'';
+    if(keep)keep.hidden=this.value!==savedMethod;
+    file.value='';file.setCustomValidity('');
+  });
+  // Omit unchanged credentials so an older tab cannot overwrite a later edit.
+  form.addEventListener('formdata',function(event){
+    if(bootstrap.value===savedMethod && configField.value===configField.defaultValue){
+      event.formData.delete('bootstrap_config');
+    }
   });
   selected('region').addEventListener('change',function(){if(current==='direct'&&this.value){bootstrap.value='';drafts.psiphon={region:this.value,custom:custom.value};}});
   function update(){

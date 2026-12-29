@@ -45,7 +45,7 @@ func TestUAEWarpForm(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	(&app{}).renderLocationForm(w, httptest.NewRequest("GET", "/", nil), l, true, 200, "")
-	if !strings.Contains(w.Body.String(), `value="AE" selected>United Arab Emirates (AE)`) || strings.Contains(w.Body.String(), "11111111-2222") {
+	if !strings.Contains(w.Body.String(), `value="AE" selected>United Arab Emirates (AE)`) || !strings.Contains(w.Body.String(), "11111111-2222") {
 		t.Fatal("unexpected edit form")
 	}
 }
