@@ -37,7 +37,7 @@ Engine exit triggers recovery. A slow local negotiation can bring the next healt
 
 ## Installation, identity and trust
 
-RegionHop's install and update procedures fetch the pinned [Aether release](https://github.com/CluvexStudio/Aether/releases/tag/v2.5.0) directly from upstream on supported Linux targets (amd64, arm64, armv7). Archive and executable hashes are tracked in [the manifest](../release/aether.sha256). Upstream license and third-party notices are installed alongside the executable. Aether is AGPLv3. RegionHop does not bundle it into its binary release archives. A missing first download leaves Psiphon available. Retry the installation to repair missing files. An update that cannot stage the required replacement preserves the existing installation.
+On Linux amd64, arm64 and armv7 the installer fetches a separate static **RegionHop WARP** archive from the [pinned RegionHop release](../release/dependencies.env). This independent AGPLv3 build is derived from [Aether v2.5.0](https://github.com/CluvexStudio/Aether/releases/tag/v2.5.0). Each archive includes the corresponding modified source, license, change notice, build details and third-party notices. The installer verifies [both archive and executable](../release/aether.sha256) and installs the license and notices next to the engine. The internal path stays `core/aether` for compatibility. A missing first download leaves Psiphon available. Retry the installation to repair missing files. An update that cannot stage the required replacement preserves the existing installation.
 
 First WARP use registers a MASQUE device with Cloudflare. Its private identity is stored in the location data directory as warp.toml (0600), reused on restart and preserved on updates. Recovery can ask Aether to refresh an existing identity or replace a refused one. Repairs use a private copy. The worker checks its listener, verifies the replacement exit after helper teardown and checks that the saved identity has not changed before committing a refreshed copy. A failed or abandoned handoff preserves the previous file. The portable panel backup includes engine settings, not device keys. Restoring onto a fresh host can register a new device. Removing a location removes its local data, without remote device revocation. Do not post identities or deployment configs in support requests.
 
@@ -87,3 +87,55 @@ RegionHop never synthesizes a 204 or moves the probe to another exit.
 Literal IP requests, UDP, Psiphon and other hosts keep their existing
 behavior. A destination can challenge both families while WARP remains
 healthy. A challenge is not a reason to restart the location.
+
+## Isolated WARP engine build
+
+The [upload isolation patch](../release/warp-engine/isolate.patch) keeps the existing
+per-stream byte budget. A busy sender waits for space on its own stream
+before joining the shared channel, so its backlog cannot suspend unrelated
+TCP or UDP submissions. It sets no speed limit and changes no health timers.
+Network congestion can still delay packets.
+
+From the repository root, run `release/warp-engine/build.sh /tmp/regionhop-candidate`
+with a new output path. Use native Linux with a recent stable Rust toolchain
+(tested on x86_64 with Rust 1.99), Cargo, C/C++ build tools, CMake, libclang
+and headers, Perl, Python 3, curl, patch and GNU tools. The first build
+downloads the pinned upstream archive and locked Cargo dependencies.
+Use a fresh absolute `CARGO_TARGET_DIR` for an optional build cache.
+
+The build runs in-memory stream tests and upstream proxy and transport tests.
+It writes `regionhop-warp`, the modified source archive, licenses, notices,
+build information and `SHA256SUMS` into the new directory. It uses the
+default upstream features for RegionHop's H3 path. It does not build Tor
+or install or start a service. No production profile is required. See
+[changes and source rebuild](../release/warp-engine/CHANGES.md).
+
+### Refreshing the static packages
+
+Use a Linux x86_64 builder with the native prerequisites, Rust 1.99,
+binutils, qemu-user and the three Rust targets below. Set `MUSL_ROOT` to
+the absolute unpacked [gcc-15 cross toolchain](https://github.com/AmanoTeam/musl-gcc-cross/releases/tag/gcc-15)
+directory (x86_64 GNU host archive SHA-256
+`998dcf53e2ee6769390138bfcef1bef34079e2bb78f8cff166f2948f3f568020`).
+Supply Linux UAPI headers for each target under `$MUSL_ROOT/<target>/include`
+including the corresponding architecture's `asm`, `asm-generic` and `linux`.
+Run as an unprivileged builder.
+
+```bash
+set -e
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+dist=$(mktemp -d)
+export CARGO_TARGET_DIR="$dist/target"
+for arch in amd64 arm64 armv7; do
+  release/warp-engine/build.sh "$dist/$arch" "$arch"
+done
+cat "$dist"/{amd64,arm64,armv7}/pins > "$dist/aether.sha256"
+```
+
+Review the new pins in `release/aether.sha256` together with the engine
+source and the hosting `WARP_ENGINE_TAG` in `release/dependencies.env`.
+Attach all three `regionhop-warp-*.tar.gz` files to that draft release and
+verify each using those pins before publication. They have their own
+manifest, separate from the main bundles' `SHA256SUMS`. Later panel
+releases reuse the pinned engine. Keep its assets and tag available.

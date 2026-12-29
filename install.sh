@@ -660,15 +660,12 @@ build_release_from_source() (
     cp "$stage/xray-source/LICENSE" "$stage/xray-license.txt"
 )
 
-# Download Aether directly from upstream. Static builds avoid a host libc
-# dependency. Both the archive and extracted executable are pinned in the
-# reviewed RegionHop source. Never run the downloaded program as root.
+# The static RegionHop WARP release has independent archive and executable
+# pins. Keep the local filename for existing services and atomic rollback.
 stage_aether() {
   local stage="$1" arch="$2" name manifest work archive
   case "$arch" in
-    amd64) name=aether-linux-x86_64-musl ;;
-    arm64) name=aether-linux-aarch64-musl ;;
-    armv7) name=aether-linux-armv7-musl ;;
+    amd64|arm64|armv7) name="regionhop-warp-$arch" ;;
     *) return 1 ;;
   esac
   manifest="$SRC_DIR/release/aether.sha256"
@@ -684,12 +681,12 @@ stage_aether() {
     return 0
   fi
   curl -fsSL --proto '=https' --connect-timeout 10 --max-time 120 \
-    "https://github.com/CluvexStudio/Aether/releases/download/$AETHER_TAG/$name.tar.gz" -o "$archive" &&
+    "https://github.com/${REPO}/releases/download/$WARP_ENGINE_TAG/$name.tar.gz" -o "$archive" &&
     verify_release_file "$manifest" "$archive" &&
-    tar -xOzf "$archive" aether > "$work/$name" &&
+    tar -xOzf "$archive" regionhop-warp > "$work/$name" &&
     verify_release_file "$manifest" "$work/$name" &&
-    tar -xOzf "$archive" LICENSES/aether-LICENSE.txt > "$stage/aether-license.txt" &&
-    tar -xOzf "$archive" LICENSES/THIRD-PARTY-NOTICES.txt > "$stage/aether-notices.txt" &&
+    tar -xOzf "$archive" LICENSE > "$stage/aether-license.txt" &&
+    tar -xOzf "$archive" CHANGES.md NOTICES.txt > "$stage/aether-notices.txt" &&
     [[ -s "$stage/aether-license.txt" && -s "$stage/aether-notices.txt" ]] &&
     mv -- "$work/$name" "$stage/aether"
 }
@@ -711,10 +708,10 @@ stage_release() {
   fi
   if ! stage_aether "$stage" "$arch"; then
     if [[ -e "$PREFIX/core/aether" || -L "$PREFIX/core/aether" ]]; then
-      echo "Cannot verify the required Aether $AETHER_TAG for $(uname -m); preserving the installed release." >&2
+      echo "Cannot verify the required RegionHop WARP $WARP_ENGINE_TAG for $(uname -m); preserving the installed release." >&2
       return 1
     fi
-    echo "WARP unavailable: could not stage Aether $AETHER_TAG for $(uname -m). Psiphon remains available. Reinstall this release to retry." >&2
+    echo "WARP unavailable: could not stage RegionHop WARP $WARP_ENGINE_TAG for $(uname -m). Psiphon remains available. Reinstall this release to retry." >&2
   fi
 }
 

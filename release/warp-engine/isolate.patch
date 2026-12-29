@@ -1,0 +1,297 @@
+--- a/aether/src/netstack.rs
++++ b/aether/src/netstack.rs
+@@ -7,7 +7,8 @@
+ use smoltcp::socket::{tcp, udp};
+ use smoltcp::time::Instant;
+ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
+-use tokio::sync::{mpsc, oneshot};
++use std::sync::Arc;
++use tokio::sync::{mpsc, oneshot, Semaphore};
+ 
+ use crate::error::{AetherError, Result};
+ 
+@@ -184,23 +185,58 @@
+     UdpClose(usize),
+ }
+ 
++// Reserve the existing per-stream pending budget before entering the
++// shared channel. An unresponsive peer can then stall only its own writer.
++#[derive(Clone)]
++struct TcpInput {
++    channel: mpsc::Sender<DataIn>,
++    space: Arc<Semaphore>,
++}
++
++impl TcpInput {
++    async fn write(&self, id: usize, data: Vec<u8>) -> Result<()> {
++        let max = max_tcp_pending();
++        if data.len() <= max {
++            return self.enqueue(id, data).await;
++        }
++        // Library callers may send more than the relay's normal 16 KiB.
++        for part in data.chunks(max) {
++            self.enqueue(id, part.to_vec()).await?;
++        }
++        Ok(())
++    }
++
++    async fn enqueue(&self, id: usize, data: Vec<u8>) -> Result<()> {
++        let space = self
++            .space
++            .acquire_many(data.len() as u32)
++            .await
++            .map_err(|_| NetstackError::Closed)?;
++        self.channel
++            .send(DataIn::Tcp(id, data))
++            .await
++            .map_err(|_| NetstackError::Closed)?;
++        // Cancellation before enqueue returns the permits automatically.
++        // Once queued, service_tcp returns exactly the bytes accepted.
++        space.forget();
++        Ok(())
++    }
++}
++
+ pub struct TcpConn {
+     pub id: usize,
+     pub from_stack: mpsc::Receiver<Vec<u8>>,
+-    data_in: mpsc::Sender<DataIn>,
++    input: TcpInput,
+     split: bool,
+ }
+ 
+ impl TcpConn {
+     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
+-        self.data_in
+-            .send(DataIn::Tcp(self.id, data))
+-            .await
+-            .map_err(|_| AetherError::from(NetstackError::Closed))
++        self.input.write(self.id, data).await
+     }
+ 
+     pub async fn close(&self) {
+-        let _ = self.data_in.send(DataIn::TcpClose(self.id)).await;
++        let _ = self.input.channel.send(DataIn::TcpClose(self.id)).await;
+     }
+ 
+     pub fn into_split(mut self) -> (TcpSender, mpsc::Receiver<Vec<u8>>) {
+@@ -208,7 +244,7 @@
+         (
+             TcpSender {
+                 id: self.id,
+-                data_in: self.data_in.clone(),
++                input: self.input.clone(),
+             },
+             std::mem::replace(&mut self.from_stack, {
+                 let (_tx, rx) = mpsc::channel(1);
+@@ -221,32 +257,29 @@
+ impl Drop for TcpConn {
+     fn drop(&mut self) {
+         if !self.split {
+-            let _ = self.data_in.try_send(DataIn::TcpClose(self.id));
++            let _ = self.input.channel.try_send(DataIn::TcpClose(self.id));
+         }
+     }
+ }
+ 
+ pub struct TcpSender {
+     id: usize,
+-    data_in: mpsc::Sender<DataIn>,
++    input: TcpInput,
+ }
+ 
+ impl TcpSender {
+     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
+-        self.data_in
+-            .send(DataIn::Tcp(self.id, data))
+-            .await
+-            .map_err(|_| AetherError::from(NetstackError::Closed))
++        self.input.write(self.id, data).await
+     }
+ 
+     pub async fn close(&self) {
+-        let _ = self.data_in.send(DataIn::TcpClose(self.id)).await;
++        let _ = self.input.channel.send(DataIn::TcpClose(self.id)).await;
+     }
+ }
+ 
+ impl Drop for TcpSender {
+     fn drop(&mut self) {
+-        let _ = self.data_in.try_send(DataIn::TcpClose(self.id));
++        let _ = self.input.channel.try_send(DataIn::TcpClose(self.id));
+     }
+ }
+ 
+@@ -358,7 +391,15 @@
+     }
+ }
+ 
++impl Drop for TcpState {
++    fn drop(&mut self) {
++        // Wake senders even if their peer died with a full window.
++        self.space.close();
++    }
++}
++
+ struct TcpState {
++    space: Arc<Semaphore>,
+     handle: SocketHandle,
+     to_app: mpsc::Sender<Vec<u8>>,
+     from_stack_rx: Option<mpsc::Receiver<Vec<u8>>>,
+@@ -561,7 +602,6 @@
+     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+     outbound_tx: mpsc::Sender<Vec<u8>>,
+ ) -> Result<()> {
+-    let mut deferred: VecDeque<DataIn> = VecDeque::new();
+     let mut tx_dropped: usize = 0;
+     let mut next_drop_report: usize = DROP_REPORT_STEP;
+ 
+@@ -586,14 +626,7 @@
+             }
+         }
+ 
+-        while let Some(d) = deferred.pop_front() {
+-            if let Some(back) = try_handle_data(&mut s, d) {
+-                deferred.push_front(back);
+-                break;
+-            }
+-        }
+-
+-        let delay = if tcp_busy || udp_busy || !deferred.is_empty() {
++        let delay = if tcp_busy || udp_busy {
+             Some(BACKPRESSURE_RETRY)
+         } else {
+             let polled = s
+@@ -608,8 +641,8 @@
+             }
+         };
+ 
++        // Let commands and uploads compete with a continuously ready inbound queue.
+         tokio::select! {
+-            biased;
+ 
+             maybe = inbound_rx.recv() => {
+                 match maybe {
+@@ -634,22 +667,14 @@
+                 }
+             }
+ 
+-            maybe = data_in_rx.recv(), if deferred.is_empty() => {
+-                if let Some(d) = maybe {
+-                    if let Some(back) = try_handle_data(&mut s, d) {
+-                        deferred.push_back(back);
+-                    } else {
+-                        while deferred.is_empty() {
+-                            match data_in_rx.try_recv() {
+-                                Ok(d2) => {
+-                                    if let Some(back) = try_handle_data(&mut s, d2) {
+-                                        deferred.push_back(back);
+-                                    }
+-                                }
+-                                Err(_) => break,
+-                            }
+-                        }
+-                    }
++            maybe = data_in_rx.recv() => {
++                let Some(data) = maybe else { return Ok(()) };
++                handle_data(&mut s, data);
++                // Also give commands, incoming acknowledgments and timers
++                // a turn when writers continuously replenish the channel.
++                for _ in 1..MAX_INGEST_PER_TICK {
++                    let Ok(data) = data_in_rx.try_recv() else { break };
++                    handle_data(&mut s, data);
+                 }
+             }
+ 
+@@ -693,6 +718,7 @@
+             s.tcp_conns.insert(
+                 id,
+                 TcpState {
++                    space: Arc::new(Semaphore::new(max_tcp_pending())),
+                     handle,
+                     to_app: to_app_tx,
+                     from_stack_rx: Some(to_app_rx),
+@@ -748,43 +774,29 @@
+     }
+ }
+ 
+-/// Returns `Some(d)` when the datagram must be deferred (TCP pending full).
+-fn try_handle_data(s: &mut NetStack, d: DataIn) -> Option<DataIn> {
++fn handle_data(s: &mut NetStack, d: DataIn) {
+     match d {
+         DataIn::Tcp(id, data) => {
+             if let Some(st) = s.tcp_conns.get_mut(&id) {
+-                let max = max_tcp_pending();
+-                if st.pending.len() >= max {
+-                    return Some(DataIn::Tcp(id, data));
+-                }
+-                let space = max - st.pending.len();
+-                if data.len() <= space {
+-                    st.pending.extend_from_slice(&data);
+-                } else {
+-                    st.pending.extend_from_slice(&data[..space]);
+-                    return Some(DataIn::Tcp(id, data[space..].to_vec()));
+-                }
++                debug_assert!(st.pending.len() + data.len() <= max_tcp_pending());
++                st.pending.extend_from_slice(&data);
+             }
+-            None
+         }
+         DataIn::TcpClose(id) => {
+             if let Some(st) = s.tcp_conns.get_mut(&id) {
+                 st.half_closed = true;
+             }
+-            None
+         }
+         DataIn::Udp(id, dst, data) => {
+             if let Some(st) = s.udp_conns.get(&id) {
+                 let sock = s.sockets.get_mut::<udp::Socket>(st.handle);
+                 let _ = sock.send_slice(&data, to_ip_endpoint(dst));
+             }
+-            None
+         }
+         DataIn::UdpClose(id) => {
+             if let Some(st) = s.udp_conns.remove(&id) {
+                 s.sockets.remove(st.handle);
+             }
+-            None
+         }
+     }
+ }
+@@ -807,7 +819,6 @@
+         }
+ 
+         let state = s.sockets.get_mut::<tcp::Socket>(handle).state();
+-        let data_in_tx = s.data_in_tx.clone();
+ 
+         let connected = matches!(state, tcp::State::Established | tcp::State::CloseWait);
+         if !s.tcp_conns[&id].established && connected {
+@@ -817,7 +828,10 @@
+                     let conn = TcpConn {
+                         id,
+                         from_stack: rx,
+-                        data_in: data_in_tx.clone(),
++                        input: TcpInput {
++                            channel: s.data_in_tx.clone(),
++                            space: st.space.clone(),
++                        },
+                         split: false,
+                     };
+                     let _ = resp.send(Ok(conn));
+@@ -859,6 +873,7 @@
+                     let sent = socket.send_slice(&st.pending).unwrap_or(0);
+                     if sent > 0 {
+                         st.pending.drain(0..sent);
++                        st.space.add_permits(sent);
+                         if st.pending.len() * 4 < st.pending.capacity() {
+                             st.pending
+                                 .shrink_to(max_tcp_pending().min(st.pending.capacity()));
+@@ -1014,6 +1029,8 @@
+     use super::*;
+     use std::time::Duration as StdDuration;
+ 
++    include!("regionhop_tests.rs");
++
+     fn udp_ip_packet(payload_len: usize) -> Vec<u8> {
+         let total = 20 + 8 + payload_len;
+         let mut pkt = vec![0u8; total];
