@@ -183,7 +183,7 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 		if err == nil {
 			res.Body.Close()
 		}
-		if primary == freshProbeHost && !errors.Is(ctx.Err(), context.Canceled) && (err != nil || time.Since(start) > warpConfirmBudget) {
+		if primary == freshProbeHost && !errors.Is(context.Cause(ctx), context.Canceled) && (err != nil || time.Since(start) > warpConfirmBudget) {
 			phase := [...]string{"connect", "tls", "http", "response"}[stage.Load()]
 			log.Printf("WARP fresh HTTPS: alternate=%t stage=%s elapsed_ms=%d ok=%t", host != primary, phase, time.Since(start).Milliseconds(), err == nil)
 		}
@@ -287,7 +287,9 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		defer client.CloseIdleConnections()
 	}
 	// Diversify the fresh request without adding requests or extending deadlines.
-	fresh, stop := startProbeRound(ctx, &client, budget+warpLoadGrace, budget/2, freshProbeHost)
+	freshCtx, expire := context.WithCancelCause(ctx)
+	defer expire(nil)
+	fresh, stop := startProbeRound(freshCtx, &client, budget+warpLoadGrace, budget/2, freshProbeHost)
 	defer stop()
 	late := p.pending
 	for late != nil || fresh != nil {
@@ -296,6 +298,7 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 			return false
 		case <-timer.C:
 			if p.worker == nil || (p.worker.sent.Load()+p.worker.received.Load())-start < warpProgressBytes {
+				expire(context.DeadlineExceeded)
 				return false
 			}
 			log.Print("WARP reachability: relay progress during confirmation, allowing up to ", warpLoadGrace, " for HTTPS")

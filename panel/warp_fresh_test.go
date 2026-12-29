@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
+	"net/http/httptrace"
+	"strings"
 	"testing"
 	"time"
 )
@@ -100,5 +104,21 @@ func TestWarpFreshCutoverLiveTCP(t *testing.T) {
 	case <-old.drained:
 	default:
 		t.Fatal("worker retained after close")
+	}
+}
+
+func TestWarpFreshTimeoutStage(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	p := newWarpProbe("127.0.0.1:1")
+	defer p.close()
+	p.client.Transport = probeFixture(func(r *http.Request) (*http.Response, error) {
+		httptrace.ContextClientTrace(r.Context()).TLSHandshakeStart()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	if p.confirm(context.Background(), 100*time.Millisecond) || !strings.Contains(out.String(), "stage=tls") || strings.Contains(out.String(), freshProbeHost) {
+		t.Fatal("missing or unsafe confirmation diagnostic", out.String())
 	}
 }
