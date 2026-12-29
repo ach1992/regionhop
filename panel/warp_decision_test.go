@@ -182,7 +182,7 @@ func TestWarpPartialQueueCancellation(t *testing.T) {
 	retries := warpRetries{correction: now.Add(time.Hour), failures: 5}
 	health := warpHealth{drift: 2, confirmations: 2}
 	partial := warpState{forwarding: true, partial: true}
-	if !retries.allow(&first, now, health.update(partial, "GB", false), partial.partial) {
+	if !retries.allow(&first, now, health.update(partial, "GB", false), partial) {
 		t.Fatal("country backoff blocked partial recovery")
 	}
 	try(&first, false)
@@ -196,12 +196,110 @@ func TestWarpPartialQueueCancellation(t *testing.T) {
 	}
 	// HTTPS has recovered while the independent country mismatch remains.
 	needed := health.update(warpState{up: true}, "GB", false)
-	if !needed || retries.allow(&first, now, needed, false) {
+	if !needed || retries.allow(&first, now, needed, warpState{up: true}) {
 		t.Fatal("unexpected country attempt")
 	}
 	busy.close()
 	try(&second, true)
 	if details.Reason != "" || details.Error != "" || details.Checked != 41 || first.file != nil {
 		t.Fatal("stale queue state", details)
+	}
+}
+
+func TestWarpSilentHandoffEvidence(t *testing.T) {
+	p := newWarpProbe("127.0.0.1:1")
+	defer p.close()
+	w := &warpProcess{}
+	p.worker = w
+	p.client.Transport = probeFixture(failingProbe)
+	w.received.Add(1000)
+	p.check(context.Background(), w.done, false, false)
+	w.sent.Add(1000)
+	silent := p.check(context.Background(), w.done, false, true)
+	if !silent.silent || silent.forwarding || silent.up {
+		t.Fatal(silent)
+	}
+	ctx := context.Background()
+	// No downstream reply since confirmation. Neither queued bytes nor
+	// locally completed CONNECTs can mask a silent data path.
+	w.opened.Add(1)
+	w.sent.Add(1 << 20)
+	if !p.stillNeedsReplacement(ctx, silent) {
+		t.Fatal("missed silent route")
+	}
+	w.received.Add(1)
+	if p.stillNeedsReplacement(ctx, silent) {
+		t.Fatal("ignored reply during bootstrap")
+	}
+	p.last = p.sample()
+	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) {
+		w.received.Add(1)
+		return nil, context.DeadlineExceeded
+	})
+	if p.stillNeedsReplacement(ctx, silent) {
+		t.Fatal("ignored reply during final probe")
+	}
+	p.last = p.sample()
+	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return probeOK(), nil })
+	if p.stillNeedsReplacement(ctx, silent) {
+		t.Fatal("ignored HTTPS recovery")
+	}
+}
+
+func TestWarpSilenceDoesNotInheritCorrectionDelay(t *testing.T) {
+	now := time.Now()
+	var ticket groupTicket
+	r := warpRetries{correction: now.Add(time.Hour), partial: now.Add(time.Minute)}
+	s := warpState{silent: true}
+	if !r.allow(&ticket, now, true, s) {
+		t.Fatal("stale backoff")
+	}
+	r.outage = now.Add(2 * time.Second)
+	if r.allow(&ticket, now, true, s) || r.delay(time.Minute, time.Time{}, now) != 2*time.Second {
+		t.Fatal("unbounded retry")
+	}
+	if r.due(now.Add(2*time.Second)) || !r.outage.IsZero() || r.correction.IsZero() || r.partial.IsZero() {
+		t.Fatal(r)
+	}
+}
+
+func TestWarpSilentSetupMarker(t *testing.T) {
+	d := WarpDetails{State: "reconnecting", PID: 42, Since: 10, Checked: 20}
+	for _, s := range []WarpDetails{d.groupWait("shared", false, nil), d.pending()} {
+		if s.State != "reconnecting" || !s.settingUp(42) || s.settingUp(43) || s.Checked != 20 {
+			t.Fatal(s)
+		}
+		deps := (&fake{neverUp: true}).deps()
+		deps.pendingSetup = func() bool { return s.settingUp(42) }
+		attempts, _ := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 5}, deps)
+		if attempts != 1 {
+			t.Fatal(attempts)
+		}
+	}
+	if d.settingUp(42) || d.groupWait("shared", false, context.DeadlineExceeded).settingUp(42) {
+		t.Fatal("retry delay suppressed scheduled restart")
+	}
+}
+
+func TestWarpFallbackRecheckDeadline(t *testing.T) {
+	if warpPrimaryBudget(false) != 64*time.Second || warpPrimaryBudget(true)+warpFallbackBudget+warpConfirmBudget+2*warpStopBudget >= warpAttemptBudget {
+		t.Fatal("fallback leaves no budget to recheck original")
+	}
+	p := &warpProcess{fallback: true, done: make(chan struct{}), listenerPath: filepath.Join(t.TempDir(), "socket"), listenerID: "test-inode"}
+	if err := os.Symlink(p.listenerID, p.listenerPath); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if !p.readyForFallback(ctx) {
+		cancel()
+		t.Fatal("live fallback rejected")
+	}
+	cancel()
+	if p.readyForFallback(ctx) {
+		t.Fatal("expired fallback admitted")
+	}
+	close(p.done)
+	if p.readyForFallback(context.Background()) {
+		t.Fatal("exited fallback admitted")
 	}
 }

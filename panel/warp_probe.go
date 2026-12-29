@@ -34,14 +34,14 @@ type warpProbe struct {
 // Per-generation snapshots. Uploads can fill local buffers on a dead route.
 // Only return traffic can contradict a failed probe. Do not let one old
 // download hide persistent failures of actual new client connections.
-type warpSample struct{ received, opened, failed uint64 }
+type warpSample struct{ received, opened, failed, sent uint64 }
 
 func (p *warpProbe) sample() warpSample {
 	w := p.worker
 	if w == nil {
 		return warpSample{}
 	}
-	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load()}
+	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load(), w.sent.Load()}
 }
 
 func (p *warpProbe) traffic() (forwarding, partial bool) {
@@ -51,6 +51,8 @@ func (p *warpProbe) traffic() (forwarding, partial bool) {
 	failed := now.failed != previous.failed && now.opened == previous.opened
 	repeated := failed && p.setupFailed
 	p.setupFailed = failed
+	// Aggregate by generation only. No destinations, client identities or payload.
+	log.Printf("WARP missed cycle: sent_bytes=%d received_bytes=%d", now.sent-previous.sent, now.received-previous.received)
 	forwarding = now.received != previous.received
 	return forwarding, forwarding && repeated
 }
@@ -81,7 +83,7 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 			p.setupFailed = false
 			p.last = now
 		} else {
-			p.last.received = now.received
+			p.last.received, p.last.sent = now.received, now.sent
 		}
 	}
 	// Periodically exercise new connections even when a pooled socket works.
@@ -121,6 +123,7 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		p.last = p.sample()
 	} else if confirm && ctx.Err() == nil && p.worker != nil && !p.worker.fallback {
 		s.forwarding, s.partial = p.traffic()
+		s.silent = !s.forwarding
 		if s.partial {
 			log.Print("WARP: repeated new connection failures despite downstream activity, checking replacement")
 		} else if s.forwarding {
@@ -284,21 +287,26 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 	return false
 }
 
-// A candidate may take seconds to start. Revalidate the original route
-// before replacing a still-serving worker. No pooled sockets or user data.
-func (p *warpProbe) recovered(ctx context.Context) bool {
-	w := p.worker
-	if w.opened.Load() != p.last.opened {
-		return true
-	}
-	return p.confirm(ctx, warpConfirmBudget) || w.opened.Load() != p.last.opened
+// A stalled new connection and a silent route require different evidence.
+// A successful CONNECT does not show that TLS payload made it through.
+// Uploads may be queued locally, so never veto silent recovery on writes.
+func (p *warpProbe) resumed(current warpState) bool {
+	return current.silent && p.worker.received.Load() != p.last.received ||
+		current.partial && p.worker.opened.Load() != p.last.opened
 }
 
 // A country correction requires fresh positive evidence. Losing a country
 // lookup while the original engine is working is not permission to switch.
 func (p *warpProbe) stillNeedsReplacement(ctx context.Context, current warpState) bool {
-	if current.partial {
-		return !p.recovered(ctx)
+	if current.partial || current.silent {
+		if p.resumed(current) {
+			return false
+		}
+		// The candidate has already booted. Use just one fresh, bounded
+		// check of the original before making the final handoff decision.
+		check, cancel := context.WithTimeout(ctx, warpConfirmBudget)
+		defer cancel()
+		return !p.confirm(check, warpConfirmBudget) && !p.resumed(current)
 	}
 	p.client.CloseIdleConnections()
 	original := checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))

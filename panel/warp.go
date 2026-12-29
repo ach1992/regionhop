@@ -38,6 +38,8 @@ type warpProcess struct {
 	listenerPath, listenerID string
 }
 
+const warpStopBudget = 2 * time.Second
+
 func (p *warpProcess) stop() {
 	p.closeDNS()
 	if p.cleanup != "" {
@@ -51,7 +53,7 @@ func (p *warpProcess) stop() {
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-p.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(warpStopBudget):
 		p.cmd.Process.Kill()
 		<-p.done
 	}
@@ -285,11 +287,11 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider, r
 }
 
 type warpState struct {
-	traceCountry, uncertain bool
-	up, verified, off       bool
-	forwarding, partial     bool
-	country, ip             string
-	bootstrapWarning        string
+	traceCountry, uncertain     bool
+	up, verified, off           bool
+	forwarding, partial, silent bool
+	country, ip                 string
+	bootstrapWarning            string
 }
 
 func observe(ctx context.Context, addr string, geo bool) warpState {
