@@ -14,10 +14,16 @@ export GITHUB_RUN_ID=20 GITHUB_REPOSITORY=example/repo
 export GITHUB_OUTPUT="$work/output" GITHUB_STEP_SUMMARY="$work/summary"
 key=$(fingerprint "$work/core")
 status=success
+fake_tag=v1.28.0-ach.21
+commit=ddaaca3fbaf95bca18e04e91cf75e9f0e8ff460a
+fake_ref=$commit
+fake_blob=$(git hash-object .github/workflows/release-binaries.yml)
 gh() {
   case "$2" in
     *"artifacts?name=native-server-$key&"*) echo 10 ;;
-    */runs/10) printf '.github/workflows/release-binaries.yml\tpush\t%s\texample/repo\tv0\n' "$status" ;;
+    */runs/10) printf '.github/workflows/release-binaries.yml\tpush\t%s\texample/repo\t%s\t%s\n' "$status" "$fake_tag" "$commit" ;;
+    */git/ref/tags/*) echo "$fake_ref" ;;
+    */contents/*) echo "$fake_blob" ;;
     *) return 1 ;;
   esac
 }
@@ -30,6 +36,10 @@ expect() {
 }
 expect reuse
 status=failure expect full
+fake_tag=v-feature expect full
+fake_ref=other expect full
+fake_blob=other expect full
+GITHUB_REF=refs/heads/v-feature expect full
 GITHUB_RUN_ID=10 expect full
 GITHUB_EVENT_NAME=workflow_dispatch expect full
 ImageVersion=2 expect full
