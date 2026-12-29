@@ -295,16 +295,16 @@ func TestWarpPartialRecovery(t *testing.T) {
 	defer p.close()
 	p.worker = w
 	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
-	if p.recovered(context.Background()) {
+	if !p.stillNeedsReplacement(context.Background(), old) {
 		t.Fatal("no new connections or HTTPS")
 	}
 	w.opened.Add(1)
-	if !p.recovered(context.Background()) {
+	if p.stillNeedsReplacement(context.Background(), old) {
 		t.Fatal("missed client recovery")
 	}
 	p.last = p.sample()
 	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return probeOK(), nil })
-	if !p.recovered(context.Background()) {
+	if p.stillNeedsReplacement(context.Background(), old) {
 		t.Fatal("missed HTTPS recovery")
 	}
 }
