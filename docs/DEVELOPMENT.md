@@ -27,8 +27,18 @@ Treat directives, template actions, command examples and parsed labels as behavi
 ## Release evidence
 
 The [workflow](../.github/workflows/release-binaries.yml) owns commands and ordering.
-Manual dispatch always runs full validation including host-only checks and builds
-dry-run artifacts. Release tags rebuild versioned bundles. Only isolated native
+On a development branch, manual dispatch compares against master. Panel work
+uses the amd64 Xray fixture and omits unrelated Core and cross-build work.
+Documentation alone needs no build. Shared Core, host, engine, unknown and
+empty plans expand to full qualification. Select `full` to force the same
+dry run on any branch. Manual runs on master or tags always qualify the
+complete stack without publishing. Release pushes rebuild versioned bundles.
+
+The native server binary is compiled once. Four workers on the same runner
+take isolated cases from one queue alongside panel tests. Each tuning mode
+uses a fresh server pair. Compare timing only under controlled load.
+A skipped case or failed worker fails the job.
+Only isolated native
 server tests can reuse a successful tag run. The evidence key covers the staged
 Core source including shared quality code, pinned revision, harness, workflow,
 selector, Go, image and kernel. A seven-day artifact records a fresh pass.

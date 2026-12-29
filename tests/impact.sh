@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Advisory worktree plan. Never executes tests or authorizes skipping a release gate.
+# Manual CI and worktree plan. Published tags always build every target.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 base=$(git merge-base "${1:-origin/master}" HEAD)
@@ -15,7 +15,7 @@ base=$(git merge-base "${1:-origin/master}" HEAD)
     panel/go.*|panel/*.go) echo panel ;;
     panel/static/*|panel/templates/*) echo panel; echo browser ;;
     tests/probe-*.mjs) echo browser ;;
-    tests/warp-admission.py) echo warp ;;
+    tests/warp-admission.py) echo warp; echo panel ;;
     tests/native-udp-server.sh|release/core-patches/*.patch|release/apply-core-patches.sh) echo native ;;
     release/warp-engine/*|release/aether.sha256) echo engine; echo installer ;;
     tests/release-*.sh|tests/psictl-test.sh) echo installer ;;
