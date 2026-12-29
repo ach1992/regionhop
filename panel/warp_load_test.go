@@ -251,7 +251,14 @@ func TestWarpTrafficDecision(t *testing.T) {
 				}
 				s := p.check(context.Background(), nil, false, true)
 				replace := h.update(s, "GB", false)
-				partial := scenario == "partial" && cycle > 0
+				degraded := cycle == 2 && (scenario == "download" || scenario == "mixed" || scenario == "recovered")
+				if degraded {
+					keep = false
+				}
+				partial := degraded || (scenario == "partial" && cycle > 0)
+				if s.degraded != degraded {
+					t.Fatal("wrong sustained failure evidence", s)
+				}
 				if s.up || s.verified || s.partial != partial || s.forwarding != (keep || partial) || replace == keep {
 					t.Fatalf("cycle=%d keep=%t state=%+v replace=%t", cycle, keep, s, replace)
 				}

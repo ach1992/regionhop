@@ -264,7 +264,7 @@ func (o warpOptions) prepare(ctx context.Context, old *warpProcess, probe *warpP
 			candidate.stop()
 		}
 	}()
-	if old != nil && !old.fallback && old.ownsListener() && !probe.stillNeedsReplacement(ctx, current) {
+	if !current.partial && old != nil && !old.fallback && old.ownsListener() && !probe.stillNeedsReplacement(ctx, current) {
 		return nil, warpState{}, nil
 	}
 	next := verifyHandoff(ctx, candidate.addr, o.location.Region)
@@ -277,6 +277,18 @@ func (o warpOptions) prepare(ctx context.Context, old *warpProcess, probe *warpP
 	}
 	if old != nil && !old.fallback && old.ownsListener() && probe.resumed(current) {
 		return nil, warpState{}, nil
+	}
+	if current.partial && old.ownsListener() {
+		original, replacement := newWarpProbe(old.addr), newWarpProbe(candidate.addr)
+		defer original.close()
+		defer replacement.close()
+		swap, err := compareWarpRoutes(ctx, original.client, replacement.client)
+		if err != nil || !swap || probe.resumed(current) {
+			return nil, warpState{}, err
+		}
+		if ctx.Err() != nil || !candidate.ownsListener() {
+			return nil, warpState{}, errors.New("candidate unavailable after fresh comparison")
+		}
 	}
 	if err := candidate.commitIdentity(o.identity); err != nil {
 		return nil, warpState{}, err
@@ -566,7 +578,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					d.Recovered = time.Now().Unix()
 					d.Error, d.Reason = "", ""
 				}
-				retries.partial = time.Time{}
+				if probe.badCycles == 0 {
+					retries.partial = time.Time{}
+				}
 				d.Checked = time.Now().Unix()
 				if geo {
 					nextGeo = time.Now().Add(geoInterval)
@@ -678,7 +692,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		if e == nil && candidate == nil {
 			cancel()
 			save(d)
-			probe.setupFailed = false
+			probe.badCycles, probe.setupFailed = 0, false
 			if state.up {
 				health.drift = 0
 				nextGeo = time.Time{}
@@ -746,6 +760,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		candidate.resetDNS(next)
 		old := f.switchWorker(candidate)
+		if state.partial {
+			log.Printf("WARP partial recovery: switched new sessions degraded=%t", state.degraded)
+		}
 		p = candidate
 		now := time.Now()
 		d.activated(next, now)

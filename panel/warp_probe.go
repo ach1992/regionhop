@@ -2,18 +2,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	warpProgressBytes = 64 << 10
-	warpLoadGrace     = 10 * time.Second
-	warpConfirmBudget = 4 * time.Second
-	warpConfirmDelay  = 250 * time.Millisecond
+	warpDegradedCycles = 3
+	freshProbeHost     = "api.country.is"
+	warpProgressBytes  = 64 << 10
+	warpLoadGrace      = 10 * time.Second
+	warpConfirmBudget  = 4 * time.Second
+	warpConfirmDelay   = 250 * time.Millisecond
 )
 
 // One reusable transport per worker generation. Never carry a pooled connection
@@ -22,6 +27,8 @@ type warpProbe struct {
 	worker       *warpProcess
 	last         warpSample
 	setupFailed  bool
+	badCycles    int
+	replyDelay   time.Duration
 	target       string
 	client       *http.Client
 	baseline     time.Duration
@@ -44,17 +51,27 @@ func (p *warpProbe) sample() warpSample {
 	return warpSample{w.received.Load(), w.opened.Load(), w.failed.Load(), w.sent.Load()}
 }
 
-func (p *warpProbe) traffic() (forwarding, partial bool) {
-	now := p.sample()
-	previous := p.last
+// A SOCKS CONNECT is not evidence that a fresh TLS exchange completed.
+// Keep the faster setup-failure path, but never let mixed traffic mask
+// sustained HTTPS degradation. Only count completed confirmation cycles.
+func (p *warpProbe) recordCycle(s *warpState) {
+	now, previous := p.sample(), p.last
 	p.last = now
+	if s.up && p.replyDelay <= warpConfirmBudget {
+		p.badCycles, p.setupFailed = 0, false
+		return
+	}
+	p.badCycles = min(p.badCycles+1, warpDegradedCycles)
+	p.nextFresh = time.Time{}
 	failed := now.failed != previous.failed && now.opened == previous.opened
-	repeated := failed && p.setupFailed
-	p.setupFailed = failed
-	// Aggregate by generation only. No destinations, client identities or payload.
-	log.Printf("WARP missed cycle: sent_bytes=%d received_bytes=%d", now.sent-previous.sent, now.received-previous.received)
-	forwarding = now.received != previous.received
-	return forwarding, forwarding && repeated
+	s.silent = !s.up && now.received == previous.received
+	s.degraded = !s.silent && p.badCycles >= warpDegradedCycles
+	s.forwarding = !s.silent && (!s.up || s.degraded)
+	s.partial = s.degraded || (s.forwarding && !s.up && failed && p.setupFailed)
+	p.setupFailed = !s.up && failed
+	log.Printf("WARP impaired cycle: streak=%d https_ok=%t reply_ms=%d opened=%d failed=%d sent_bytes=%d received_bytes=%d partial=%t silent=%t",
+		p.badCycles, s.up, p.replyDelay.Milliseconds(), now.opened-previous.opened, now.failed-previous.failed,
+		now.sent-previous.sent, now.received-previous.received, s.partial, s.silent)
 }
 
 func newWarpProbe(addr string) *warpProbe {
@@ -80,11 +97,10 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		// setup failures between polls once, unless a setup also succeeded.
 		now := p.sample()
 		if now.opened != p.last.opened {
-			p.setupFailed = false
 			p.last = now
-		} else {
-			p.last.received, p.last.sent = now.received, now.sent
+			p.setupFailed = false
 		}
+		p.last.received, p.last.sent = now.received, now.sent
 	}
 	// Periodically exercise new connections even when a pooled socket works.
 	if !confirm && !time.Now().Before(p.nextFresh) {
@@ -95,11 +111,12 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 	if geo && !confirm {
 		s = checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
 		if s.off || s.verified {
-			p.setupFailed = false
+			p.badCycles, p.setupFailed = 0, false
 			p.last = p.sample()
 			return s
 		}
 	}
+	p.replyDelay = 0
 	start := time.Now()
 	budget := p.budget()
 	var ok bool
@@ -118,17 +135,14 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		p.baseline = max(elapsed, p.baseline*7/8)
 	}
 	s.up = ok && ctx.Err() == nil
-	if s.up {
-		p.setupFailed = false
-		p.last = p.sample()
-	} else if confirm && ctx.Err() == nil && p.worker != nil && !p.worker.fallback {
-		s.forwarding, s.partial = p.traffic()
-		s.silent = !s.forwarding
-		if s.partial {
-			log.Print("WARP: repeated new connection failures despite downstream activity, checking replacement")
-		} else if s.forwarding {
-			log.Print("WARP: HTTPS unconfirmed, downstream activity observed, retaining current worker")
+	if confirm && ctx.Err() == nil && p.worker != nil && !p.worker.fallback {
+		if s.up && p.replyDelay == 0 {
+			p.replyDelay = elapsed
 		}
+		p.recordCycle(&s)
+	} else if s.up {
+		p.badCycles, p.setupFailed = 0, false
+		p.last = p.sample()
 	}
 	return s
 }
@@ -153,9 +167,25 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 	request := func(host string) {
 		defer wg.Done()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/", nil)
+		// Record only the last reached stage of a cold confirmation.
+		// Hooks can run after cancellation. Never log URLs or raw errors.
+		var stage atomic.Int32
+		start := time.Now()
+		if primary == freshProbeHost {
+			trace := &httptrace.ClientTrace{
+				TLSHandshakeStart:    func() { stage.Store(1) },
+				GotConn:              func(httptrace.GotConnInfo) { stage.Store(2) },
+				GotFirstResponseByte: func() { stage.Store(3) },
+			}
+			req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+		}
 		res, err := client.Do(req)
 		if err == nil {
 			res.Body.Close()
+		}
+		if primary == freshProbeHost && !errors.Is(context.Cause(ctx), context.Canceled) && (err != nil || time.Since(start) > warpConfirmBudget) {
+			phase := [...]string{"connect", "tls", "http", "response"}[stage.Load()]
+			log.Printf("WARP fresh HTTPS: alternate=%t stage=%s elapsed_ms=%d ok=%t", host != primary, phase, time.Since(start).Milliseconds(), err == nil)
 		}
 		results <- err == nil
 	}
@@ -257,7 +287,9 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		defer client.CloseIdleConnections()
 	}
 	// Diversify the fresh request without adding requests or extending deadlines.
-	fresh, stop := startProbeRound(ctx, &client, budget+warpLoadGrace, budget/2, "api.country.is")
+	freshCtx, expire := context.WithCancelCause(ctx)
+	defer expire(nil)
+	fresh, stop := startProbeRound(freshCtx, &client, budget+warpLoadGrace, budget/2, freshProbeHost)
 	defer stop()
 	late := p.pending
 	for late != nil || fresh != nil {
@@ -266,12 +298,14 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 			return false
 		case <-timer.C:
 			if p.worker == nil || (p.worker.sent.Load()+p.worker.received.Load())-start < warpProgressBytes {
+				expire(context.DeadlineExceeded)
 				return false
 			}
 			log.Print("WARP reachability: relay progress during confirmation, allowing up to ", warpLoadGrace, " for HTTPS")
 		case ok := <-late:
 			if ok {
 				elapsed := time.Since(p.pendingSince)
+				p.replyDelay = elapsed
 				p.baseline = max(p.baseline, elapsed)
 				log.Printf("WARP reachability recovered: delayed response during confirmation elapsed=%s", elapsed.Round(time.Millisecond))
 				return true
@@ -292,7 +326,7 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 // Uploads may be queued locally, so never veto silent recovery on writes.
 func (p *warpProbe) resumed(current warpState) bool {
 	return current.silent && p.worker.received.Load() != p.last.received ||
-		current.partial && p.worker.opened.Load() != p.last.opened
+		current.partial && !current.degraded && p.worker.opened.Load() != p.last.opened
 }
 
 // A country correction requires fresh positive evidence. Losing a country
@@ -311,4 +345,27 @@ func (p *warpProbe) stillNeedsReplacement(ctx context.Context, current warpState
 	p.client.CloseIdleConnections()
 	original := checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
 	return original.off || (original.verified && original.country != "" && original.country != p.target)
+}
+
+// Compare independent, cold HTTPS connections after the candidate has
+// verified WARP and country. A common destination outage cannot justify
+// switching. Neither transport is shared with the regular health pool.
+func compareWarpRoutes(ctx context.Context, original, candidate *http.Client) (bool, error) {
+	const budget = warpConfirmBudget
+	old, stopOld := startProbeRound(ctx, original, budget, budget/2, freshProbeHost)
+	defer stopOld()
+	next, stopNext := startProbeRound(ctx, candidate, budget, budget/2, freshProbeHost)
+	defer stopNext()
+	oldOK, nextOK := <-old, <-next
+	log.Printf("WARP fresh comparison: original_ok=%t candidate_ok=%t", oldOK, nextOK)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if oldOK {
+		return false, nil
+	}
+	if !nextOK {
+		return false, errors.New("replacement failed fresh HTTPS comparison")
+	}
+	return true, nil
 }

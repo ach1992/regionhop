@@ -54,12 +54,13 @@ def engine(root, args):
                 return
             client = addr == socket.inet_aton("192.0.2.1")
             if not client and (root / "blocked").read_text() == pid:
+                time.sleep(0.12)  # Allow relay progress within each failed probe.
                 return
             with ctx.wrap_socket(conn, server_side=True) as tls:
                 if not tls.recv(4096):
                     return
                 if client:
-                    tls.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    tls.sendall(f"HTTP/1.1 204 No Content\r\nX-Worker: {pid}\r\nConnection: close\r\n\r\n".encode())
                 else:
                     body = b"warp=on\nloc=SE\nip=192.0.2.10\n"
                     tls.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
@@ -102,6 +103,7 @@ def exercise(root, manager, port):
             with http.client.HTTPResponse(tls) as response:
                 response.begin()
                 assert response.status == 204
+                return response.getheader("X-Worker")
 
     def echo(conn):
         conn.sendall(b"data")
@@ -117,7 +119,7 @@ def exercise(root, manager, port):
 
         def transferred():
             echo(live)
-            return (root / "log").read_text().count("retaining current worker") >= 2
+            return (root / "log").read_text().count("partial=false silent=false") >= 2
 
         wait_for(transferred)
         # Stop sending. After a silent confirmation, hold the candidate
@@ -137,6 +139,26 @@ def exercise(root, manager, port):
         ping()
         echo(live)
     wait_for(lambda: not Path("/proc", original).exists())
+    # Mixed successes cannot hide persistent fresh HTTPS failure.
+    # Hold a real connection through comparison, then check admission
+    # on the new process before allowing the old process to drain.
+    original = pids()[-1]
+    with connect(8080) as live:
+        (root / "blocked").write_text(original)
+
+        def compared():
+            ping()
+            echo(live)
+            return "original_ok=false candidate_ok=true" in (root / "log").read_text()
+
+        wait_for(compared)
+        wait_for(lambda: "switched new sessions degraded=true" in (root / "log").read_text())
+        assert len(pids()) == 4 and Path("/proc", original).exists()
+        assert ping() == pids()[-1]
+        echo(live)
+    wait_for(lambda: not Path("/proc", original).exists())
+    assert status()["State"] == "connected"
+    print("PASS sustained impairment, fresh comparison and live stream continuity")
     assert (root / "lab/warp.toml").read_text() == "initial"
     print("PASS admission during recovery, cancellation on replies, genuine loss and drain")
 

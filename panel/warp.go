@@ -290,6 +290,7 @@ type warpState struct {
 	traceCountry, uncertain     bool
 	up, verified, off           bool
 	forwarding, partial, silent bool
+	degraded                    bool // repeated slow or failed HTTPS, independent of client setup
 	country, ip                 string
 	bootstrapWarning            string
 }
