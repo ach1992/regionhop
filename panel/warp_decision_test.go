@@ -43,6 +43,8 @@ func TestWarpFailuresBetweenChecks(t *testing.T) {
 	}{
 		{0, 1, false}, {0, 0, false}, {0, 1, false}, {1, 0, false}, {0, 1, false}, {0, 1, true},
 	} {
+		// Exercise the setup signal independently of sustained HTTPS failures.
+		p.badCycles = 0
 		w.failed.Add(tc.failed)
 		w.opened.Add(tc.opened)
 		p.check(context.Background(), nil, false, false)
