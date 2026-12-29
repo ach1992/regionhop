@@ -664,9 +664,12 @@ does not terminate its updater. Inspect its result with:
 sudo journalctl -u regionhop-update.service -n 100 --no-pager
 ```
 
-Running location processes keep using their old core binary until restarted
-from the panel or via `psictl restart <name>`. Location data is not replaced
-by the binary updater.
+Running locations keep their current binaries until restarted from the
+panel or via `psictl restart <name>`. The updater preserves location data.
+For WARP, let active sessions finish before restarting one location at a
+time. A service restart can interrupt streams even though an automatic
+worker handoff lets them drain. Verify WARP, the actual exit country and
+a transfer through that proxy before proceeding. See [worker updates](docs/WARP.md#applying-worker-updates).
 
 ## How it's laid out
 
