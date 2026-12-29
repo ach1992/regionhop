@@ -295,7 +295,8 @@ func warpPrimaryBudget(recheck bool) time.Duration {
 	// original-route recheck windows within the same outer deadline.
 	budget := warpAttemptBudget - warpFallbackBudget - time.Second
 	if recheck {
-		budget -= warpConfirmBudget
+		// A canceled bootstrap can stop both the candidate and its helper.
+		budget -= warpConfirmBudget + 2*warpStopBudget
 	}
 	return budget
 }
@@ -607,7 +608,6 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					probe.nextFresh = time.Time{}
 					d.State, d.Reason = "reconnecting", "reachability unconfirmed"
 					log.Print("WARP: silent probes, retaining admission during recovery")
-					save(d)
 				} else {
 					withdraw("connectivity lost", true)
 				}
@@ -621,10 +621,11 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				} else {
 					d.connected()
 				}
-				save(d)
 			}
+			// Never publish an intermediate, non-pending status while the
+			// previous queue ticket is still held. Settle eligibility first.
 			if p != nil && !retries.allow(&ticket, time.Now(), needs, state) {
-				if state.forwarding && cfg.Group != "" {
+				if !state.forwarding || cfg.Group != "" {
 					save(d)
 				}
 				continue

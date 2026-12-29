@@ -282,7 +282,7 @@ func TestWarpSilentSetupMarker(t *testing.T) {
 }
 
 func TestWarpFallbackRecheckDeadline(t *testing.T) {
-	if warpPrimaryBudget(false) != 64*time.Second || warpPrimaryBudget(true)+warpFallbackBudget+warpConfirmBudget >= warpAttemptBudget {
+	if warpPrimaryBudget(false) != 64*time.Second || warpPrimaryBudget(true)+warpFallbackBudget+warpConfirmBudget+2*warpStopBudget >= warpAttemptBudget {
 		t.Fatal("fallback leaves no budget to recheck original")
 	}
 	p := &warpProcess{fallback: true, done: make(chan struct{}), listenerPath: filepath.Join(t.TempDir(), "socket"), listenerID: "test-inode"}
