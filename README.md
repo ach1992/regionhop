@@ -677,6 +677,7 @@ a transfer through that proxy before proceeding. See [worker updates](docs/WARP.
 |---|---|
 | `install.sh` | Interactive installer / menu, safe to re-run |
 | `panel/` | Go web panel (auth, dashboard, settings) |
+| `release/warp-engine/` | [Isolated WARP engine build](docs/WARP.md#isolated-warp-engine-build) for upload contention tests |
 | `systemd/psi-tunnel@.service` | One systemd template, instantiated per region as `psi-tunnel@<name>` |
 | `systemd/psi-panel.service` | The panel's own systemd unit |
 

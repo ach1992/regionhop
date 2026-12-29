@@ -87,3 +87,27 @@ RegionHop never synthesizes a 204 or moves the probe to another exit.
 Literal IP requests, UDP, Psiphon and other hosts keep their existing
 behavior. A destination can challenge both families while WARP remains
 healthy. A challenge is not a reason to restart the location.
+
+## Isolated WARP engine build
+
+The ordinary installer continues to verify the stock upstream binary. The
+standalone Linux build for [#44](https://github.com/ach1992/regionhop/issues/44)
+is for comparison before any deployment decision. It keeps the existing
+per-stream byte budget. A busy sender waits for space on its own stream
+before joining the shared channel, so its backlog cannot suspend unrelated
+TCP or UDP submissions. It sets no speed limit and changes no health timers.
+Network congestion can still delay packets.
+
+From the repository root, run `release/warp-engine/build.sh /tmp/regionhop-candidate`
+with a new output path. Use native Linux with a recent stable Rust toolchain
+(tested on x86_64 with Rust 1.99), Cargo, C/C++ build tools, CMake, libclang
+and headers, Perl, Python 3, curl, patch and GNU tools. The first build
+downloads the pinned upstream archive and locked Cargo dependencies.
+Use a fresh absolute `CARGO_TARGET_DIR` for an optional build cache.
+
+The build runs in-memory stream tests and upstream proxy and transport tests.
+It writes `regionhop-warp`, the modified source archive, licenses, notices,
+build information and `SHA256SUMS` into the new directory. It uses the
+default upstream features for RegionHop's H3 path. It does not build Tor
+or install or start a service. No production profile is required. See
+[changes and source rebuild](../release/warp-engine/CHANGES.md).
