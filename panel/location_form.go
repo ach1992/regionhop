@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"psi-panel/quality"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,8 +39,27 @@ type locationForm struct {
 	SSHChannelWindowValue, TunnelPoolValue                                                  string
 	SSHChannelWindowMax, TunnelPoolMax                                                      int
 	Tuning                                                                                  quality.Tuning
-	Regions                                                                                 []regionOpt
+	Regions, PsiphonRegions                                                                 []regionOpt
 	Interfaces                                                                              []string
+}
+
+var allRegionOptions = func() []regionOpt {
+	var opts []regionOpt
+	for code, label := range countryNames {
+		opts = append(opts, regionOpt{Code: code, Label: label + " (" + code + ")"})
+	}
+	sort.Slice(opts, func(i, j int) bool { return opts[i].Label < opts[j].Label })
+	return append([]regionOpt{{Label: "Any (no preference)"}}, opts...)
+}()
+
+func nativeOptions(codes []string, selected, engine string) []regionOpt {
+	opts := []regionOpt{allRegionOptions[0]}
+	for _, o := range allRegionOptions[1:] {
+		if slices.Contains(codes, o.Code) || (engine != warpEngine && selected == o.Code) {
+			opts = append(opts, o)
+		}
+	}
+	return opts
 }
 
 func locationFormFor(t Tunnel, editing bool) locationForm {
@@ -79,11 +99,8 @@ func locationFormFor(t Tunnel, editing bool) locationForm {
 		f.Region = "custom"
 		f.CustomRegion = t.Region
 	}
-	for code, label := range countryNames {
-		f.Regions = append(f.Regions, regionOpt{Code: code, Label: label + " (" + code + ")"})
-	}
-	sort.Slice(f.Regions, func(i, j int) bool { return f.Regions[i].Label < f.Regions[j].Label })
-	f.Regions = append([]regionOpt{{Label: "Any (no preference)"}}, f.Regions...)
+	f.Regions = allRegionOptions
+	f.PsiphonRegions = nativeOptions(nativeRegions.current(), t.Region, t.Engine)
 	switch t.ListenInterface {
 	case "":
 		f.InterfaceMode = "auto"
@@ -127,6 +144,7 @@ func submittedLocationForm(f locationForm, r *http.Request) locationForm {
 		}
 	}
 	f.Name, f.Region, f.CustomRegion = get("name"), get("region"), get("custom_region")
+	f.PsiphonRegions = nativeOptions(nativeRegions.current(), f.Region, f.Engine)
 	f.Access, f.InterfaceMode, f.InterfaceName = get("network_access"), get("interface_mode"), get("interface_name")
 	f.Allowed, f.Username = get("allowed_cidrs"), get("username")
 	f.Auth = get("require_auth") == "on"

@@ -52,9 +52,6 @@ func validName(name string) bool {
 	return namePattern.MatchString(name)
 }
 
-// Keep Telegram shortcuts compact.
-var telegramRegionCodes = []string{"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "EE", "FI", "FR", "GB", "IT", "LT", "NL", "NO", "PL", "RO", "RS", "SE", "ES", "IE", "IN", "ID", "JP", "SG", "CA", "US", "BR", "AU"}
-
 // portAvailable reports whether nothing on this machine is listening on the
 // TCP port right now. Other processes can hold unregistered ports.
 // A variable so tests can substitute it.

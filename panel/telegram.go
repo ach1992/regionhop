@@ -694,7 +694,7 @@ func (a *app) showDetail(c *tgCtx, name, note string) {
 func (a *app) showRegionPicker(c *tgCtx) {
 	type reg struct{ code, label string }
 	var regs []reg
-	for _, code := range telegramRegionCodes {
+	for _, code := range nativeRegions.current() {
 		regs = append(regs, reg{code, countryNames[code]})
 	}
 	sort.Slice(regs, func(i, j int) bool { return regs[i].label < regs[j].label })
@@ -798,7 +798,7 @@ func (a *app) doRestartAll(c *tgCtx) {
 }
 
 func tgRegions() string {
-	codes := append([]string(nil), telegramRegionCodes...)
+	codes := append([]string(nil), nativeRegions.current()...)
 	sort.Strings(codes)
 	parts := make([]string, len(codes))
 	for i, code := range codes {
