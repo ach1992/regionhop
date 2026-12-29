@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -144,4 +146,86 @@ func TestRelayRetirementUnblocksSlowReader(t *testing.T) {
 		t.Fatal("retirement blocked")
 	}
 	<-sent
+}
+
+// Exercise the kernel relay directly, with a final sparse write before EOF.
+// A busy optimization pool must transparently leave the buffered relay usable.
+func TestWarpBulkRelay(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprint(busy), func(t *testing.T) {
+			if busy {
+				for i := 0; i < cap(bulkPipes); i++ {
+					bulkPipes <- struct{}{}
+				}
+				defer func() {
+					for i := 0; i < cap(bulkPipes); i++ {
+						<-bulkPipes
+					}
+				}()
+			}
+			a, c := relayPair(t)
+			b, z := relayPair(t)
+			var count atomic.Uint64
+			finished := make(chan bool, 1)
+			go func() {
+				handled := spliceRelay(c, b, &count)
+				if !handled {
+					copyRelay(c, b, &count)
+				}
+				c.CloseWrite()
+				finished <- handled
+			}()
+			payload := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
+			go func() { z.Write(payload); z.Write([]byte("tail")) }()
+			if !bytes.Equal(readN(a, len(payload)), payload) || string(readN(a, 4)) != "tail" {
+				t.Fatal("corrupted or missing data")
+			}
+			until := time.Now().Add(time.Second)
+			for count.Load() != uint64(len(payload)+4) {
+				if time.Now().After(until) {
+					t.Fatal("incomplete progress", count.Load())
+				}
+				time.Sleep(time.Millisecond)
+			}
+			z.CloseWrite()
+			select {
+			case used := <-finished:
+				if busy && used {
+					t.Fatal("pipe budget exceeded")
+				}
+				t.Logf("kernel=%v bytes=%d", used, count.Load())
+			case <-time.After(2 * time.Second):
+				t.Fatal("relay did not finish")
+			}
+		})
+	}
+}
+func TestWarpBulkBlockedShutdown(t *testing.T) {
+	a, c := relayPair(t)
+	b, z := relayPair(t)
+	a.SetReadBuffer(4096)
+	c.SetWriteBuffer(4096)
+	var n atomic.Uint64
+	done := make(chan bool, 1)
+	go func() {
+		used := spliceRelay(c, b, &n)
+		if !used {
+			copyRelay(c, b, &n)
+		}
+		done <- used
+	}()
+	go func() { z.Write(make([]byte, 4<<20)) }()
+	if readN(a, 1) == nil {
+		t.Fatal("no relay progress")
+	}
+	c.Close()
+	b.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("blocked splice leaked")
+	}
+	if len(bulkPipes) != 0 {
+		t.Fatal("pipe slot leaked")
+	}
 }

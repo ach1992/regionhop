@@ -264,7 +264,10 @@ func (p *warpProcess) warpUDP(c, b *net.TCPConn, atyp byte) {
 			}
 		}
 	}()
-	<-done
+	select {
+	case <-done:
+	case <-p.done:
+	}
 }
 
 func socksAddress(r io.Reader, atyp byte) []byte {
@@ -332,7 +335,9 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 		defer upstream.CloseWrite()
 		// Drain the hijacked reader once before reading from the client socket.
 		if buffered, ok := input.(*bufio.Reader); ok {
-			if _, err := io.CopyN(upstream, buffered, int64(buffered.Buffered())); err != nil {
+			n, err := io.CopyN(upstream, buffered, int64(buffered.Buffered()))
+			p.sent.Add(uint64(n))
+			if err != nil {
 				return
 			}
 			input = client
@@ -365,6 +370,7 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 // Keep small buffers for idle sessions and grow only on sustained transfers.
 func copyRelay(dst *net.TCPConn, src io.Reader, counter *atomic.Uint64) {
 	buf := make([]byte, 4096)
+	tcp, _ := src.(*net.TCPConn)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
@@ -373,8 +379,15 @@ func copyRelay(dst *net.TCPConn, src io.Reader, counter *atomic.Uint64) {
 			if e != nil || written != n {
 				return
 			}
-			if n == len(buf) && len(buf) < 64<<10 {
-				buf = make([]byte, len(buf)*2)
+			if n == len(buf) {
+				if len(buf) < 64<<10 {
+					buf = make([]byte, len(buf)*2)
+				} else if tcp != nil && err == nil {
+					if spliceRelay(dst, tcp, counter) {
+						return
+					}
+					tcp = nil // No pipe or no kernel support. Keep relaying.
+				}
 			}
 		}
 		if err != nil {

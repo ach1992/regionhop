@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
 	"strings"
 	"sync"
 	"syscall"
@@ -166,11 +166,43 @@ func (o warpOptions) ensureIdentity(ctx context.Context, repair bool) error {
 	return writePrivateFile(o.identity, b)
 }
 
+func readWarpIdentity(name string) ([]byte, error) {
+	info, err := os.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() == 0 {
+		return nil, errors.New("missing or insecure WARP identity")
+	}
+	b, err := os.ReadFile(name)
+	if err != nil || len(b) == 0 {
+		return nil, errors.New("cannot read WARP identity")
+	}
+	return b, nil
+}
+
+// Never publish a private candidate identity before the handoff, country
+// and original-route checks have all passed. Refuse conflicting local edits.
+func (p *warpProcess) commitIdentity(path string) error {
+	current, err := readWarpIdentity(path)
+	if err != nil {
+		return err
+	}
+	if sha256.Sum256(current) != p.identityBase {
+		return errors.New("WARP identity changed during handoff")
+	}
+	next, err := readWarpIdentity(filepath.Join(p.cleanup, "masque.toml"))
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(current, next) {
+		return nil
+	}
+	return writePrivateFile(path, next)
+}
+
 // A fallback already occupying the Psiphon data store can also carry
 // the next handshake. Never stop it before a verified WARP replacement.
-func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (*warpProcess, warpState, error) {
-	if err := o.ensureIdentity(ctx, repair); err != nil {
-		return nil, warpState{}, err
+func (o warpOptions) startCandidate(ctx context.Context, old *warpProcess, repair bool) (*warpProcess, string, error) {
+	if err := o.ensureIdentity(ctx, false); err != nil {
+		return nil, "", err
 	}
 	var warning string
 	acquire := func(ctx context.Context) (string, func(), error) {
@@ -191,23 +223,52 @@ func (o warpOptions) start(ctx context.Context, old *warpProcess, repair bool) (
 		}
 		return "socks5://" + p.addr, p.stop, nil
 	}
-	p, e := o.candidate(ctx, acquire)
+	p, e := o.candidate(ctx, acquire, repair && (old == nil || old.fallback))
 	if e != nil {
 		if errors.Is(e, errBootstrap) {
-			return nil, warpState{}, e
+			return nil, "", e
 		}
 		if errors.Is(e, context.DeadlineExceeded) {
-			return nil, warpState{}, errors.New("WARP handoff timed out; check bootstrap and direct UDP connectivity")
+			return nil, "", errors.New("WARP handoff timed out; check bootstrap and direct UDP connectivity")
 		}
-		return nil, warpState{}, e
+		return nil, "", e
 	}
-	s := verifyHandoff(ctx, p.addr, o.location.Region)
-	if !s.verified || !p.ownsListener() {
-		p.stop()
-		return nil, s, errors.New("WARP verification failed after handoff")
+	return p, warning, nil
+}
+
+// A withdrawn route cannot veto recovery. For a live route, recheck the
+// original reason after bootstrap and verify the new exit last. A nil result
+// without an error means the handoff is no longer justified.
+func (o warpOptions) prepare(ctx context.Context, old *warpProcess, probe *warpProbe, current warpState, repair bool) (*warpProcess, warpState, error) {
+	candidate, warning, err := o.startCandidate(ctx, old, repair)
+	if err != nil {
+		return nil, warpState{}, err
 	}
-	s.bootstrapWarning = warning
-	return p, s, nil
+	accepted := false
+	defer func() {
+		if !accepted {
+			candidate.stop()
+		}
+	}()
+	if old != nil && !old.fallback && old.ownsListener() && !probe.stillNeedsReplacement(ctx, current) {
+		return nil, warpState{}, nil
+	}
+	next := verifyHandoff(ctx, candidate.addr, o.location.Region)
+	next.bootstrapWarning = warning
+	if ctx.Err() != nil || !next.verified || !candidate.ownsListener() {
+		return nil, warpState{}, errors.New("WARP verification failed after handoff")
+	}
+	if !promote(old, current, next, o.location.Region) {
+		return nil, warpState{}, errors.New("replacement did not match requested country")
+	}
+	if current.partial && old.ownsListener() && old.opened.Load() != probe.last.opened {
+		return nil, warpState{}, nil
+	}
+	if err := candidate.commitIdentity(o.identity); err != nil {
+		return nil, warpState{}, err
+	}
+	accepted = true
+	return candidate, next, nil
 }
 
 func (o warpOptions) fallback(ctx context.Context) (*warpProcess, warpState, error) {
@@ -247,6 +308,40 @@ func (p *warpProcess) waitSessions(ctx context.Context) {
 	}
 }
 
+// Geography backoff must never delay recovery of new connections, or
+// vice versa. Fallback and country correction are mutually exclusive.
+type warpRetries struct {
+	correction, partial time.Time
+	failures            int
+}
+
+func (r *warpRetries) failed(now time.Time, interval time.Duration, partial, fallback bool) {
+	if partial {
+		r.partial = now.Add(interval)
+		return
+	}
+	if !fallback {
+		r.failures++
+		interval = correctionDelay(interval, r.failures)
+	}
+	r.correction = now.Add(interval)
+}
+
+func (r *warpRetries) delay(interval time.Duration, geo, now time.Time) time.Duration {
+	return nextWarpDelay(interval, now, geo, r.correction, r.partial)
+}
+
+func (r *warpRetries) due(now time.Time) (recheckCountry bool) {
+	if !now.Before(r.partial) {
+		r.partial = time.Time{}
+	}
+	if !r.correction.IsZero() && !now.Before(r.correction) {
+		r.correction = time.Time{}
+		return r.failures > 0
+	}
+	return false
+}
+
 func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	defer func() {
 		if p := f.switchWorker(nil); p != nil {
@@ -258,8 +353,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 	geoInterval := time.Duration(cfg.RegionSeconds) * time.Second
 	retryInterval := time.Duration(cfg.RetrySeconds) * time.Second
 	health := warpHealth{confirmations: cfg.Confirmations}
-	var nextGeo, retry time.Time
-	var correctionFailures int
+	var nextGeo time.Time
+	var retries warpRetries
 	var delay, backoff time.Duration
 	var probe *warpProbe
 	closeProbe := func() {
@@ -319,13 +414,13 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		save()
 		retire(p, drain)
 		p = nil
-		retry = time.Time{}
+		retries = warpRetries{}
 		health = warpHealth{confirmations: cfg.Confirmations}
 	}
 	var woke bool
 	for ctx.Err() == nil {
-		if p != nil {
-			delay = nextWarpDelay(delay, nextGeo, retry, time.Now())
+		if p != nil && health.misses == 0 {
+			delay = retries.delay(delay, nextGeo, time.Now())
 		}
 		var done <-chan struct{}
 		if p != nil {
@@ -359,13 +454,17 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		delay = interval
 		var state warpState
 		if p != nil {
-			geo := !time.Now().Before(nextGeo)
+			now := time.Now()
+			if health.misses == 0 && retries.due(now) {
+				nextGeo = now
+			}
+			geo := health.misses == 0 && !now.Before(nextGeo)
 			if !p.ownsListener() {
 				withdraw("listener lost", false)
 				delay = 0
 				continue
 			}
-			state = probe.check(ctx, p.done, geo && health.misses == 0, health.misses > 0)
+			state = probe.check(ctx, p.done, geo, health.misses > 0)
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -384,13 +483,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				continue
 			}
 			if state.up {
+				retries.partial = time.Time{}
 				d.Checked = time.Now().Unix()
-				if geo && health.misses == 0 {
+				if geo {
 					nextGeo = time.Now().Add(geoInterval)
 					p.resetDNS(state)
 					d.CountryUncertain = state.uncertain
-					if state.country != "" && state.country == f.location.Region {
-						correctionFailures = 0
+					if !p.fallback && state.country != "" && state.country == f.location.Region {
+						retries.failures = 0
+						retries.correction = time.Time{}
 					}
 					d.Region = state.country
 					d.IP = state.ip
@@ -404,11 +505,8 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			if state.forwarding {
 				// Leave last verified time, identity and routing unchanged.
 				probe.nextFresh = time.Time{}
-				if !needs || time.Now().Before(retry) {
+				if !needs || time.Now().Before(retries.partial) {
 					ticket.close()
-					if !retry.After(time.Now()) {
-						retry = time.Time{}
-					}
 					continue
 				}
 			} else if !state.up {
@@ -433,12 +531,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				save()
 				if !needs {
 					ticket.close()
-					if correctionFailures == 0 || !time.Now().Before(retry) {
-						retry = time.Time{}
-					}
 					continue
 				}
-				if time.Now().Before(retry) {
+				if time.Now().Before(retries.correction) {
 					continue
 				}
 			}
@@ -454,7 +549,6 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 				ready, err = ticket.try(cfg.Group, p == nil, policy)
 			}
 			if !ready {
-				retry = time.Time{}
 				if err != nil {
 					ticket.close()
 					d.Error = err.Error()
@@ -480,11 +574,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			}
 		}
 		attempt, cancel := context.WithTimeout(ctx, 85*time.Second)
-		primary, finish := context.WithTimeout(attempt, 64*time.Second)
-		candidate, next, e := o.start(primary, p, repair && !state.partial)
+		primary := attempt
+		finish := func() {}
+		if p == nil || p.fallback {
+			primary, finish = context.WithTimeout(attempt, 64*time.Second)
+		}
+		candidate, next, e := o.prepare(primary, p, probe, state, repair)
 		finish()
 		ticket.close()
-		repair = e != nil && !state.partial && !errors.Is(e, errBootstrap)
+		repair = e != nil && (p == nil || p.fallback) && !errors.Is(e, errBootstrap)
 
 		if ctx.Err() != nil {
 			cancel()
@@ -493,21 +591,15 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 			}
 			return nil
 		}
-		if e == nil && !promote(p, state, next, f.location.Region) {
-			candidate.stop()
-			candidate = nil
-			e = errors.New("replacement did not match requested country")
-		}
-		if candidate != nil && state.partial {
-			// Keep admitting connections during setup. Never hand off to a
-			// stale candidate or switch after the original route recovered.
-			if (p.ownsListener() && probe.recovered(attempt)) || attempt.Err() != nil || !candidate.ownsListener() {
-				candidate.stop()
-				cancel()
-				probe.setupFailed = false
-				delay = 0
-				continue
+		if e == nil && candidate == nil {
+			cancel()
+			probe.setupFailed = false
+			if !state.partial {
+				health.drift = 0
+				nextGeo = time.Time{}
 			}
+			delay = 0
+			continue
 		}
 		if e != nil {
 			if !state.partial {
@@ -536,12 +628,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 					delay = backoff
 				}
 			} else {
-				wait := retryInterval
-				if !p.fallback {
-					correctionFailures++
-					wait = correctionDelay(retryInterval, correctionFailures)
-				}
-				retry = time.Now().Add(wait)
+				retries.failed(time.Now(), retryInterval, state.partial, p.fallback)
 			}
 			save()
 			continue
@@ -549,7 +636,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		closeProbe()
 		probe = newWarpProbe(candidate.addr)
 		probe.worker = candidate
-		correctionFailures = 0
+		retries = warpRetries{}
 		if !candidate.fallback {
 			probe.target = f.location.Region
 		}
@@ -558,10 +645,9 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		p = candidate
 		now := time.Now()
 		d.activated(next, now)
-		retry = time.Time{}
 		if candidate.fallback {
 			d.State = "fallback"
-			retry = now.Add(retryInterval)
+			retries.correction = now.Add(retryInterval)
 		}
 		if next.country != "" {
 			warpNotice("ConnectedServerRegion", "serverRegion", next.country)
@@ -628,8 +714,8 @@ func waitEngineExit(t Tunnel) error {
 	return errors.New("timed out confirming connectivity after engine change")
 }
 
-func nextWarpDelay(health time.Duration, geo, retry, now time.Time) time.Duration {
-	for _, deadline := range []time.Time{geo, retry} {
+func nextWarpDelay(health time.Duration, now time.Time, deadlines ...time.Time) time.Duration {
+	for _, deadline := range deadlines {
 		if !deadline.IsZero() {
 			health = min(health, max(time.Duration(0), deadline.Sub(now)))
 		}

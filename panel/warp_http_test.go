@@ -138,6 +138,9 @@ func TestWarpHTTPWire(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	if p.opened.Load() != 2 {
+		t.Fatal("expected one successful setup per request")
+	}
 	f.switchWorker(nil)
 	drained := make(chan struct{})
 	go func() { p.waitSessions(ctx); close(drained) }()

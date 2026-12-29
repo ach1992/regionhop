@@ -170,10 +170,12 @@ Open the panel URL printed at the end of setup, sign in, and:
    until** a location comes back good: its real delay is under a limit you
    set, its exit IP differs from before the restart, and/or Gemini is not
    blocked on the new IP. After each restart the panel waits for the location
-   to reconnect and runs the ticked checks; if one fails it restarts that
-   location again, up to a "give up after N tries" limit (default 5, so a
-   check that can never pass can't loop forever), then moves on to the next
-   location. Outcomes are logged (`psictl panel-logs`).
+   to reconnect. It tries a second destination if the first TCP check
+   fails. If the same WARP process is still queued or starting at the
+   deadline, the panel preserves that attempt and moves on. Otherwise,
+   a failed reconnect or selected check can trigger another restart up
+   to the configured limit (default 5). The latency test keeps its usual
+   target. Outcomes are logged (`psictl panel-logs`).
 
 ## Throughput diagnostics and Smart Optimization
 

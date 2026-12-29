@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +33,7 @@ type warpProcess struct {
 	cmd                      *exec.Cmd
 	done                     chan struct{}
 	cleanup                  string
+	identityBase             [sha256.Size]byte
 	fallback                 bool
 	listenerPath, listenerID string
 }
@@ -217,21 +218,10 @@ func (o warpOptions) helper(ctx context.Context) (*warpProcess, error) {
 	}
 }
 
-func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (*warpProcess, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	identity, err := os.Lstat(o.identity)
-	if err != nil || !identity.Mode().IsRegular() || identity.Mode().Perm()&0077 != 0 || identity.Size() == 0 {
-		return nil, errors.New("missing or insecure WARP identity")
-	}
-	args := []string{}
-	if o.location.usesBootstrap() {
-		via, release, err := acquire(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		args = append(args, "--handshake-via", via)
+func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider, repair bool) (*warpProcess, error) {
+	data, err := readWarpIdentity(o.identity)
+	if err != nil {
+		return nil, err
 	}
 	dir, err := os.MkdirTemp("", ".handoff-*")
 	if err != nil {
@@ -244,12 +234,26 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 		}
 	}()
 	key := filepath.Join(dir, "masque.toml")
-	data, err := os.ReadFile(o.identity)
-	if err != nil {
-		return nil, err
-	}
 	if err = os.WriteFile(key, data, 0600); err != nil {
 		return nil, err
+	}
+	if repair {
+		staged := o
+		staged.identity = key
+		if err := staged.ensureIdentity(ctx, true); err != nil {
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	args := []string{}
+	if o.location.usesBootstrap() {
+		via, release, err := acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		args = append(args, "--handshake-via", via)
 	}
 	addr, err := loopAddress()
 	if err != nil {
@@ -270,12 +274,7 @@ func (o warpOptions) candidate(ctx context.Context, acquire bootstrapProvider) (
 		case <-time.After(350 * time.Millisecond):
 			if state := verifyHandoff(ctx, p.addr, ""); state.verified {
 				if p.pinListener(ctx) {
-					if refreshed, e := os.ReadFile(key); e == nil && len(refreshed) > 0 && !bytes.Equal(refreshed, data) {
-						if e = writePrivateFile(o.identity, refreshed); e != nil {
-							p.stop()
-							return nil, e
-						}
-					}
+					p.identityBase = sha256.Sum256(data)
 					owned = false
 					p.cleanup = dir
 					return p, nil
@@ -305,7 +304,7 @@ func observe(ctx context.Context, addr string, geo bool) warpState {
 		}
 	}
 	client.Timeout = 1500 * time.Millisecond
-	for _, host := range []string{"example.com", "www.cloudflare.com"} {
+	for _, host := range []string{probeTargetHost, alternateProbeHost} {
 		req, _ := http.NewRequestWithContext(ctx, "HEAD", "https://"+host+"/", nil)
 		if res, err := client.Do(req); err == nil {
 			res.Body.Close()
@@ -384,6 +383,9 @@ func (h *warpHealth) update(s warpState, target string, geo bool) bool {
 		h.misses++
 		return h.misses >= 2
 	}
+	// A successful confirmation only verified reachability, even when
+	// a geography deadline elapsed while the first round was pending.
+	geo = geo && h.misses == 0
 	h.misses = 0
 	if geo {
 		if target == "" || s.country == "" || s.country == target {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -44,13 +45,14 @@ func validateGates(s autoRestartSettings) error {
 // gateDeps is everything restartUntilGood needs from the outside world, so
 // the retry logic can be tested without a tunnel.
 type gateDeps struct {
-	fixedRegion func() bool
-	restart     func() bool        // false: the location was stopped or removed
-	connected   func() bool        // waits until the location carries traffic again
-	latency     func() probeResult // real-delay probe, best of two
-	exitIP      func() string
-	gemini      func() geminiResult
-	valid       func() bool
+	fixedRegion  func() bool
+	pendingSetup func() bool
+	restart      func() bool        // false: the location was stopped or removed
+	connected    func() bool        // waits until the location carries traffic again
+	latency      func() probeResult // real-delay probe, best of two
+	exitIP       func() string
+	gemini       func() geminiResult
+	valid        func() bool
 }
 
 // restartUntilGood restarts one location and, when gates are configured,
@@ -70,6 +72,9 @@ func restartUntilGood(s autoRestartSettings, d gateDeps) (restarts int, verdict 
 			return restarts, ""
 		}
 		if !d.connected() {
+			if d.pendingSetup != nil && d.pendingSetup() {
+				return restarts, "WARP setup still pending, keeping its queue position"
+			}
 			verdict = "did not reconnect in time"
 			continue
 		}
@@ -116,6 +121,9 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (ok bool, why 
 	}
 	if s.Gemini {
 		if g := d.gemini(); !g.OK {
+			if !g.Reached && g.Kind == "" {
+				return false, "Gemini diagnostic failed: " + g.Reason, false
+			}
 			if g.Kind == "geo" && d.fixedRegion != nil && d.fixedRegion() {
 				return false, "this region does not offer Gemini (" + g.Reason + "): choose another region, restarting won't help", true
 			}
@@ -127,6 +135,14 @@ func checkGates(s autoRestartSettings, before string, d gateDeps) (ok bool, why 
 
 func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSettings) gateDeps {
 	return gateDeps{
+		pendingSetup: func() bool {
+			g := endpoint.guard
+			if g == nil || !g.expected.warp || !g.valid() {
+				return false
+			}
+			d := warpDetails(name)
+			return d.PID == g.expected.runtime.PID && (d.State == "queued" || d.State == "starting")
+		},
 		fixedRegion: func() bool {
 			a.mu.Lock()
 			registry := a.locations().registry
@@ -159,15 +175,22 @@ func (a *app) realGateDeps(name string, endpoint proxyEndpoint, s autoRestartSet
 
 // waitSocksUp polls until a connection through the location's proxy works.
 func waitSocksUp(endpoint proxyEndpoint, max time.Duration) bool {
-	deadline := time.Now().Add(max)
-	for time.Now().Before(deadline) {
-		if endpoint.guard != nil && !endpoint.guard.valid() {
+	ctx, cancel := context.WithTimeout(context.Background(), max)
+	defer cancel()
+	for ctx.Err() == nil {
+		for _, host := range []string{probeTargetHost, alternateProbeHost} {
+			if ctx.Err() != nil || (endpoint.guard != nil && !endpoint.guard.valid()) {
+				return false
+			}
+			if probeTCPTo(ctx, endpoint, host).OK {
+				return ctx.Err() == nil
+			}
+		}
+		select {
+		case <-ctx.Done():
 			return false
+		case <-time.After(3 * time.Second):
 		}
-		if probeTCP(endpoint).OK {
-			return true
-		}
-		time.Sleep(3 * time.Second)
 	}
 	return false
 }

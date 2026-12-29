@@ -74,8 +74,15 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		}
 	}()
 	if !confirm {
-		// Ignore all downstream bytes reported before this attempt.
-		p.last.received = p.sample().received
+		// Only count downstream progress during the current probe. Carry
+		// setup failures between polls once, unless a setup also succeeded.
+		now := p.sample()
+		if now.opened != p.last.opened {
+			p.setupFailed = false
+			p.last = now
+		} else {
+			p.last.received = now.received
+		}
 	}
 	// Periodically exercise new connections even when a pooled socket works.
 	if !confirm && !time.Now().Before(p.nextFresh) {
@@ -83,11 +90,11 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 		p.nextFresh = time.Now().Add(30 * time.Second)
 	}
 	var s warpState
-	if geo {
+	if geo && !confirm {
 		s = checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
 		if s.off || s.verified {
-			p.last = p.sample()
 			p.setupFailed = false
+			p.last = p.sample()
 			return s
 		}
 	}
@@ -110,8 +117,8 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 	}
 	s.up = ok && ctx.Err() == nil
 	if s.up {
-		p.last = p.sample()
 		p.setupFailed = false
+		p.last = p.sample()
 	} else if confirm && ctx.Err() == nil && p.worker != nil && !p.worker.fallback {
 		s.forwarding, s.partial = p.traffic()
 		if s.partial {
@@ -166,7 +173,7 @@ func probeReachability(parent context.Context, client *http.Client, budget, hedg
 	case <-timer.C:
 	}
 	wg.Add(1)
-	go request("www.cloudflare.com")
+	go request(alternateProbeHost)
 	for ; remaining > 0; remaining-- {
 		select {
 		case <-ctx.Done():
@@ -210,7 +217,7 @@ func startProbeRound(parent context.Context, client *http.Client, limit, hedge t
 func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget time.Duration) bool {
 	p.clearPending()
 	start := time.Now()
-	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget+warpLoadGrace, budget/2, "example.com")
+	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget+warpLoadGrace, budget/2, probeTargetHost)
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
@@ -285,4 +292,15 @@ func (p *warpProbe) recovered(ctx context.Context) bool {
 		return true
 	}
 	return p.confirm(ctx, warpConfirmBudget) || w.opened.Load() != p.last.opened
+}
+
+// A country correction requires fresh positive evidence. Losing a country
+// lookup while the original engine is working is not permission to switch.
+func (p *warpProbe) stillNeedsReplacement(ctx context.Context, current warpState) bool {
+	if current.partial {
+		return !p.recovered(ctx)
+	}
+	p.client.CloseIdleConnections()
+	original := checkCountry(ctx, p.client, p.target, exitState(ctx, p.client))
+	return original.off || (original.verified && original.country != "" && original.country != p.target)
 }

@@ -71,7 +71,7 @@ func TestWarpConfig(t *testing.T) {
 	if _, err = o.candidate(context.Background(), func(context.Context) (string, func(), error) {
 		t.Fatal("bootstrap without identity")
 		return "", nil, nil
-	}); err == nil {
+	}, false); err == nil {
 		t.Fatal("missing identity")
 	}
 }
