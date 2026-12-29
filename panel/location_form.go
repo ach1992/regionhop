@@ -23,12 +23,13 @@ func warpInputs(s WarpSettings) []warpInput {
 }
 
 type locationForm struct {
-	Method, Group string
-	Groups        connectionGroups
-	HasConfig     bool
-	Engine        string
-	WarpInputs    []warpInput
-	Fallback      bool
+	Method, Group   string
+	Groups          connectionGroups
+	HasConfig       bool
+	BootstrapConfig string
+	Engine          string
+	WarpInputs      []warpInput
+	Fallback        bool
 
 	Smart                                                                                   quality.Settings
 	Editing                                                                                 bool
@@ -347,8 +348,12 @@ func parseLocationForm(w http.ResponseWriter, r *http.Request, id string) (Tunne
 
 func (a *app) renderLocationForm(w http.ResponseWriter, r *http.Request, t Tunnel, editing bool, code int, message string) {
 	f := locationFormFor(t, editing)
+	if editing && r.Method == http.MethodGet && f.Engine == warpEngine && f.FullCatalog() {
+		f.BootstrapConfig = t.warpSettings().Config
+	}
 	if r.Method == http.MethodPost && code >= 400 {
 		f = submittedLocationForm(f, r)
+		f.HasConfig = f.HasConfig && f.Method == t.warpSettings().Method
 	}
 	w.WriteHeader(code)
 	tmpl.ExecuteTemplate(w, "location.html", withLang(r, map[string]any{"Form": f, "Error": message}))
