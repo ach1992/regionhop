@@ -123,7 +123,7 @@ Choose **Psiphon** (default) or **WARP** in Add/Edit. For WARP setup choose Psip
 
 A country mismatch on a custom bootstrap now displays a warning and setup continues. If Cloudflare reports a different WARP country than requested, two additional services check the same exit IP. Inconclusive results keep the working connection. Failed country corrections back off to hourly retries by default. See [country checks and worker updates](docs/WARP.md#applying-worker-updates) before upgrading running locations.
 
-WARP periodically checks new connections even when existing ones work. Each verified exit has its own DNS cache. If a cached IP is slow to connect, the same exit also tries the hostname after three seconds. Only the first successful connection carries client data. For hostname connections to `cp.cloudflare.com`, it tries IPv6 inside the same WARP exit first. A client that sends an IP directly keeps that address. See [probe and cache behavior](docs/WARP.md#reachability-and-dns).
+WARP periodically checks new connections even when existing ones work. During bulk transfers, slow checks can wait up to ten extra seconds once for an HTTPS response. Traffic alone never marks an exit healthy. If HTTPS checks fail while customer data is still arriving, WARP keeps serving on the same engine. Repeated failures to open new connections trigger a separate check before switching. Existing sessions can finish on the old engine. Each verified exit has its own DNS cache. If a cached IP is slow to connect, the same exit also tries the hostname after three seconds. Only the first successful connection carries client data. For hostname connections to `cp.cloudflare.com`, it tries IPv6 inside the same WARP exit first. A client that sends an IP directly keeps that address. See [probe and cache behavior](docs/WARP.md#reachability-and-dns).
 
 Psiphon requires a config (`PropagationChannelId`, `SponsorId`, and usually
 `RemoteServerListUrl`/signature public keys) issued to you by
@@ -170,10 +170,12 @@ Open the panel URL printed at the end of setup, sign in, and:
    until** a location comes back good: its real delay is under a limit you
    set, its exit IP differs from before the restart, and/or Gemini is not
    blocked on the new IP. After each restart the panel waits for the location
-   to reconnect and runs the ticked checks; if one fails it restarts that
-   location again, up to a "give up after N tries" limit (default 5, so a
-   check that can never pass can't loop forever), then moves on to the next
-   location. Outcomes are logged (`psictl panel-logs`).
+   to reconnect. It tries a second destination if the first TCP check
+   fails. If the same WARP process is still queued or starting at the
+   deadline, the panel preserves that attempt and moves on. Otherwise,
+   a failed reconnect or selected check can trigger another restart up
+   to the configured limit (default 5). The latency test keeps its usual
+   target. Outcomes are logged (`psictl panel-logs`).
 
 ## Throughput diagnostics and Smart Optimization
 

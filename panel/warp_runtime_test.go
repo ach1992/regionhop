@@ -90,7 +90,7 @@ func TestWarpIdentityTransaction(t *testing.T) {
 }
 func TestWarpIntervals(t *testing.T) {
 	now := time.Now()
-	if nextWarpDelay(600*time.Second, now.Add(time.Minute), now.Add(5*time.Second), now) != 5*time.Second || nextWarpDelay(time.Hour, now.Add(time.Second), time.Time{}, now) != time.Second {
+	if nextWarpDelay(600*time.Second, now, now.Add(time.Minute), now.Add(5*time.Second)) != 5*time.Second || nextWarpDelay(time.Hour, now, now.Add(time.Second), time.Time{}) != time.Second {
 		t.Fatal("deadline starvation")
 	}
 	h := warpHealth{confirmations: 1}

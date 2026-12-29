@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,7 +99,38 @@ func (f *warpFront) serveHTTP(ctx context.Context, l net.Listener) error {
 }
 
 func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Conn, error) {
-	return f.dialWorker(ctx, f.active.Load(), address)
+	p := f.acquire()
+	if p == nil {
+		return nil, errors.New("tunnel unavailable")
+	}
+	c, err := f.dialWorker(ctx, p, address)
+	if err != nil {
+		f.release(p)
+		return nil, err
+	}
+	return &warpHTTPConn{c, p, sync.OnceFunc(func() { f.release(p) })}, nil
+}
+
+type warpHTTPConn struct {
+	net.Conn
+	worker  *warpProcess
+	release func()
+}
+
+func (c *warpHTTPConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (c *warpHTTPConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.worker.received.Add(uint64(n))
+	return n, err
+}
+func (c *warpHTTPConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.worker.sent.Add(uint64(n))
+	return n, err
 }
 
 func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address string) (net.Conn, error) {
@@ -113,6 +145,7 @@ func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address stri
 	b, err := p.connectLocal(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
+			p.failed.Add(1)
 			select {
 			case f.stalled <- p:
 			default:
@@ -143,7 +176,10 @@ func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address stri
 }
 
 func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
-	p := f.active.Load()
+	p := f.acquire()
+	if p != nil {
+		defer f.release(p)
+	}
 	upstream, err := f.dialWorker(r.Context(), p, r.URL.Host)
 	if err != nil {
 		http.Error(w, "Tunnel unavailable", http.StatusBadGateway)
@@ -164,5 +200,5 @@ func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn), p.done)
+	p.relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn))
 }

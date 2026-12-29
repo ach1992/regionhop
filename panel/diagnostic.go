@@ -145,6 +145,7 @@ func dialOwnedService(ctx context.Context, unit string, expected serviceRuntime,
 type diagnosticSnapshot struct {
 	spec       [32]byte
 	runtime    serviceRuntime
+	warp       bool
 	tunnelOnly bool
 	budget     quality.Budget
 	leaseDir   string
@@ -221,7 +222,7 @@ func (a *app) diagnosticSnapshotLocked(name string) (proxyEndpoint, diagnosticSn
 	if filepath.Clean(cfg.DataRootDirectory) == filepath.Join(m.data, name) {
 		leaseDir = filepath.Join(m.data, name)
 	}
-	return e, diagnosticSnapshot{spec: digest, runtime: state, budget: budget, leaseDir: leaseDir, tunnelOnly: !cfg.SplitTunnelOwnRegion && len(cfg.SplitTunnelRegions) == 0 && !cfg.EnableLightProxyFallback && !cfg.EnableLightProxy && !cfg.DisableTunnels}, nil
+	return e, diagnosticSnapshot{warp: t.Engine == warpEngine, spec: digest, runtime: state, budget: budget, leaseDir: leaseDir, tunnelOnly: !cfg.SplitTunnelOwnRegion && len(cfg.SplitTunnelRegions) == 0 && !cfg.EnableLightProxyFallback && !cfg.EnableLightProxy && !cfg.DisableTunnels}, nil
 }
 func (a *app) diagnosticEndpoint(name string) (proxyEndpoint, error) {
 	a.mu.Lock()

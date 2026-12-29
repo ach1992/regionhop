@@ -82,7 +82,7 @@ func TestWarpHTTPWire(t *testing.T) {
 	request("GET https://test.invalid/", auth, 400, "")
 	request("GET http://test.invalid/", auth, 502, "")
 	request("CONNECT test.invalid:443", auth, 502, "")
-	f.active.Store(p)
+	f.switchWorker(p)
 	served := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
@@ -137,6 +137,17 @@ func TestWarpHTTPWire(t *testing.T) {
 		if e := <-served; e != nil {
 			t.Fatal(e)
 		}
+	}
+	if p.opened.Load() != 2 {
+		t.Fatal("expected one successful setup per request")
+	}
+	f.switchWorker(nil)
+	drained := make(chan struct{})
+	go func() { p.waitSessions(ctx); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP session leaked")
 	}
 	cancel()
 	select {

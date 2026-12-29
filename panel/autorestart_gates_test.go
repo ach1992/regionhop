@@ -1,8 +1,10 @@
 package main
 
 import (
+	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fake simulates a location whose results are scripted per restart.
@@ -238,6 +240,55 @@ func TestGeminiGeoStopsTheLoop(t *testing.T) {
 	d.fixedRegion = func() bool { return true }
 	d.valid = func() bool { return false }
 	if _, why := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 3}, d); why != "location changed during diagnostics" {
+		t.Fatal(why)
+	}
+}
+
+func TestPendingWarpDoesNotLoseQueuePosition(t *testing.T) {
+	f := &fake{neverUp: true}
+	d := f.deps()
+	d.pendingSetup = func() bool { return true }
+	n, reason := restartUntilGood(autoRestartSettings{Gemini: true, MaxTries: 5}, d)
+	if n != 1 || !strings.Contains(reason, "pending") {
+		t.Fatal(n, reason)
+	}
+}
+func TestReconnectDeadlineAndAlternate(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for i := 0; i < 2; i++ {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			c.SetDeadline(time.Now().Add(time.Second))
+			readN(c, 3)
+			c.Write([]byte{5, 0})
+			h := readN(c, 4)
+			if h != nil && h[3] == 3 && string(socksField(c)) == alternateProbeHost {
+				readN(c, 2)
+				c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+			}
+			c.Close()
+		}
+	}()
+	endpoint := proxyEndpoint{Address: listener.Addr().String()}
+	if !waitSocksUp(endpoint, time.Second) {
+		t.Fatal("healthy proxy lost on primary target failure")
+	}
+	start := time.Now()
+	if waitSocksUp(endpoint, 100*time.Millisecond) || time.Since(start) > time.Second {
+		t.Fatal("stalled SOCKS handshake outlived reconnect deadline")
+	}
+}
+func TestUnreachableGeminiGate(t *testing.T) {
+	d := gateDeps{gemini: func() geminiResult { return geminiResult{Reason: "timeout"} }}
+	ok, why, _ := checkGates(autoRestartSettings{Gemini: true}, "", d)
+	if ok || strings.Contains(why, "blocked") || !strings.Contains(why, "timeout") {
 		t.Fatal(why)
 	}
 }

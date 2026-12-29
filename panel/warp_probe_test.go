@@ -28,7 +28,7 @@ func TestProbeAlternateAndCancellation(t *testing.T) {
 		}
 		return probeOK(), nil
 	})}
-	if !probeReachability(context.Background(), client, time.Second, 10*time.Millisecond) {
+	if !probeReachability(context.Background(), client, time.Second, 10*time.Millisecond, "example.com") {
 		t.Fatal("alternate was starved")
 	}
 	select {
@@ -66,7 +66,7 @@ func TestProbeExitAndTimeout(t *testing.T) {
 	if p.check(context.Background(), done, true, false).up || time.Since(start) > time.Second {
 		t.Fatal("worker exit blocked")
 	}
-	if probeReachability(context.Background(), client, 100*time.Millisecond, 30*time.Millisecond) || time.Since(start) > time.Second {
+	if probeReachability(context.Background(), client, 100*time.Millisecond, 30*time.Millisecond, "example.com") || time.Since(start) > time.Second {
 		t.Fatal("deadline not shared")
 	}
 }

@@ -260,7 +260,25 @@ func answerAddress(query, ans dns.Message) (netip.Addr, time.Duration) {
 }
 
 // Only retry before any application bytes or reply have been forwarded.
-func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte) (*net.TCPConn, []byte, error) {
+func (p *warpProcess) requestTCP(ctx context.Context, b *net.TCPConn, req []byte) (conn *net.TCPConn, response []byte, err error) {
+	// Count the final client outcome, never a losing cached-IP attempt.
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil && len(response) > 1 {
+			switch response[1] {
+			case 0:
+				p.opened.Add(1)
+				return
+			case 2, 5, 7, 8:
+				// Destination policy, connection refused or unsupported request.
+				// Propagate the original reply without blaming the whole route.
+				return
+			}
+		}
+		p.failed.Add(1)
+	}()
 	var name string
 	c := p.dns.Load()
 	if c != nil && req[3] == 3 {

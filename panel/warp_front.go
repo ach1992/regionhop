@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -16,8 +18,42 @@ import (
 // SOCKS on loopback only. Never forward the caller's credentials to it.
 type warpFront struct {
 	location Tunnel
-	active   atomic.Pointer[warpProcess]
+	mu       sync.Mutex
+	active   *warpProcess
 	stalled  chan *warpProcess
+}
+
+// Select and pin in one critical section. Once switched out, an engine
+// cannot gain new sessions. Never hold the lock during network operations.
+func (f *warpFront) acquire() *warpProcess {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.active != nil {
+		f.active.sessions++
+	}
+	return f.active
+}
+
+func (f *warpFront) release(p *warpProcess) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p.sessions--
+	if p.sessions == 0 && p.drained != nil {
+		close(p.drained)
+	}
+}
+
+// The manager is the only writer. Callers may wait for old sessions
+// independently of replacement startup.
+func (f *warpFront) switchWorker(next *warpProcess) *warpProcess {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	old := f.active
+	f.active = next
+	if old != nil && old.sessions > 0 {
+		old.drained = make(chan struct{})
+	}
+	return old
 }
 
 func (f *warpFront) allowed(remote, local netip.Addr) bool {
@@ -93,12 +129,14 @@ func (f *warpFront) handle(c *net.TCPConn) {
 	if !f.authenticate(c) {
 		return
 	}
-	p := f.active.Load()
+	p := f.acquire()
 	if p == nil {
 		return
 	}
+	defer f.release(p)
 	b, err := p.connectLocal(context.Background())
 	if err != nil {
+		p.failed.Add(1)
 		// Coalesce concurrent failures. A stale generation cannot trigger a restart.
 		select {
 		case f.stalled <- p:
@@ -132,9 +170,9 @@ func (f *warpFront) handle(c *net.TCPConn) {
 		}
 		c.SetDeadline(time.Time{})
 		b.SetDeadline(time.Time{})
-		relayWarp(c, c, b, p.done)
+		p.relayWarp(c, c, b)
 	case 3:
-		warpUDP(c, b, h[3])
+		p.warpUDP(c, b, h[3])
 	default:
 		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 	}
@@ -142,7 +180,7 @@ func (f *warpFront) handle(c *net.TCPConn) {
 
 // One association per authenticated control connection. The external UDP
 // peer is pinned to its TCP IP and the first accepted UDP source port.
-func warpUDP(c, b *net.TCPConn, atyp byte) {
+func (p *warpProcess) warpUDP(c, b *net.TCPConn, atyp byte) {
 	hint := socksAddress(c, atyp)
 	if hint == nil {
 		return
@@ -214,6 +252,7 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 						if _, err = client.WriteToUDP(buf[:n], to); err != nil {
 							return
 						}
+						p.received.Add(uint64(n))
 					}
 				}(src)
 			}
@@ -221,10 +260,14 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 				if _, err = backend.Write(buf[:n]); err != nil {
 					return
 				}
+				p.sent.Add(uint64(n))
 			}
 		}
 	}()
-	<-done
+	select {
+	case <-done:
+	case <-p.done:
+	}
 }
 
 func socksAddress(r io.Reader, atyp byte) []byte {
@@ -284,11 +327,25 @@ func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error)
 
 // Forward buffered CONNECT bytes before reading from the socket. Preserve
 // half-closes, but bound the drain after the upstream finishes.
-func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stopped <-chan struct{}) {
+func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn) {
+	stopped := p.done
 	done := make(chan struct{})
-	go func() { io.Copy(upstream, input); upstream.CloseWrite(); close(done) }()
+	go func() {
+		defer close(done)
+		defer upstream.CloseWrite()
+		// Drain the hijacked reader once before reading from the client socket.
+		if buffered, ok := input.(*bufio.Reader); ok {
+			n, err := io.CopyN(upstream, buffered, int64(buffered.Buffered()))
+			p.sent.Add(uint64(n))
+			if err != nil {
+				return
+			}
+			input = client
+		}
+		copyRelay(upstream, input, &p.sent)
+	}()
 	received := make(chan struct{})
-	go func() { io.Copy(client, upstream); client.CloseWrite(); close(received) }()
+	go func() { copyRelay(client, upstream, &p.received); client.CloseWrite(); close(received) }()
 	select {
 	case <-stopped:
 		client.Close()
@@ -307,4 +364,34 @@ func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stop
 	client.Close()
 	upstream.Close()
 	<-done
+}
+
+// Publish every write, including sparse traffic on long-lived connections.
+// Keep small buffers for idle sessions and grow only on sustained transfers.
+func copyRelay(dst *net.TCPConn, src io.Reader, counter *atomic.Uint64) {
+	buf := make([]byte, 4096)
+	tcp, _ := src.(*net.TCPConn)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			written, e := dst.Write(buf[:n])
+			counter.Add(uint64(written))
+			if e != nil || written != n {
+				return
+			}
+			if n == len(buf) {
+				if len(buf) < 64<<10 {
+					buf = make([]byte, len(buf)*2)
+				} else if tcp != nil && err == nil {
+					if spliceRelay(dst, tcp, counter) {
+						return
+					}
+					tcp = nil // No pipe or no kernel support. Keep relaying.
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }

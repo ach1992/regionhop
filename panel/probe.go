@@ -28,10 +28,10 @@ type probeResult struct {
 	Detail    string            `json:"detail,omitempty"` // google mode only: why it was judged blocked
 }
 
-// probeTargetHost is a single fixed, well-known endpoint used for every
-// probe — nothing user-supplied, so there's no way to point a probe at an
-// arbitrary internal address.
+// Keep latency measurements on their fixed target. Readiness checks
+// can also use the alternate reachability destination.
 const probeTargetHost = "example.com"
+const alternateProbeHost = "www.cloudflare.com"
 
 const probeTimeout = 10 * time.Second
 
@@ -213,10 +213,13 @@ func negotiateSocks(ctx context.Context, conn net.Conn, endpoint proxyEndpoint) 
 // tunnel to the probe target — the cheapest, fastest check, good for a
 // quick "is this location's proxy alive at all" read.
 func probeTCP(endpoint proxyEndpoint) probeResult {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	return probeTCPTo(context.Background(), endpoint, probeTargetHost)
+}
+func probeTCPTo(parent context.Context, endpoint proxyEndpoint, host string) probeResult {
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := proxyConnect(ctx, endpoint, probeTargetHost, 443)
+	conn, err := proxyConnect(ctx, endpoint, host, 443)
 	elapsed := time.Since(start)
 	if err != nil {
 		return probeResult{Error: err.Error()}
