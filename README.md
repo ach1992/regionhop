@@ -675,6 +675,9 @@ a transfer through that proxy before proceeding. See [worker updates](docs/WARP.
 
 ## How it's laid out
 
+For contributors, start with the [project contract](docs/PROJECT-SPEC.md) and
+[validation and delivery guide](docs/DEVELOPMENT.md).
+
 | Path | Purpose |
 |---|---|
 | `install.sh` | Interactive installer / menu, safe to re-run |
@@ -687,9 +690,11 @@ On the server, everything lives under `/opt/psi-panel/`:
 
 ```
 /opt/psi-panel/
+├── core/aether              # RegionHop WARP
+├── core/xray                # Xray
 ├── core/ConsoleClient       # built Psiphon tunnel-core binary
-├── configs/<name>.json      # one generated Psiphon config per location
-├── data/<name>/             # per-location Psiphon data dir
+├── configs/<name>.json      # generated location configuration
+├── data/<name>/             # per-location state and private identities
 ├── data/tunnels.json        # panel's registry of locations
 ├── panel/psi-panel          # panel binary (downloaded or built)
 ├── panel/extra-config.json  # your pasted Psiphon deployment config
@@ -755,4 +760,4 @@ helper, the sudoers rule, and the `psipanel` system user.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) covers RegionHop. Distributed components retain their own licenses. See [Core patches](release/core-patches/README.md) and [WARP source and notices](docs/WARP.md#isolated-warp-engine-build).

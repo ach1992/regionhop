@@ -1,14 +1,6 @@
 name: Build and attach release binaries
 
-# Builds psi-panel and ConsoleClient for every architecture regionhop's
-# installer knows how to auto-detect (see install.sh's detect_arch), packs
-# each architecture's pair into one regionhop-linux-<arch>.tar.gz, and
-# uploads those to the GitHub release matching the pushed tag -- one
-# download per architecture instead of two, per install.sh's
-# download_release_bundle. Runs on a real Linux runner because
-# ConsoleClient's dependencies (blake3, psiphon-tls/fips140, etc.) use
-# hand-written assembly that some Go toolchains can't cross-compile
-# reliably from other host OSes.
+# Published tags need fresh versioned bundles. Manual dispatch always qualifies the complete stack.
 on:
   push:
     tags:
@@ -21,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Checkout regionhop
         uses: actions/checkout@v4
@@ -29,6 +22,8 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
+          VERSION=$(tr -d ' \t\n\r' < VERSION)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
           source release/dependencies.env
           echo "go=$GO_VERSION" >> "$GITHUB_OUTPUT"
           echo "psiphon=$PSIPHON_COMMIT" >> "$GITHUB_OUTPUT"
@@ -38,7 +33,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ steps.deps.outputs.go }}
-          cache-dependency-path: panel/go.sum
+          # Each release tag has its own cache scope. Keep the job-local Go cache.
+          cache: false
 
       - name: Checkout psiphon-tunnel-core
         uses: actions/checkout@v4
@@ -60,8 +56,27 @@ jobs:
           # loopback only there, then run the test as the original user.
           sudo unshare -n bash -c 'set -e; ip link set lo up; for n in 1 2 3; do ip addr add "192.0.2.$n/32" dev lo; ip -6 addr add "2001:db8::$n/128" dev lo nodad; done; exec runuser -u "$2" -- env REGIONHOP_ISOLATED_NETNS=1 "$1" -test.v -test.run "^(TestRegionHop|Test(Socks|Http)Proxy.*UnixSocket)"' _ "$work/core.test" "$(id -un)"
 
+      - name: Check prior isolated server qualification
+        id: native
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash release/native-evidence.sh psiphon-tunnel-core
+
       - name: Native SOCKS UDP and quality selection against isolated Psiphon servers
+        if: steps.native.outputs.reuse == ''
         run: bash tests/native-udp-server.sh psiphon-tunnel-core
+
+      # The artifact name identifies the inputs. Its creating run must also
+      # finish successfully. Reuse never extends the evidence lifetime.
+      - name: Record fresh server qualification
+        if: steps.native.outputs.reuse == '' && steps.native.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.native.outputs.name }}
+          path: tests/native-udp-server.sh
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
 
       - name: Fetch Xray-core (for the panel's V2Ray upstream mode)
         env:
@@ -82,6 +97,7 @@ jobs:
 
       - name: Test release checkout, bundle verification and binary rollback
         run: |
+          bash tests/validation.sh
           bash tests/release-checkout.sh
           bash tests/release-bundle.sh
           bash tests/release-upgrade.sh
@@ -155,7 +171,6 @@ jobs:
           source release/dependencies.env
           export GOTOOLCHAIN=local
           VERSION=$(tr -d ' \t\n\r' < VERSION)
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
           CORE_VERSION=$(git -C psiphon-tunnel-core rev-parse HEAD)
           test "$CORE_VERSION" = "$PSIPHON_COMMIT"
           REGIONHOP_COMMIT=$(git rev-parse HEAD)

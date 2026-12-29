@@ -17,7 +17,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
-[![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%20(systemd)-informational)](install.sh)
+[![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%2FFedora%2FArch%20(systemd)-informational)](install.sh)
 [![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 </div>
@@ -300,6 +300,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 
 ```
 /opt/psi-panel/
+├── core/aether              # RegionHop WARP
+├── core/xray                # Xray
 ├── core/ConsoleClient       # باینری ساخته‌شدهٔ Psiphon tunnel-core
 ├── configs/<name>.json      # تنظیمات تولیدشدهٔ Psiphon برای هر لوکیشن
 ├── data/<name>/             # پوشهٔ دادهٔ Psiphon مخصوص هر لوکیشن

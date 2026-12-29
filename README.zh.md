@@ -11,7 +11,7 @@ Web 面板 + SSH 命令行。原生 SOCKS5 和 HTTP，默认仅本机可访问�
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/panel-Go-00ADD8)](panel)
-[![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%20(systemd)-informational)](install.sh)
+[![Platform](https://img.shields.io/badge/platform-Debian%2FUbuntu%2FFedora%2FArch%20(systemd)-informational)](install.sh)
 [![Release](https://img.shields.io/github/v/release/ach1992/regionhop)](https://github.com/ach1992/regionhop/releases/latest)
 
 </div>
@@ -285,6 +285,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/ach1992/regionhop/master/insta
 
 ```
 /opt/psi-panel/
+├── core/aether              # RegionHop WARP
+├── core/xray                # Xray
 ├── core/ConsoleClient       # 已构建的 Psiphon tunnel-core 二进制文件
 ├── configs/<name>.json      # 每条线路生成的 Psiphon 配置
 ├── data/<name>/             # 每条线路对应的 Psiphon 数据目录
