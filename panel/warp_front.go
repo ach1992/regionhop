@@ -330,7 +330,7 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 	go func() {
 		defer close(done)
 		defer upstream.CloseWrite()
-		// Drain the hijacked reader once, then splice directly from the client.
+		// Drain the hijacked reader once before reading from the client socket.
 		if buffered, ok := input.(*bufio.Reader); ok {
 			if _, err := io.CopyN(upstream, buffered, int64(buffered.Buffered())); err != nil {
 				return
@@ -361,17 +361,23 @@ func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *
 	<-done
 }
 
-// Limit each copy so long transfers publish progress before EOF. TCPConn
-// still recognizes LimitedReader for Linux splice. No payload is retained.
+// Publish every write, including sparse traffic on long-lived connections.
+// Keep small buffers for idle sessions and grow only on sustained transfers.
 func copyRelay(dst *net.TCPConn, src io.Reader, counter *atomic.Uint64) {
-	r := &io.LimitedReader{R: src}
+	buf := make([]byte, 4096)
 	for {
-		r.N = warpProgressBytes
-		n, err := io.Copy(dst, r)
+		n, err := src.Read(buf)
 		if n > 0 {
-			counter.Add(uint64(n))
+			written, e := dst.Write(buf[:n])
+			counter.Add(uint64(written))
+			if e != nil || written != n {
+				return
+			}
+			if n == len(buf) && len(buf) < 64<<10 {
+				buf = make([]byte, len(buf)*2)
+			}
 		}
-		if err != nil || r.N != 0 {
+		if err != nil {
 			return
 		}
 	}

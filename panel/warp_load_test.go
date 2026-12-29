@@ -308,3 +308,44 @@ func TestWarpPartialRecovery(t *testing.T) {
 		t.Fatal("missed HTTPS recovery")
 	}
 }
+
+// Each client receives less than one progress threshold and stays open.
+// Only aggregate downstream traffic can explain the two failed probes.
+func TestWarpSmallConcurrentFlows(t *testing.T) {
+	w := &warpProcess{done: make(chan struct{})}
+	defer close(w.done)
+	f := &warpFront{}
+	f.switchWorker(w)
+	p := newWarpProbe("127.0.0.1:1")
+	defer p.close()
+	p.worker = w
+	p.client.Transport = probeFixture(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
+	var h warpHealth
+	ctx := context.Background()
+	if h.update(p.check(ctx, w.done, false, false), "GB", false) {
+		t.Fatal("early withdrawal")
+	}
+	payload := make([]byte, 4096)
+	for i := 0; i < 100; i++ {
+		a, c := relayPair(t)
+		b, z := relayPair(t)
+		current := f.acquire()
+		go func() { defer f.release(current); current.relayWarp(c, c, b) }()
+		if _, err := z.Write(payload); err != nil || readN(a, len(payload)) == nil {
+			t.Fatal("relay failed", i)
+		}
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for w.received.Load() < 100*4096 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	s := p.check(ctx, w.done, false, true)
+	if h.update(s, "GB", false) || s.up || !s.forwarding || w.received.Load() != 100*4096 || w.sent.Load() != 0 {
+		t.Fatalf("received=%d state=%+v", w.received.Load(), s)
+	}
+	if next := f.acquire(); next != w {
+		t.Fatal("lost admission")
+	} else {
+		f.release(next)
+	}
+}
