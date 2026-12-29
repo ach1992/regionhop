@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -132,9 +133,9 @@ func (f *warpFront) handle(c *net.TCPConn) {
 		}
 		c.SetDeadline(time.Time{})
 		b.SetDeadline(time.Time{})
-		relayWarp(c, c, b, p.done)
+		p.relayWarp(c, c, b)
 	case 3:
-		warpUDP(c, b, h[3])
+		p.warpUDP(c, b, h[3])
 	default:
 		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 	}
@@ -142,7 +143,7 @@ func (f *warpFront) handle(c *net.TCPConn) {
 
 // One association per authenticated control connection. The external UDP
 // peer is pinned to its TCP IP and the first accepted UDP source port.
-func warpUDP(c, b *net.TCPConn, atyp byte) {
+func (p *warpProcess) warpUDP(c, b *net.TCPConn, atyp byte) {
 	hint := socksAddress(c, atyp)
 	if hint == nil {
 		return
@@ -214,6 +215,7 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 						if _, err = client.WriteToUDP(buf[:n], to); err != nil {
 							return
 						}
+						p.relayed.Add(uint64(n))
 					}
 				}(src)
 			}
@@ -221,6 +223,7 @@ func warpUDP(c, b *net.TCPConn, atyp byte) {
 				if _, err = backend.Write(buf[:n]); err != nil {
 					return
 				}
+				p.relayed.Add(uint64(n))
 			}
 		}
 	}()
@@ -284,11 +287,23 @@ func (p *warpProcess) connectLocal(parent context.Context) (*net.TCPConn, error)
 
 // Forward buffered CONNECT bytes before reading from the socket. Preserve
 // half-closes, but bound the drain after the upstream finishes.
-func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stopped <-chan struct{}) {
+func (p *warpProcess) relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn) {
+	stopped := p.done
 	done := make(chan struct{})
-	go func() { io.Copy(upstream, input); upstream.CloseWrite(); close(done) }()
+	go func() {
+		defer close(done)
+		defer upstream.CloseWrite()
+		// Drain the hijacked reader once, then splice directly from the client.
+		if buffered, ok := input.(*bufio.Reader); ok {
+			if _, err := io.CopyN(upstream, buffered, int64(buffered.Buffered())); err != nil {
+				return
+			}
+			input = client
+		}
+		p.copyRelay(upstream, input)
+	}()
 	received := make(chan struct{})
-	go func() { io.Copy(client, upstream); client.CloseWrite(); close(received) }()
+	go func() { p.copyRelay(client, upstream); client.CloseWrite(); close(received) }()
 	select {
 	case <-stopped:
 		client.Close()
@@ -307,4 +322,20 @@ func relayWarp(client *net.TCPConn, input io.Reader, upstream *net.TCPConn, stop
 	client.Close()
 	upstream.Close()
 	<-done
+}
+
+// Limit each copy so long transfers publish progress before EOF. TCPConn
+// still recognizes LimitedReader for Linux splice. No payload is retained.
+func (p *warpProcess) copyRelay(dst *net.TCPConn, src io.Reader) {
+	r := &io.LimitedReader{R: src}
+	for {
+		r.N = warpProgressBytes
+		n, err := io.Copy(dst, r)
+		if n > 0 {
+			p.relayed.Add(uint64(n))
+		}
+		if err != nil || r.N != 0 {
+			return
+		}
+	}
 }

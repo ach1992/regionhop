@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	warpProgressBytes = 64 << 10
+	warpLoadGrace     = 8 * time.Second
 	warpConfirmBudget = 4 * time.Second
 	warpConfirmDelay  = 250 * time.Millisecond
 )
@@ -17,6 +19,7 @@ const (
 // One reusable transport per worker generation. Never carry a pooled connection
 // across a handoff, even if a local port is reused.
 type warpProbe struct {
+	worker       *warpProcess
 	target       string
 	client       *http.Client
 	baseline     time.Duration
@@ -68,7 +71,7 @@ func (p *warpProbe) check(parent context.Context, done <-chan struct{}, geo, con
 	}
 	elapsed := time.Since(start)
 	if !ok && ctx.Err() == nil {
-		log.Printf("WARP reachability miss: confirm=%t elapsed=%s budget=%s", confirm, elapsed.Round(time.Millisecond), budget)
+		log.Printf("WARP reachability miss: confirm=%t elapsed=%s initial_budget=%s", confirm, elapsed.Round(time.Millisecond), budget)
 	}
 	if ok && ctx.Err() == nil {
 		// Let slow samples raise the budget immediately; decay gradually.
@@ -165,7 +168,7 @@ func startProbeRound(parent context.Context, client *http.Client, limit, hedge t
 func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget time.Duration) bool {
 	p.clearPending()
 	start := time.Now()
-	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget, budget/2)
+	results, cancel := startProbeRound(parent, p.client, budget+warpConfirmDelay+warpConfirmBudget+warpLoadGrace, budget/2)
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
@@ -184,7 +187,14 @@ func (p *warpProbe) first(parent context.Context, done <-chan struct{}, budget t
 
 func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 	defer p.clearPending()
-	ctx, cancel := context.WithTimeout(parent, budget)
+	// Progress allows one bounded extension, never a successful health result.
+	var start uint64
+	if p.worker != nil {
+		start = p.worker.relayed.Load()
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	ctx, cancel := context.WithTimeout(parent, budget+warpLoadGrace)
 	defer cancel()
 	// The old transport may still have live requests. Use an independent
 	// pool so a late response cannot supply the confirmation connection.
@@ -194,13 +204,18 @@ func (p *warpProbe) confirm(parent context.Context, budget time.Duration) bool {
 		client.Transport = tr.Clone()
 		defer client.CloseIdleConnections()
 	}
-	fresh, stop := startProbeRound(ctx, &client, budget, budget/2)
+	fresh, stop := startProbeRound(ctx, &client, budget+warpLoadGrace, budget/2)
 	defer stop()
 	late := p.pending
 	for late != nil || fresh != nil {
 		select {
 		case <-ctx.Done():
 			return false
+		case <-timer.C:
+			if p.worker == nil || p.worker.relayed.Load()-start < warpProgressBytes {
+				return false
+			}
+			log.Print("WARP reachability: relay progress during confirmation, allowing up to ", warpLoadGrace, " for HTTPS")
 		case ok := <-late:
 			if ok {
 				elapsed := time.Since(p.pendingSince)

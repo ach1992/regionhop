@@ -505,6 +505,7 @@ func (f *warpFront) manage(ctx context.Context, o warpOptions) error {
 		}
 		closeProbe()
 		probe = newWarpProbe(candidate.addr)
+		probe.worker = candidate
 		correctionFailures = 0
 		if !candidate.fallback {
 			probe.target = f.location.Region

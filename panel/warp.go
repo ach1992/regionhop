@@ -23,6 +23,7 @@ import (
 )
 
 type warpProcess struct {
+	relayed                  atomic.Uint64
 	dns                      atomic.Pointer[exitDNS]
 	addr                     string
 	cmd                      *exec.Cmd

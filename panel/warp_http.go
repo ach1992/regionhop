@@ -98,7 +98,28 @@ func (f *warpFront) serveHTTP(ctx context.Context, l net.Listener) error {
 }
 
 func (f *warpFront) warpHTTPDial(ctx context.Context, _, address string) (net.Conn, error) {
-	return f.dialWorker(ctx, f.active.Load(), address)
+	p := f.active.Load()
+	c, err := f.dialWorker(ctx, p, address)
+	if err != nil {
+		return nil, err
+	}
+	return &warpHTTPConn{c, p}, nil
+}
+
+type warpHTTPConn struct {
+	net.Conn
+	worker *warpProcess
+}
+
+func (c *warpHTTPConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.worker.relayed.Add(uint64(n))
+	return n, err
+}
+func (c *warpHTTPConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.worker.relayed.Add(uint64(n))
+	return n, err
 }
 
 func (f *warpFront) dialWorker(ctx context.Context, p *warpProcess, address string) (net.Conn, error) {
@@ -164,5 +185,5 @@ func (f *warpFront) warpHTTPConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn), p.done)
+	p.relayWarp(tcp, rw.Reader, upstream.(*net.TCPConn))
 }

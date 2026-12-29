@@ -37,7 +37,10 @@ func TestRelayHalfClose(t *testing.T) {
 		b, z := relayPair(t)
 		done := make(chan struct{})
 		stopped := make(chan struct{})
-		go func() { relayWarp(c, io.MultiReader(bytes.NewBufferString("head"), c), b, stopped); close(done) }()
+		go func() {
+			(&warpProcess{done: stopped}).relayWarp(c, io.MultiReader(bytes.NewBufferString("head"), c), b)
+			close(done)
+		}()
 		z.Write([]byte("reply"))
 		z.CloseWrite()
 		if msg, err := io.ReadAll(a); err != nil || string(msg) != "reply" {
@@ -71,7 +74,8 @@ func TestUDPAssociationCleanup(t *testing.T) {
 		}
 		defer backend.Close()
 		done := make(chan struct{})
-		go func() { defer close(done); defer c.Close(); defer b.Close(); warpUDP(c, b, 1) }()
+		worker := &warpProcess{}
+		go func() { defer close(done); defer c.Close(); defer b.Close(); worker.warpUDP(c, b, 1) }()
 		a.Write(make([]byte, 6))
 		if readN(z, 10) == nil {
 			t.Fatal("no association")
@@ -98,6 +102,9 @@ func TestUDPAssociationCleanup(t *testing.T) {
 		if !bytes.Equal(readN(u, len(pkt)), pkt) {
 			t.Fatal("return payload")
 		}
+		if worker.relayed.Load() < uint64(len(pkt)) {
+			t.Fatal("missing UDP progress")
+		}
 		if reverse {
 			backend.Close()
 			u.Write(pkt)
@@ -119,7 +126,7 @@ func TestRelayRetirementUnblocksSlowReader(t *testing.T) {
 	c.SetWriteBuffer(4096)
 	done := make(chan struct{})
 	stopped := make(chan struct{})
-	go func() { relayWarp(c, c, b, stopped); close(done) }()
+	go func() { (&warpProcess{done: stopped}).relayWarp(c, c, b); close(done) }()
 	sent := make(chan struct{})
 	go func() { defer close(sent); io.CopyN(z, bytes.NewReader(make([]byte, 8<<20)), 8<<20) }()
 	if readN(a, 1) == nil {
