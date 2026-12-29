@@ -1,7 +1,5 @@
 <div align="center">
 
-**English · [Русский](README.ru.md) · [فارسی](README.fa.md) · [中文](README.zh.md)**
-
 # regionhop
 
 **Multi-region Psiphon and WARP tunnel manager for a single Linux server.**

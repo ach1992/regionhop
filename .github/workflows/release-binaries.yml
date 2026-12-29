@@ -33,11 +33,10 @@ jobs:
           plan=full
           if [[ $FULL != true ]]; then
             plan=$(bash tests/impact.sh origin/master)
-            if grep -Fxq warp <<< "$plan"; then echo "warp=true" >> "$GITHUB_OUTPUT"; fi
             if [[ -z $plan ]] || grep -Eq '^(full|native|host|engine)$' <<< "$plan"; then plan=full; fi
           fi
           echo "Validation scope: $plan"
-          for check in full panel browser installer selection; do
+          for check in full panel browser installer selection warp; do
             if [[ $plan == full ]] || grep -Fxq "$check" <<< "$plan"; then echo "$check=true" >> "$GITHUB_OUTPUT"; fi
           done
 
@@ -142,7 +141,7 @@ jobs:
           if [[ -n "${native_pid:-}" ]]; then wait "$native_pid" || result=1; fi
           exit "$result"
 
-      - name: Check WARP admission on focused WARP changes
+      - name: Check WARP admission and session drain
         if: steps.plan.outputs.warp == 'true'
         run: python3 tests/warp-admission.py
 

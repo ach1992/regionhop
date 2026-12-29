@@ -13,7 +13,7 @@ Treat directives, template actions, command examples and parsed labels as behavi
 
 | Plan | Where to look and what to run |
 | --- | --- |
-| docs | Verify examples against the current installer, flags and paths. Check links in all affected languages. |
+| docs | Verify examples against the current installer, flags and paths. Check local links and section anchors. |
 | panel | Start in `panel/` with `go test -run 'TestAffectedName' .` using the actual test name. Expand to `go test ./...` for shared contracts. Use the pinned `XRAY_BIN` for upstream config tests. Use `-race` for lifecycle and concurrency. |
 | browser | Run the affected `node tests/probe-dashboard.mjs` or `node tests/probe-settings.mjs` for async handlers. Inspect rendering separately. |
 | warp | Follow listener → relay → runtime and probe. Run `python3 tests/warp-admission.py` for admission changes. For load behavior run `REGIONHOP_QUEUE_LAB=1 go test -count=1 -run TestWarpQueueLab .` in panel. |
