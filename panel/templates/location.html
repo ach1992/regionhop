@@ -207,10 +207,13 @@
   var remembered;
   function switchRegions(warp){
     if(warp===showingWarp)return;
-    var old=region.value, options=Array.from(region.options);
+    var custom=selected('custom_region');
+    var old={region:region.value,custom:custom.value}, options=Array.from(region.options);
     region.replaceChildren(...Array.from(other.options));
     other.replaceChildren(...options);
-    region.value=remembered===undefined?old:remembered;
+    var draft=remembered||old;
+    region.value=draft.region;
+    custom.value=draft.custom;
     if(region.selectedIndex<0)region.value='';
     if(warp&&region.value&&selected('bootstrap').value==='direct')selected('bootstrap').value='';
     remembered=old;
